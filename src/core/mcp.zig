@@ -203,6 +203,19 @@ pub const Manager = struct {
         if (self.auth_path) |p| self.alloc.free(p);
     }
 
+    /// Kill the children of servers whose handshake has NOT completed,
+    /// WITHOUT tearing the servers down. Used by the background-connect
+    /// watchdog and shutdown: a handshake blocked in readLine unblocks on
+    /// EOF the moment its child dies, so the connect thread is guaranteed
+    /// to finish (a hung server must not wedge exit). Already-connected
+    /// servers are left alone.
+    pub fn killPendingChildren(self: *Manager) void {
+        for (self.servers.items) |s| {
+            if (s.connected) continue;
+            if (s.child) |*c| c.kill(self.io);
+        }
+    }
+
     /// Manager-owned copies of the startup configs so `/mcp` reconnect can
     /// respawn a server with its original command/env (main.zig frees its
     /// own copies right after connectAll).

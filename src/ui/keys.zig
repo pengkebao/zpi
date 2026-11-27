@@ -901,7 +901,7 @@ pub const KeyReader = struct {
             // Console input: ReadConsoleA records → terminal-style bytes
             // (keys_windows). No poll on Windows; Sleep bounds the wait.
             var buf: [128]u8 = undefined;
-            const got = keys_windows.readInputBytes(&buf, FILL_POLL_MS);
+            const got = keys_windows.readInputBytes(&buf, FILL_POLL_MS, 'f');
             if (sigwinch_flag.swap(false, .acq_rel)) return .signal;
             if (got == 0) return .timeout;
             if (self.pending_len + got > self.pending.len) return .timeout; // overflow guard

@@ -12,11 +12,66 @@
 //! hardware cursor at `cursorPos()`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const overlay = @import("overlay.zig");
 const keys = @import("keys.zig");
 const wmod = @import("width.zig");
 
 pub const EditorAction = enum { none, submit };
+
+// ---- debug insertion log (ZPI_EDITOR_LOG=<path>, Windows) ----
+// Records every insertChar/insertBytes/pasteText so "the console delivered
+// the key twice" can be told apart from "the editor inserted it twice".
+const edbg = struct {
+    const windows = std.os.windows;
+    extern "kernel32" fn CreateFileW(lpFileName: [*]const u16, dwDesiredAccess: u32, dwShareMode: u32, lpSecurityAttributes: ?*const anyopaque, dwCreationDisposition: u32, dwFlagsAndAttributes: u32, hTemplateFile: ?*anyopaque) callconv(.winapi) windows.HANDLE;
+    extern "kernel32" fn WriteFile(hFile: windows.HANDLE, lpBuffer: *const anyopaque, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: *u32, lpOverlapped: ?*const anyopaque) callconv(.winapi) c_int;
+    extern "kernel32" fn GetEnvironmentVariableA(lpEnvName: [*:0]const u8, lpEnvBuffer: ?*u8, nSize: u32) callconv(.winapi) u32;
+
+    const INVALID: windows.HANDLE = @ptrFromInt(@as(usize, 0xFFFFFFFFFFFFFFFF));
+    var handle: windows.HANDLE = INVALID;
+    var opened: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+
+    fn openPath(path: []const u8) void {
+        var w: [520]u16 = undefined;
+        const used = std.unicode.utf8ToUtf16Le(w[0..], path) catch return;
+        if (used + 1 > w.len) return;
+        w[used] = 0;
+        // 0x40000000 = GENERIC_WRITE (0x80000000 is READ — that mistake
+        // created 0-byte logs).
+        const h = CreateFileW(@ptrCast(@constCast(&w[0])), 0x40000000, 0x00000003, null, 2, 0x80, null);
+        if (h != INVALID) handle = h;
+    }
+
+    fn open() void {
+        if (builtin.os.tag != .windows) return;
+        // Off unless ZPI_EDITOR_LOG=<path> is set (diagnosing input-path
+        // bugs); the per-insert WriteFile is not something to pay in normal
+        // use.
+        var pbuf: [512]u8 = undefined;
+        const size = GetEnvironmentVariableA("ZPI_EDITOR_LOG", &pbuf[0], pbuf.len);
+        if (size == 0 or size >= pbuf.len) return;
+        openPath(pbuf[0..size]);
+    }
+
+    fn log(fn_name: []const u8, bytes: []const u8) void {
+        if (!opened.swap(true, .acq_rel)) open();
+        const h = handle;
+        if (h == INVALID) return;
+        var buf: [128]u8 = undefined;
+        var n: usize = 0;
+        const s = std.fmt.bufPrint(buf[n..], "{s} ", .{fn_name}) catch return;
+        n += s.len;
+        for (bytes) |b| {
+            const h2 = std.fmt.bufPrint(buf[n..], "{X:0>2}", .{b}) catch break;
+            n += h2.len;
+        }
+        const nl = std.fmt.bufPrint(buf[n..], "\n", .{}) catch return;
+        n += nl.len;
+        var written: u32 = 0;
+        _ = WriteFile(h, buf[0..n].ptr, @intCast(n), &written, null);
+    }
+};
 
 // Whether the CURRENT thread already holds the editor mutex. The editor is
 // mutated by the main loop (key dispatch, no render_mutex) while the spinner
@@ -731,6 +786,7 @@ pub const Editor = struct {
         // mouse sequences, etc.) into the buffer.
         if (c < 0x20 and c != '\n') return;
         if (c == 0x7f) return;
+        edbg.log("insertChar", &[_]u8{c});
         // Typing over a selection replaces it (standard editor behavior).
         if (self.selBounds() != null) {
             const bytes = [1]u8{c};
@@ -758,6 +814,7 @@ pub const Editor = struct {
             if (b < 0x20 and b != '\n') return;
             if (b == 0x7f) return;
         }
+        edbg.log("insertBytes", bytes);
         // A mouse selection is replaced by the inserted text (standard
         // editor behavior); otherwise insert at the cursor.
         if (self.selBounds() != null) {
@@ -785,6 +842,7 @@ pub const Editor = struct {
         const lk = self.guard();
         defer lk.unlock();
         self.invalidateWrapCache();
+        edbg.log("pasteText", text);
         const body = if (std.mem.endsWith(u8, text, "\n") and text.len > 0) text[0 .. text.len - 1] else text;
         var count: usize = 1;
         for (body) |ch| {

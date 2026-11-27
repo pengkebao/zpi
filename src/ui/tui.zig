@@ -42,7 +42,9 @@ const aiprovider = @import("../ai/provider.zig");
 const builtin = @import("builtin");
 const platform = @import("../platform.zig");
 const terminal = @import("terminal.zig");
-const keys_windows = if (builtin.os.tag == .windows) @import("keys_windows.zig") else struct {};
+const keys_windows = if (builtin.os.tag == .windows) @import("keys_windows.zig") else struct {
+    pub fn dbgClose() void {}
+};
 
 /// Test-only import so the in-file tests can build a session (kept out of
 /// non-test builds: the tools registry pulls in every tool module).
@@ -947,6 +949,12 @@ pub const TUI = struct {
     /// trust decision (project mcp connect + tool registration).
     trust_reload_ctx: ?*anyopaque = null,
     trust_reload_fn: ?*const fn (ctx: *anyopaque, t: *TUI, trusted: bool) void = null,
+    /// main-provided per-iteration tick (MCP background-connect completion:
+    /// register the tools the moment the handshake thread finishes, without
+    /// having blocked the first frame on it). Runs on the main thread, once
+    /// per loop iteration, before waiting for input.
+    tick_ctx: ?*anyopaque = null,
+    tick_fn: ?*const fn (ctx: *anyopaque, t: *TUI) void = null,
 
     const TrustPrompt = struct {
         cwd: []u8,
@@ -4877,6 +4885,8 @@ pub const TUI = struct {
 
     fn restoreTerminal(self: *TUI) void {
         if (self.term_restored) return;
+        // Close the opt-in input log (ZPI_INPUT_LOG) if one is open.
+        keys_windows.dbgClose();
         // Drop any unread terminal replies (a DSR cursor report racing the
         // exit). Raw mode is still on: nothing echoes yet.
         terminal.flushInput();
@@ -4967,7 +4977,7 @@ pub const TUI = struct {
     /// window (or EOF/error).
     fn pollInput(buf: []u8, ms: i32) usize {
         if (builtin.os.tag == .windows) {
-            return keys_windows.readInputBytes(buf, @intCast(ms));
+            return keys_windows.readInputBytes(buf, @intCast(ms), 'p');
         }
         var fds: [1]std.posix.pollfd = .{.{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 }};
         const ready = std.posix.poll(&fds, ms) catch return 0;
@@ -10927,6 +10937,11 @@ pub const TUI = struct {
             if (self.cmd_exit_requested) {
                 self.cmd_exit_requested = false;
                 break;
+            }
+            // Background work that became ready while we were waiting for a
+            // key (MCP connect thread finished → register its tools now).
+            if (self.tick_fn) |f| {
+                if (self.tick_ctx) |ctx| f(ctx, self);
             }
             // While the auto scrollbar's hide deadline is pending, the read
             // becomes a 100 ms poll: nextKey returns .unknown and the redraw

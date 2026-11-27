@@ -311,6 +311,123 @@ fn installSignalHandlers() void {
 }
 
 
+/// Re-apply the tool-selection filters to MCP tools. Shared by the startup
+/// background-connect completion, the trust reload, and print-mode join —
+/// the selection state lives in main, so filtering happens here, not in the
+/// manager.
+fn applyMcpToolFilters(registry: *tools.Registry, exclude_list: ?[]const []const u8, mcp_allowlist: ?[]const []const u8) void {
+    if (exclude_list) |ex| {
+        registry.removeMatchingOn(ex, struct {
+            fn pred(patterns: []const []const u8, name: []const u8) bool {
+                return mcp.isMcpToolName(name) and selection.matchesAny(name, patterns);
+            }
+        }.pred);
+    }
+    if (mcp_allowlist) |allow| {
+        // Not registered: pi drops MCP tools the `mcp__` allowlist does
+        // not match (they cannot even be searched).
+        registry.removeMatchingOn(allow, struct {
+            fn pred(patterns: []const []const u8, name: []const u8) bool {
+                return mcp.isMcpToolName(name) and !selection.matchesAny(name, patterns);
+            }
+        }.pred);
+    }
+}
+
+/// Background MCP connect: the handshake thread owns `cfgs` (frees it on
+/// exit) and flips `done`; the TUI tick hook registers the tools the moment
+/// it finishes (print mode / shutdown join first). Blocking the first frame
+/// on a Node/Python server's spawn + initialize + tools/list was the main
+/// "slow startup" cost — the TUI now appears immediately and the MCP tools
+/// land within a loop iteration of the handshake completing. Tool schemas
+/// are rebuilt per LLM request, so late registration needs no prompt update.
+const McpConnect = struct {
+    /// Handshake deadline: a normal Node/Python MCP server answers
+    /// initialize in well under 5 s; 30 s is generous, and past it the
+    /// watchdog kills the pending children so the thread is guaranteed to
+    /// finish (see watchdog).
+    const CONNECT_TIMEOUT_MS: u64 = 30_000;
+
+    mgr: *mcp.Manager,
+    cfgs: []mcp.ServerConfig, // ownership moves to the thread
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    registry: *tools.Registry,
+    exclude_list: ?[]const []const u8,
+    mcp_allowlist: ?[]const []const u8,
+    thread: ?std.Thread = null,
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    registered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    /// Watchdog: a server that never answers `initialize` must not wedge
+    /// shutdown forever. After the deadline, kill the still-pending children
+    /// — the blocked handshake reads hit EOF and the connect pass finishes.
+    /// Exits promptly once `done` is set (the run thread joins us).
+    fn watchdog(self: *McpConnect) void {
+        var waited_ms: u64 = 0;
+        while (waited_ms < CONNECT_TIMEOUT_MS) : (waited_ms += 1000) {
+            if (self.done.load(.acquire)) return;
+            std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(1000), .real) catch return;
+        }
+        self.mgr.killPendingChildren();
+    }
+
+    fn run(self: *McpConnect) void {
+        const wd = std.Thread.spawn(.{}, McpConnect.watchdog, .{self}) catch null;
+        self.mgr.connectAll(self.cfgs);
+        self.done.store(true, .release);
+        if (wd) |t| t.join();
+        mcp.freeConfigs(self.alloc, self.cfgs);
+    }
+
+    /// Register the connected servers' tools + apply the selection filters
+    /// (idempotent). Assumes the thread has finished.
+    fn registerOnce(self: *McpConnect) void {
+        if (self.registered.swap(true, .acq_rel)) return;
+        _ = self.mgr.registerTools(self.registry);
+        applyMcpToolFilters(self.registry, self.exclude_list, self.mcp_allowlist);
+        // tool_search auto-activation: the MCP tools are only visible NOW
+        // (the startup pass ran before they registered).
+        if (self.registry.find("tool_search") != null) {
+            var want = false;
+            for (self.registry.tools.items) |*tl| {
+                if (!tl.active and tool_search.isSearchable(tl.exposure)) {
+                    want = true;
+                    break;
+                }
+            }
+            _ = self.registry.setActive("tool_search", want);
+        }
+    }
+
+    /// TUI tick hook (main thread, once per loop iteration): register once
+    /// the handshake finished. Non-blocking while the thread runs.
+    fn tick(self: *McpConnect, t: *tui.TUI) void {
+        if (!self.done.load(.acquire)) return;
+        if (self.registered.load(.acquire)) return;
+        if (self.thread) |th| th.join();
+        self.thread = null;
+        self.registerOnce();
+        t.note("MCP: {d} server(s) connected", .{self.mgr.servers.items.len});
+    }
+
+    /// Blocking variant: print mode and shutdown wait for the thread, then
+    /// register (idempotent with tick).
+    fn finish(self: *McpConnect) void {
+        if (self.thread) |th| {
+            th.join();
+            self.thread = null;
+        }
+        self.registerOnce();
+    }
+};
+
+/// TUI tick_fn shim (the TUI stores an opaque ctx).
+fn mcpTickHook(ctx_ptr: *anyopaque, t: *tui.TUI) void {
+    const mc: *McpConnect = @ptrCast(@alignCast(ctx_ptr));
+    mc.tick(t);
+}
+
 /// State the trust reload hook needs: everything main used to wire MCP up,
 /// kept alive on main's stack for the whole session.
 const TrustReloadCtx = struct {
@@ -322,6 +439,9 @@ const TrustReloadCtx = struct {
     proj_mcp: []const u8,
     registry: *tools.Registry,
     mcp_mgr: *?*mcp.Manager,
+    /// The startup background-connect state: its thread must be joined
+    /// before the manager it connects is torn down (use-after-free).
+    mcp_connect: *?McpConnect,
     exclude_list: ?[]const []const u8,
     mcp_allowlist: ?[]const []const u8,
     hooks_cfg: *hooks.HooksConfig,
@@ -351,6 +471,10 @@ fn trustReloadCb(ctx_ptr: *anyopaque, t: *tui.TUI, trusted: bool) void {
             return mcp.isMcpToolName(name) and !std.mem.startsWith(u8, name, "mcp__");
         }
     };
+    // The startup background handshake may still be running against the old
+    // manager: join it (finish() is idempotent) BEFORE the tool sweep — a
+    // late registration must not survive it — and before deinit.
+    if (ctx.mcp_connect.*) |*mc| mc.finish();
     const mcp_prefix: []const u8 = "mcp__";
     ctx.registry.removeMatchingOn(&.{mcp_prefix}, PrefixMatch.pred);
     ctx.registry.removeMatchingOn(&.{"resource"}, ResourceMatch.pred);
@@ -1017,6 +1141,7 @@ pub fn main(init: std.process.Init) !void {
     // sees its own Tool name) can reach it via the global. It outlives the
     // session (servers are long-lived) and is retired at the end of main.
     var mcp_mgr: ?*mcp.Manager = null;
+    var mcp_connect: ?McpConnect = null;
     blk: {
         if (no_mcp) break :blk; // pi --no-mcp: skip MCP server loading entirely
         const user_mcp = std.fmt.allocPrint(alloc, "{s}/mcp.json", .{cfg.base_dir}) catch break :blk;
@@ -1028,7 +1153,6 @@ pub fn main(init: std.process.Init) !void {
         // as an absent file.
         const effective_proj: []const u8 = if (project_trusted) proj_mcp else "/nonexistent/.pi/mcp.json";
         const cfgs = mcp.loadConfig(alloc, io, user_mcp, effective_proj) catch break :blk;
-        defer mcp.freeConfigs(alloc, cfgs);
         const mgr = alloc.create(mcp.Manager) catch break :blk;
         mgr.* = mcp.Manager.init(alloc, io);
         const auth_path = std.fmt.allocPrint(alloc, "{s}/mcp-auth.json", .{cfg.base_dir}) catch break :blk;
@@ -1037,31 +1161,32 @@ pub fn main(init: std.process.Init) !void {
         mgr.auth_path = auth_path;
         mcp.Manager.setGlobal(mgr);
         mgr.rememberConfigs(cfgs);
-        mgr.connectAll(cfgs);
-        _ = mgr.registerTools(&registry);
+        // Resource tools only need the manager (they query connected servers
+        // at call time), so they register up front.
         _ = mcp.registerResourceTools(mgr, &registry);
         mcp_mgr = mgr;
-    }
-    // Apply the tool-selection filters to MCP tools (they register above so
-    // the manager stays the executor; filtering happens here because the
-    // selection state lives in main).
-    if (mcp_mgr != null) {
-        if (exclude_list) |ex| {
-            registry.removeMatchingOn(ex, struct {
-                fn pred(patterns: []const []const u8, name: []const u8) bool {
-                    return mcp.isMcpToolName(name) and selection.matchesAny(name, patterns);
-                }
-            }.pred);
-        }
-        if (mcp_allowlist) |allow| {
-            // Not registered: pi drops MCP tools the `mcp__` allowlist does
-            // not match (they cannot even be searched).
-            registry.removeMatchingOn(allow, struct {
-                fn pred(patterns: []const []const u8, name: []const u8) bool {
-                    return mcp.isMcpToolName(name) and !selection.matchesAny(name, patterns);
-                }
-            }.pred);
-        }
+        // Connect in the BACKGROUND: the stdio handshake (spawn + initialize
+        // + tools/list) can take seconds for a Node/Python server, and
+        // blocking the first frame on it was the main "slow startup" cost.
+        // The thread owns `cfgs` (frees it on exit); the TUI tick hook
+        // registers the tools + selection filters the moment it finishes
+        // (print mode joins first). Tool schemas are rebuilt per LLM
+        // request, so late registration needs no prompt update.
+        mcp_connect = .{
+            .mgr = mgr,
+            .cfgs = cfgs,
+            .alloc = alloc,
+            .io = io,
+            .registry = &registry,
+            .exclude_list = exclude_list,
+            .mcp_allowlist = mcp_allowlist,
+        };
+        const mc: *McpConnect = &mcp_connect.?;
+        mc.thread = std.Thread.spawn(.{}, McpConnect.run, .{mc}) catch {
+            // Spawn failed: fall back to the synchronous path.
+            mc.run();
+            break :blk;
+        };
     }
     // `tool_search` (pi parity): registered INACTIVE; activated when the
     // selection includes it (`--tools tool_search`, `--tools +tool_search`,
@@ -1107,6 +1232,9 @@ pub fn main(init: std.process.Init) !void {
         tool_search.setGlobal(&registry);
     }
     defer if (mcp_mgr) |m| {
+        // Join the handshake thread BEFORE deinit (it touches the manager's
+        // servers); finish() is idempotent with the tick-hook registration.
+        if (mcp_connect) |*mc| mc.finish();
         mcp.Manager.setGlobal(null);
         m.deinit();
         alloc.destroy(m);
@@ -1153,6 +1281,7 @@ pub fn main(init: std.process.Init) !void {
         .proj_mcp = std.fmt.allocPrint(alloc, "{s}/.pi/mcp.json", .{cwd_abs}) catch "",
         .registry = &registry,
         .mcp_mgr = &mcp_mgr,
+        .mcp_connect = &mcp_connect,
         .exclude_list = exclude_list,
         .mcp_allowlist = mcp_allowlist,
         .hooks_cfg = &hooks_cfg,
@@ -1478,6 +1607,10 @@ pub fn main(init: std.process.Init) !void {
 
     // Run
     if (print_mode) {
+        // Print mode is non-interactive: wait for the background MCP
+        // handshake so the prompt (and the JSONL event stream) see the MCP
+        // tools. The TUI path registers them via the tick hook instead.
+        if (mcp_connect) |*mc| mc.finish();
         const stdout = std.Io.File.stdout();
         if (mode_rpc) {
             // K2: JSONL command stream on stdin, events + responses on stdout.
@@ -1552,6 +1685,13 @@ pub fn main(init: std.process.Init) !void {
         // Load the persisted theme (settings "theme"); default dark when unset.
         t.applyThemeFromSettings();
         defer t.deinit();
+        // Background MCP connect: register the tools the moment the
+        // handshake thread finishes (see McpConnect). Runs on the main
+        // thread once per input-loop iteration.
+        if (mcp_connect) |*mc| {
+            t.tick_ctx = @ptrCast(mc);
+            t.tick_fn = &mcpTickHook;
+        }
         // Project trust ask (H4): pi TrustSelectorComponent runs before any
         // other interaction; choosing Trust hot-loads project resources via
         // the reload hook below.

@@ -1140,10 +1140,10 @@ pub fn load(io: std.Io, alloc: std.mem.Allocator, environ: std.process.Environ) 
 
     // 5. Built-in catalog providers (auth.json / env credentials), not
     // overridden in models.json. The full generated catalog (~23 providers,
-    // ~700 models across the four wire protocols) is embedded.
-    if (parseCatalog(alloc)) |*cat| {
-        defer cat.parsed.deinit();
-        if (cat.providers()) |cat_providers| {
+    // ~700 models across the four wire protocols) is embedded. Reuses the
+    // single parse from step 3 — parsing the ~165 KB catalog three times on
+    // every startup was measurable (std.json is slow; ~3x the cost).
+    if (cat_for_env.providers()) |cat_providers| {
             for (cat_providers.items) |item| {
                 const po = switch (item) {
                     .object => |o| o,
@@ -1196,7 +1196,6 @@ pub fn load(io: std.Io, alloc: std.mem.Allocator, environ: std.process.Environ) 
                 }
                 if (key.len > 0) alloc.free(key);
             }
-        }
     }
 
     // 6. Synthesize settings default model if still missing
@@ -1215,17 +1214,12 @@ pub fn load(io: std.Io, alloc: std.mem.Allocator, environ: std.process.Environ) 
                     break;
                 }
             }
-            var cat_holder: ?Catalog = null;
-            defer if (cat_holder) |*c| c.parsed.deinit();
-            cat_holder = parseCatalog(alloc);
             if (base.len == 0) {
-                if (cat_holder) |*c| {
-                    if (c.baseUrl(cfg.default_provider.?)) |bb| {
-                        base = bb;
-                        if (c.envVar(cfg.default_provider.?)) |env_name| {
-                            if (platform.envGet(environ, env_name)) |v| {
-                                key = std.mem.sliceTo(v, 0);
-                            }
+                if (cat_for_env.baseUrl(cfg.default_provider.?)) |bb| {
+                    base = bb;
+                    if (cat_for_env.envVar(cfg.default_provider.?)) |env_name| {
+                        if (platform.envGet(environ, env_name)) |v| {
+                            key = std.mem.sliceTo(v, 0);
                         }
                     }
                 }

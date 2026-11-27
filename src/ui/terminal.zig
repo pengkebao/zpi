@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const wmod = @import("width.zig");
 
 pub const is_windows = builtin.os.tag == .windows;
 
@@ -52,9 +53,20 @@ const Windows = struct {
     extern "kernel32" fn GetConsoleScreenBufferInfo(hConsoleOutput: windows.HANDLE, lpConsoleScreenBufferInfo: *CONSOLE_SCREEN_BUFFER_INFO) callconv(.winapi) c_int;
     extern "kernel32" fn FlushConsoleInputBuffer(hConsoleInput: windows.HANDLE) callconv(.winapi) c_int;
     extern "kernel32" fn SetConsoleDisplayMode(hConsole: windows.HANDLE, dwMode: u32, size: *COORD) callconv(.winapi) c_int;
+    extern "kernel32" fn SetConsoleCP(cp: u32) callconv(.winapi) c_int;
+    extern "kernel32" fn SetConsoleOutputCP(cp: u32) callconv(.winapi) c_int;
+    extern "kernel32" fn WriteFile(hFile: windows.HANDLE, lpBuffer: *const anyopaque, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: *u32, lpOverlapped: ?*const anyopaque) callconv(.winapi) c_int;
+
+    /// UTF-8 (Windows code page 65001). The TUI emits raw UTF-8 bytes; on a
+    /// console whose output code page is the system ANSI page (e.g. 936/GBK
+    /// on Chinese Windows) those bytes decode as the wrong text (乱码).
+    const CP_UTF8: u32 = 65001;
 
     const STD_INPUT_HANDLE: u32 = 0xFFFFFFF6;
     const STD_OUTPUT_HANDLE: u32 = 0xFFFFFFF4;
+
+    /// Output-mode bit that turns on ANSI/VT escape processing (wincon.h).
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
 
     /// The console input mode before raw mode, for restore.
     var saved_mode: ?u32 = null;
@@ -91,20 +103,75 @@ const Windows = struct {
         _ = FlushConsoleInputBuffer(h);
     }
 
-    /// Enable VT (ANSI escape) processing on stdout. conhost enables it by
-    /// default on Win10+; Windows Terminal always supports it. Idempotent.
+    /// Enable VT (ANSI escape) processing on stdout. Idempotent.
     ///
-    /// Uses SetConsoleDisplayMode(CONSOLE_DISPLAYMODE_EXTENDED = 1), which is
-    /// the cross-compile-safe equivalent of EnableVirtualTerminalProcessing
-    /// (the latter is missing from zig's mingw kernel32 import-lib stubs).
-    /// On Win10+ this turns on extended display mode (VT sequences); on older
-    /// systems it is a no-op that fails harmlessly.
+    /// Sets the ENABLE_VIRTUAL_TERMINAL_PROCESSING (0x4) bit via
+    /// SetConsoleMode — the same thing EnableVirtualTerminalProcessing does
+    /// internally (that export is missing from zig's mingw kernel32 stubs).
+    ///
+    /// NOT SetConsoleDisplayMode(CONSOLE_DISPLAYMODE_EXTENDED): that API
+    /// validates the console buffer size and fails with
+    /// ERROR_INVALID_PARAMETER on consoles with large scrollback (e.g.
+    /// 120x9001), leaving VT off — which prints every escape sequence
+    /// literally (garbled output in classic CMD/conhost).
     pub fn enableVirtualTerminal() void {
+        // Force UTF-8 for BOTH directions before any I/O: output so the raw
+        // UTF-8 bytes the TUI writes decode as the intended text, input so
+        // the console driver and any ANSI read path stay consistent with the
+        // UTF-8 the rest of the app assumes. Idempotent (no-op if already set).
+        _ = SetConsoleOutputCP(CP_UTF8);
+        _ = SetConsoleCP(CP_UTF8);
         const h = GetStdHandle(STD_OUTPUT_HANDLE);
+        var mode: u32 = 0;
+        if (GetConsoleMode(h, &mode) == 0) return;
+        _ = SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        calibrateAmbiguous(h);
+    }
+
+    /// Measure how THIS console's font renders the ambiguous-width glyph
+    /// classes the UI uses, and feed the results to the width model.
+    ///
+    /// conhost's default CJK font draws ↑↓←→, · and ■ full-cell (2) while
+    /// box drawing and • stay half-cell (1) — verified on a live console.
+    /// The layout must use the measured widths: a row right-aligned to the
+    /// last column that is actually wider than the terminal autowraps, the
+    /// screen scrolls one row, and the diff renderer desyncs (the stale
+    /// usage-line bug). Probes run at row 1 (the first frame repaints it)
+    /// and each probe clears its line again, so the user sees no flash.
+    fn calibrateAmbiguous(h: windows.HANDLE) void {
+        const up: []const u8 = "\xE2\x86\x91"; // ↑ U+2191
+        const mid: []const u8 = "\xC2\xB7"; // · U+00B7
+        const bullet: []const u8 = "\xE2\x80\xA2"; // • U+2022
+        const dash: []const u8 = "\xE2\x94\x80"; // ─ U+2500
+        const block: []const u8 = "\xE2\x96\x88"; // █ U+2588
+        const sq: []const u8 = "\xE2\x96\xA0"; // ■ U+25A0
+        wmod.setAmbigWidths(
+            probeCharWidth(h, up),
+            probeCharWidth(h, mid),
+            probeCharWidth(h, bullet),
+            probeCharWidth(h, dash),
+            probeCharWidth(h, block),
+            probeCharWidth(h, sq),
+        );
+    }
+
+    /// Rendered cell count of one UTF-8 char: VT-CUP to (1,1), write it, read
+    /// back the cursor column (1-based, so col-1 is the width). Falls back to
+    /// the Unicode default (1) on any failure. SetConsoleCursorPosition is
+    /// NOT usable: it fails with ERROR_INVALID_PARAMETER on consoles whose
+    /// scrollback buffer is large (9001 rows observed), while VT CUP works.
+    fn probeCharWidth(h: windows.HANDLE, utf8: []const u8) u32 {
+        var w: u32 = 0;
+        const cup: []const u8 = "\x1b[1;1H";
+        if (WriteFile(h, cup.ptr, @intCast(cup.len), &w, null) == 0) return 1;
+        if (WriteFile(h, utf8.ptr, @intCast(utf8.len), &w, null) == 0) return 1;
         var info: CONSOLE_SCREEN_BUFFER_INFO = undefined;
-        if (GetConsoleScreenBufferInfo(h, &info) == 0) return;
-        var size = info.dwSize;
-        _ = SetConsoleDisplayMode(h, 1, &size);
+        if (GetConsoleScreenBufferInfo(h, &info) == 0) return 1;
+        const col = info.dwCursorPosition.X; // 1-based
+        const width: u32 = if (col >= 2) 2 else 1;
+        const clr: []const u8 = "\x1b[1;1H\x1b[2K";
+        _ = WriteFile(h, clr.ptr, @intCast(clr.len), &w, null);
+        return width;
     }
 };
 

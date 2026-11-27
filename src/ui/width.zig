@@ -7,6 +7,31 @@
 
 const std = @import("std");
 
+// Measured console cell widths for the EAW-ambiguous glyph classes the UI
+// uses. On Windows conhost the console FONT decides how wide these render:
+// the default CJK font draws arrows (↑↓←→), · and ■ full-cell (2) while box
+// drawing (─│┌…) and • stay half-cell (1). Assuming the Unicode default (1)
+// for everything makes right-aligned rows overflow the terminal and autowrap
+// — the screen scrolls and the diff renderer desyncs (stale usage line).
+// terminal.calibrateAmbiguous() measures the real widths on the live console
+// at startup; the defaults (1) match Windows Terminal / Western fonts.
+pub var ambig_arrows: u32 = 1; // U+2190..U+21FF, U+2900..U+297F, U+2B00..U+2BFF
+pub var ambig_misc: u32 = 1; // U+00B7 ·, dashes/quotes/symbols (NOT the bullet)
+pub var ambig_bullet: u32 = 1; // U+2022 • (its own class: conhost draws it
+// half-cell while · is full-cell — one flag cannot cover both)
+pub var ambig_box: u32 = 1; // U+2500..U+257F box drawing
+pub var ambig_block: u32 = 1; // U+2580..U+259F block elements
+pub var ambig_shape: u32 = 1; // U+25A0..U+25CF geometric shapes
+
+pub fn setAmbigWidths(arrows: u32, misc: u32, bullet: u32, box: u32, block: u32, shape: u32) void {
+    ambig_arrows = arrows;
+    ambig_misc = misc;
+    ambig_bullet = bullet;
+    ambig_box = box;
+    ambig_block = block;
+    ambig_shape = shape;
+}
+
 /// Visual width (columns) of a UTF-8 string, counting wide chars as 2.
 pub fn visualWidth(s: []const u8) u32 {
     var w: u32 = 0;
@@ -99,6 +124,7 @@ fn runeWidth(r: u21) u32 {
     // FE0F is measured below instead of here.
     if (r >= 0x1F1E6 and r <= 0x1F1FF) return 2; // regional indicators
     if (emojiWide(r)) return 2;
+    if (ambigWidth(r)) |w| return w; // EAW-ambiguous: measured console width
     return 1;
 }
 
@@ -169,6 +195,28 @@ fn emojiWide(r: u21) bool {
     return false;
 }
 
+/// EAW-ambiguous classes: width is the MEASURED console width (see the
+/// ambig_* vars). Everything else ambiguous falls through to 1 — over-
+/// estimating is always safe (early truncation), under-estimating desyncs.
+fn ambigWidth(r: u21) ?u32 {
+    if ((r >= 0x2190 and r <= 0x21FF) or
+        (r >= 0x2900 and r <= 0x297F) or
+        (r >= 0x2B00 and r <= 0x2BFF)) return ambig_arrows;
+    if (r == 0x2022) return ambig_bullet; // • has its own measured class
+    if ((r >= 0x2000 and r <= 0x206F and r != 0x2022) or
+        r == 0x00B7 or
+        (r >= 0x2100 and r <= 0x214F) or
+        (r >= 0x2200 and r <= 0x22FF) or
+        (r >= 0x2300 and r <= 0x23FF) or
+        (r >= 0x2460 and r <= 0x24FF) or
+        r == 0x25E6 or
+        (r >= 0x2980 and r <= 0x2AFF)) return ambig_misc;
+    if (r >= 0x2500 and r <= 0x257F) return ambig_box;
+    if (r >= 0x2580 and r <= 0x259F) return ambig_block;
+    if (r >= 0x25A0 and r <= 0x25CF) return ambig_shape;
+    return null;
+}
+
 test "visualWidth ascii" {
     try std.testing.expectEqual(@as(u32, 5), visualWidth("hello"));
     try std.testing.expectEqual(@as(u32, 0), visualWidth(""));
@@ -198,6 +246,28 @@ test "visualWidth emoji" {
     try std.testing.expectEqual(@as(u32, 1), visualWidth("\xE2\x9A\xA0"));
     // 🎉 (U+1F389).
     try std.testing.expectEqual(@as(u32, 2), visualWidth("\xF0\x9F\x8E\x89"));
+}
+
+test "ambiguous widths follow the measured console model" {
+    const t = std.testing;
+    // Default (non-console / Western font): ambiguous = 1 column.
+    try t.expectEqual(@as(u32, 1), visualWidth("\xE2\x86\x91")); // ↑
+    try t.expectEqual(@as(u32, 1), visualWidth("\xE2\x94\x80")); // ─
+    // conhost's default CJK font (measured live): arrows/·/■ full-cell,
+    // box drawing + • half-cell.
+    setAmbigWidths(2, 2, 1, 1, 1, 2);
+    defer setAmbigWidths(1, 1, 1, 1, 1, 1);
+    try t.expectEqual(@as(u32, 2), visualWidth("\xE2\x86\x91")); // ↑
+    try t.expectEqual(@as(u32, 2), visualWidth("\xE2\x86\x93")); // ↓
+    try t.expectEqual(@as(u32, 2), visualWidth("\xC2\xB7")); // ·
+    try t.expectEqual(@as(u32, 1), visualWidth("\xE2\x80\xA2")); // •
+    try t.expectEqual(@as(u32, 1), visualWidth("\xE2\x94\x80")); // ─
+    try t.expectEqual(@as(u32, 2), visualWidth("\xE2\x96\xA0")); // ■
+    // Mixed line like the stats row: ↑ 12.3k ↓ 4.5k
+    try t.expectEqual(@as(u32, 16), visualWidth("\xE2\x86\x91 12.3k \xE2\x86\x93 4.5k"));
+    // CJK/ASCII unaffected by calibration.
+    try t.expectEqual(@as(u32, 2), visualWidth("\xE4\xB8\xAD")); // 中
+    try t.expectEqual(@as(u32, 1), visualWidth("A"));
 }
 
 test "prevCharStart / nextCharEnd" {
