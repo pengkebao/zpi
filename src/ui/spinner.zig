@@ -1,10 +1,18 @@
 //! Loading spinner component.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
-pub const SPINNER_FRAMES: [10][]const u8 = .{
-    "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏",
-};
+// Frame sets per platform. Windows conhost's default console font is a CJK
+// face (SimSun/NSimSun on zh-CN) that has NO braille glyphs: every braille
+// frame renders as the same .notdef box, so the spinner looks frozen (and
+// wrong). The 1/8-block fill (U+258F..U+2588) IS in the font (verified
+// against the installed font's cmap table) and reads as a loading bar.
+// POSIX terminal fonts have braille.
+pub const SPINNER_FRAMES: []const []const u8 = if (builtin.os.tag == .windows)
+    &.{ "\u{258F}", "\u{258E}", "\u{258D}", "\u{258C}", "\u{258B}", "\u{258A}", "\u{2589}", "\u{2588}", "\u{2589}", "\u{258A}", "\u{258B}", "\u{258C}", "\u{258D}", "\u{258E}" }
+else
+    &.{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
 
 pub const Loader = struct {
     frame: usize = 0,

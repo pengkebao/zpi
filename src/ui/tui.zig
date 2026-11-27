@@ -45,6 +45,16 @@ const terminal = @import("terminal.zig");
 const keys_windows = if (builtin.os.tag == .windows) @import("keys_windows.zig") else struct {
     pub fn dbgClose() void {}
 };
+const sanitize = @import("sanitize.zig");
+
+// The Windows console's CJK font (SimSun/NSimSun) has no dingbat glyphs:
+// ✓/✗ render as .notdef boxes. √ (U+221A) and × (U+00D7) ARE in the font
+// (verified against the installed font's cmap table), so they stand in on
+// Windows; POSIX terminals keep the prettier dingbats.
+const CHECK = if (builtin.os.tag == .windows) "\u{221A}" else "\u{2713}";
+const CROSS = if (builtin.os.tag == .windows) "\u{00D7}" else "\u{2717}";
+/// The compaction block's ✂ icon: not in the Windows CJK font either.
+const COMPACT_ICON = if (builtin.os.tag == .windows) "" else "\u{2702}";
 
 /// Test-only import so the in-file tests can build a session (kept out of
 /// non-test builds: the tools registry pulls in every tool module).
@@ -222,6 +232,17 @@ const StreamTool = struct {
 
 /// A 0-based screen cell (mouse gesture tracking).
 pub const MousePoint = struct { col: usize, row: usize };
+
+/// Sanitized copy in `alloc` (null on OOM). On Windows this drops the
+/// emoji/dingbat codepoints the console font renders as .notdef boxes;
+/// elsewhere it is a plain dupe.
+fn sanitizeAlloc(alloc: std.mem.Allocator, src: []const u8) ?[]u8 {
+    var sbuf: std.ArrayListUnmanaged(u8) = .empty;
+    defer sbuf.deinit(alloc);
+    if (sanitize.appendSanitized(alloc, &sbuf, src)) |_| {}
+    else |_| return null;
+    return sbuf.toOwnedSlice(alloc) catch null;
+}
 
 pub const TUI = struct {
     // ---- Completion menu types (G4) ----
@@ -533,6 +554,9 @@ pub const TUI = struct {
     model_name: []const u8,
     stream_text: std.array_list.Managed(u8),
     stream_thinking: std.array_list.Managed(u8),
+    /// Reusable scratch for sanitizing model-output deltas (stream_mutex
+    /// guards it: the SSE reader is the only appender).
+    sanitize_buf: std.ArrayListUnmanaged(u8) = .empty,
     prev_lines: std.array_list.Managed([]u8),
     /// Transcript height of the frame `prev_lines` holds (vertical-shift
     /// detection only compares same-sized regions).
@@ -1974,7 +1998,7 @@ pub const TUI = struct {
                 defer clean.deinit();
                 clean.appendSlice(if (selected) "\u{2192} " else "  ") catch return;
                 if (selected) clean.appendSlice(ACCENT()) catch return;
-                clean.appendSlice(if (self.isCurrentModel(idx)) "\u{2713} " else "  ") catch return;
+                clean.appendSlice(if (self.isCurrentModel(idx)) CHECK ++ " " else "  ") catch return;
                 clean.appendSlice(m.id) catch return;
                 clean.appendSlice(reset) catch return;
                 clean.appendSlice(" ") catch return;
@@ -3179,8 +3203,8 @@ pub const TUI = struct {
 
     /// pi ScopedModelsSelector.isEnabled: null = all enabled.
     fn modelScoped(self: *TUI, idx: usize) []const u8 {
-        if (self.scoped_models == null) return "\u{2713} enabled";
-        return if (self.isModelScoped(idx)) "\u{2713} enabled" else "\u{2717} disabled";
+        if (self.scoped_models == null) return CHECK ++ " enabled";
+        return if (self.isModelScoped(idx)) CHECK ++ " enabled" else CROSS ++ " disabled";
     }
 
     fn isModelScoped(self: *TUI, idx: usize) bool {
@@ -3344,7 +3368,7 @@ pub const TUI = struct {
             defer clean.deinit();
             clean.appendSlice(if (selected) "\u{2192} " else "  ") catch return;
             if (selected) clean.appendSlice(accent) catch return;
-            clean.appendSlice(if (lvl == self.session.thinking_level) "\u{2713} " else "  ") catch return;
+            clean.appendSlice(if (lvl == self.session.thinking_level) CHECK ++ " " else "  ") catch return;
             clean.appendSlice(lvl.name()) catch return;
             clean.appendSlice(reset) catch return;
             frame.append(self.alloc, clean.toOwnedSlice() catch return) catch return;
@@ -3491,7 +3515,7 @@ pub const TUI = struct {
             defer line.deinit();
             line.appendSlice(if (selected) "\u{2192} " else "  ") catch return;
             if (selected) line.appendSlice(accent) catch return;
-            line.appendSlice(if (std.mem.eql(u8, self.th_names[i], theme.active_name)) "\u{2713} " else "  ") catch return;
+            line.appendSlice(if (std.mem.eql(u8, self.th_names[i], theme.active_name)) CHECK ++ " " else "  ") catch return;
             line.appendSlice(self.th_names[i]) catch return;
             line.appendSlice(reset) catch return;
             frame.append(self.alloc, line.toOwnedSlice() catch return) catch return;
@@ -3724,7 +3748,7 @@ pub const TUI = struct {
             defer clean.deinit();
             clean.appendSlice(if (selected) "\u{2192} " else "  ") catch return;
             if (selected) clean.appendSlice(accent) catch return;
-            clean.appendSlice(if (self.isModelScoped(e2.model_idx orelse 0)) "\u{2713} " else "  ") catch return;
+            clean.appendSlice(if (self.isModelScoped(e2.model_idx orelse 0)) CHECK ++ " " else "  ") catch return;
             clean.appendSlice(e2.name) catch return;
             clean.appendSlice(reset) catch return;
             clean.appendSlice(muted) catch return;
@@ -7921,11 +7945,15 @@ pub const TUI = struct {
         // pi: the user message is markdown on the user background, with a
         // blank background row above and below and every row padded to the
         // full width. The block's scrollback index is kept for Ctrl+Up/Down.
+        // Display-only sanitization: the session (model context) keeps the
+        // raw text.
+        const clean = self.sanitizeCopy(text) orelse return;
+        defer self.alloc.free(clean);
         const n_before = self.scrollback.items.len;
         var block: std.ArrayListUnmanaged(u8) = .empty;
         defer block.deinit(self.alloc);
-        self.renderUserBlock(text, &block);
-        const raw = self.alloc.dupe(u8, text) catch null;
+        self.renderUserBlock(clean, &block);
+        const raw = self.alloc.dupe(u8, clean) catch null;
         self.finishBlock(&block, if (raw) |r| .{ .user = r } else .plain);
         self.rememberUserBlock(n_before);
     }
@@ -8093,11 +8121,15 @@ pub const TUI = struct {
         // header row.
         const trimmed = std.mem.trim(u8, text, " \n");
         if (trimmed.len == 0) return;
+        // Windows: drop emoji/dingbat codepoints the console font cannot
+        // render; the sanitized copy becomes the block's re-render source.
+        const clean = self.sanitizeCopy(trimmed) orelse return;
+        defer self.alloc.free(clean);
         var block: std.ArrayListUnmanaged(u8) = .empty;
         defer block.deinit(self.alloc);
-        self.renderAssistantBlock(trimmed, &block);
+        self.renderAssistantBlock(clean, &block);
         if (block.items.len == 0) return;
-        const raw = self.alloc.dupe(u8, trimmed) catch null;
+        const raw = self.alloc.dupe(u8, clean) catch null;
         self.finishBlock(&block, if (raw) |r| .{ .assistant = r } else .plain);
     }
 
@@ -8142,12 +8174,14 @@ pub const TUI = struct {
     pub fn addThinkingBlock(self: *TUI, text: []const u8) void {
         const trimmed = std.mem.trim(u8, text, " \n");
         if (trimmed.len == 0) return;
+        const clean = self.sanitizeCopy(trimmed) orelse return;
+        defer self.alloc.free(clean);
         var block: std.ArrayListUnmanaged(u8) = .empty;
         defer block.deinit(self.alloc);
-        self.renderThinkingBlock(trimmed, &block);
+        self.renderThinkingBlock(clean, &block);
         if (block.items.len == 0) return;
         const n_before = self.scrollback.items.len;
-        const raw = self.alloc.dupe(u8, trimmed) catch null;
+        const raw = self.alloc.dupe(u8, clean) catch null;
         self.finishBlock(&block, if (raw) |r| .{ .thinking = r } else .plain);
         if (self.scrollback.items.len > n_before) {
             self.thinking_blocks.append(self.alloc, self.scrollback.items.len - 1) catch {};
@@ -8213,7 +8247,7 @@ pub const TUI = struct {
             break :blk std.fmt.bufPrint(&text_buf, "({d} tokens).", .{info.tokens_before}) catch return;
         };
         block.appendSlice(self.alloc, BORDER_BASH()) catch return;
-        block.appendSlice(self.alloc, "● \x1b[0m\u{2702} Context compacted ") catch return;
+        block.appendSlice(self.alloc, "● \x1b[0m" ++ COMPACT_ICON ++ " Context compacted ") catch return;
         block.appendSlice(self.alloc, FG_MUTED()) catch return;
         block.appendSlice(self.alloc, tail) catch return;
         block.appendSlice(self.alloc, "\x1b[0m") catch return;
@@ -8350,10 +8384,17 @@ pub const TUI = struct {
             }
             self.invalidateLiveToolRowsLocked();
         }
+        const clean_args = self.sanitizeCopySession(start.arguments) orelse {
+            self.session.alloc.free(start.id);
+            self.session.alloc.free(start.name);
+            self.session.alloc.free(start.arguments);
+            return;
+        };
+        self.session.alloc.free(start.arguments);
         const entry = ToolEntry{
             .id = start.id,
             .name = start.name,
-            .args = start.arguments,
+            .args = clean_args,
             .started_ms = ss.nowMs(self.io),
         };
         self.tool_calls.append(self.session.alloc, entry) catch {
@@ -8380,10 +8421,17 @@ pub const TUI = struct {
     pub fn updatePendingToolArgs(self: *TUI, ev: agent.TurnEvent.ToolStart) void {
         for (self.tool_calls.items, 0..) |*e, i| {
             if (!e.pending or !std.mem.eql(u8, e.id, ev.id)) continue;
+            const clean_args = self.sanitizeCopySession(ev.arguments) orelse {
+                self.session.alloc.free(ev.name);
+                self.session.alloc.free(ev.id);
+                self.session.alloc.free(ev.arguments);
+                return;
+            };
             self.session.alloc.free(ev.name);
             self.session.alloc.free(ev.id);
             self.session.alloc.free(e.args);
-            e.args = ev.arguments;
+            self.session.alloc.free(ev.arguments);
+            e.args = clean_args;
             self.renderToolBlockAt(i);
             return;
         }
@@ -8400,10 +8448,17 @@ pub const TUI = struct {
                 self.session.alloc.free(st.name);
                 self.session.alloc.free(st.args);
             }
+            const clean_args = self.sanitizeCopySession(ev.arguments) orelse {
+                self.session.alloc.free(ev.id);
+                self.session.alloc.free(ev.name);
+                self.session.alloc.free(ev.arguments);
+                return;
+            };
+            self.session.alloc.free(ev.arguments);
             self.stream_tool = .{
                 .id = ev.id,
                 .name = ev.name,
-                .args = ev.arguments,
+                .args = clean_args,
             };
             self.stream_tool_gen += 1;
         }
@@ -8462,7 +8517,14 @@ pub const TUI = struct {
         defer if (result.image_mime) |m| self.session.alloc.free(m);
         for (self.tool_calls.items, 0..) |*e, i| {
             if (!e.pending or !std.mem.eql(u8, e.id, result.id)) continue;
-            e.result = result.content;
+            // Windows: drop emoji/dingbat codepoints the console font cannot
+            // render (bash output with emoji would show as .notdef boxes).
+            const clean = self.sanitizeCopySession(result.content) orelse {
+                self.session.alloc.free(result.content);
+                return;
+            };
+            self.session.alloc.free(result.content);
+            e.result = clean;
             e.is_error = result.is_error;
             e.duration_ms = result.duration_ms;
             e.pending = false;
@@ -8625,27 +8687,29 @@ pub const TUI = struct {
         var out: std.ArrayListUnmanaged(u8) = .empty;
         const w = &out;
         defer out.deinit(self.alloc);
-        var apple = false;
-        // TERM_PROGRAM is a macOS/Apple-terminal marker; on Windows the env
-        // value is irrelevant (the welcome header is the same either way).
+        var wordmark = false;
+        // TERM_PROGRAM is a macOS/Apple-terminal marker.
         if (platform.envGet(self.environ, "TERM_PROGRAM")) |tp| {
-            apple = std.mem.eql(u8, tp, "Apple_Terminal");
+            wordmark = std.mem.eql(u8, tp, "Apple_Terminal");
         }
         // Logo lines (top carries the version, bottom the first hint line —
         // pi withLogo(): hints start on the logo's second row).
         const version_line = std.fmt.allocPrint(self.alloc, "{s} v{s}\x1b[0m", .{ FG_MUTED(), VERSION }) catch return null;
         defer self.alloc.free(version_line);
-        if (apple) {
+        if (wordmark) {
             const wm = std.fmt.allocPrint(self.alloc, "{s}z\x1b[0m{s}pi\x1b[0m {s}", .{ LOGO_CORAL, LOGO_YELLOW, version_line }) catch return null;
             defer self.alloc.free(wm);
             w.appendSlice(self.alloc, wm) catch return null;
             w.appendSlice(self.alloc, "\n") catch return null;
         } else {
             const logo = std.fmt.allocPrint(self.alloc,
-                // top: bg blue fg coral ▀, then coral ▀█, padded to 4 cells
-                "{s}{s}\u{2580}\x1b[0m{s}\u{2580}\u{2588}\x1b[0m {s}\n" ++
-                    // bottom: blue █▀, space, yellow █
-                    "{s}\u{2588}\u{2580}\x1b[0m {s}\u{2588} {s}", .{ LOGO_BLUE_BG, LOGO_CORAL, LOGO_CORAL, version_line, LOGO_BLUE, LOGO_BLUE, LOGO_YELLOW }) catch return null;
+                // top: bg blue fg coral ▄, then coral ▄█, padded to 4 cells.
+                // ▄ (U+2584), not ▀ (U+2580): the Windows console's CJK font
+                // (SimSun/NSimSun) lacks ▀ but has ▄ (cmap-verified), so the
+                // logo renders on conhost instead of .notdef boxes.
+                "{s}{s}\u{2584}\x1b[0m{s}\u{2584}\u{2588}\x1b[0m {s}\n" ++
+                    // bottom: blue █▄, space, yellow █
+                    "{s}\u{2588}\u{2584}\x1b[0m {s}\u{2588}\x1b[0m", .{ LOGO_BLUE_BG, LOGO_CORAL, LOGO_CORAL, version_line, LOGO_BLUE, LOGO_YELLOW }) catch return null;
             defer self.alloc.free(logo);
             w.appendSlice(self.alloc, logo) catch return null;
         }
@@ -9877,6 +9941,31 @@ pub const TUI = struct {
     }
 
     /// Empty a live-stream buffer (spinner thread reads it under the mutex).
+    /// Sanitize a model-output delta into the reusable buffer (the caller
+    /// holds stream_mutex). On Windows this drops the emoji/dingbat code
+    /// points the console font renders as .notdef boxes; elsewhere it is a
+    /// verbatim copy. A trailing partial UTF-8 sequence is kept so the next
+    /// chunk can complete it.
+    fn sanitizedDelta(self: *TUI, text: []const u8) []const u8 {
+        self.sanitize_buf.clearRetainingCapacity();
+        if (sanitize.appendSanitized(self.alloc, &self.sanitize_buf, text)) |_| {
+            return self.sanitize_buf.items;
+        } else |_| return "";
+    }
+
+    /// Sanitized copy in the TUI allocator (null on OOM). On Windows this
+    /// drops the emoji/dingbat codepoints the console font renders as
+    /// .notdef boxes; elsewhere it is a plain dupe.
+    fn sanitizeCopy(self: *TUI, src: []const u8) ?[]u8 {
+        return sanitizeAlloc(self.alloc, src);
+    }
+
+    /// Session-allocator variant: tool-card text (args/results) is stored
+    /// under the session allocator.
+    fn sanitizeCopySession(self: *TUI, src: []const u8) ?[]u8 {
+        return sanitizeAlloc(self.session.alloc, src);
+    }
+
     /// Whether any streaming text exists (stream_mutex; len-only reads are
     /// otherwise racy against the network thread's appends).
     fn streamHasContent(self: *TUI) bool {
