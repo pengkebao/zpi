@@ -1271,7 +1271,7 @@ pub const TUI = struct {
             self.alloc.dupe(u8, cwd) catch return;
         defer self.alloc.free(base);
 
-        var dir = std.Io.Dir.cwd().openDir(self.io, base, .{}) catch {
+        var dir = std.Io.Dir.cwd().openDir(self.io, base, .{ .iterate = true }) catch {
             self.menu_mode = .hidden;
             return;
         };

@@ -161,7 +161,10 @@ fn scanDir(
     // Phase 2: no SKILL.md → load root .md files + recurse subdirs.
     // (e.name borrows the iterator's buffer, so it is consumed within the
     // loop body and never stored.)
-    var d = std.Io.Dir.cwd().openDir(io, dir, .{}) catch return;
+    // .iterate = true is REQUIRED on Windows: without it the dir handle lacks
+    // FILE_LIST_DIRECTORY and NtQueryDirectoryFile fails with ACCESS_DENIED
+    // (POSIX opens dirs read-only, so this only bites on Windows).
+    var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return;
     defer d.close(io);
     var it = d.iterateAssumeFirstIteration();
     while (it.next(io) catch null) |e| {

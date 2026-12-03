@@ -48,7 +48,8 @@ pub fn discover(
 }
 
 fn addDir(list: *std.array_list.Managed(Template), alloc: std.mem.Allocator, io: std.Io, dir_path: []const u8, scope: []const u8) void {
-    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return;
+    // .iterate = true is required on Windows (see skills.zig scanDir).
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return;
     defer dir.close(io);
     var it = dir.iterateAssumeFirstIteration();
     while (it.next(io) catch null) |entry| {
