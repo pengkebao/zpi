@@ -22,7 +22,12 @@ pub const EditorAction = enum { none, submit };
 // ---- debug insertion log (ZPI_EDITOR_LOG=<path>, Windows) ----
 // Records every insertChar/insertBytes/pasteText so "the console delivered
 // the key twice" can be told apart from "the editor inserted it twice".
-const edbg = struct {
+//
+// The kernel32 externs must stay behind a comptime platform switch: Zig
+// semantically analyses `log()` even when `open()` returns early on other
+// targets, and `callconv(.winapi)` resolves to a convention the darwin
+// LLVM backend rejects (aarch64_aapcs_win). Non-Windows builds get a no-op.
+const edbg = if (builtin.os.tag == .windows) struct {
     const windows = std.os.windows;
     extern "kernel32" fn CreateFileW(lpFileName: [*]const u16, dwDesiredAccess: u32, dwShareMode: u32, lpSecurityAttributes: ?*const anyopaque, dwCreationDisposition: u32, dwFlagsAndAttributes: u32, hTemplateFile: ?*anyopaque) callconv(.winapi) windows.HANDLE;
     extern "kernel32" fn WriteFile(hFile: windows.HANDLE, lpBuffer: *const anyopaque, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: *u32, lpOverlapped: ?*const anyopaque) callconv(.winapi) c_int;
@@ -71,6 +76,8 @@ const edbg = struct {
         var written: u32 = 0;
         _ = WriteFile(h, buf[0..n].ptr, @intCast(n), &written, null);
     }
+} else struct {
+    fn log(_: []const u8, _: []const u8) void {}
 };
 
 // Whether the CURRENT thread already holds the editor mutex. The editor is
