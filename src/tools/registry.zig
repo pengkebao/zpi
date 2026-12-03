@@ -1,6 +1,15 @@
 //! Tool registry and built-in tools: bash, read, write, edit, grep, find, ls.
 
 const std = @import("std");
+const image_resize = @import("image_resize.zig");
+/// Process-wide image policy mirrored from settings.json "images" by the
+/// TUI/main (pi images.autoResize / images.blockImages). Module-level
+/// because the read tool runs on the agent thread without a cfg pointer.
+pub const ImagePolicy = struct {
+    auto_resize: bool = true,
+    block_images: bool = false,
+};
+pub var image_policy: ImagePolicy = .{};
 const builtin = @import("builtin");
 const shell = @import("shell.zig");
 const truncate = @import("truncate.zig");
@@ -493,7 +502,30 @@ fn executeRead(_: *const Tool, args_json: []const u8, ctx: *ExecutionContext) To
     defer ctx.alloc.free(data);
 
     // ── Image path ───────────────────────────────────────────────
+    // pi read.js: images go through processImage (auto-resize to the
+    // model's limits: 2000x2000, ≤4.5 MB base64, PNG/JPEG whichever is
+    // smaller) before they enter the context. Formats the resizer cannot
+    // decode (gif/webp/bmp) are sent as-is, exactly like before.
     if (getImageMimeType(path)) |m| {
+        const note_base = "Read image file [{s}]";
+        if (image_resize.process(ctx.alloc, data, m, .{ .no_resize = !image_policy.auto_resize })) |r| {
+            defer ctx.alloc.free(r.data);
+            const note = if (r.was_resized)
+                std.fmt.allocPrint(ctx.alloc, note_base ++ "\n[Image: original {d}x{d}, displayed at {d}x{d}. Multiply coordinates by {d:.2} to map to original image.]", .{ r.mime, r.original_width, r.original_height, r.width, r.height, @as(f64, @floatFromInt(r.original_width)) / @as(f64, @floatFromInt(r.width)) }) catch
+                    return .{ .content = "error: oom", .is_error = true }
+            else
+                std.fmt.allocPrint(ctx.alloc, note_base, .{r.mime}) catch
+                    return .{ .content = "error: oom", .is_error = true };
+            const b64 = base64Encode(ctx.alloc, r.data) catch
+                return .{ .content = "error: oom", .is_error = true };
+            const mime_copy = ctx.alloc.dupe(u8, r.mime) catch
+                return .{ .content = note, .is_error = true, .image_data = b64 };
+            return .{ .content = note, .is_error = false, .image_data = b64, .image_mime = mime_copy };
+        } else |_| {
+            // Unsupported / corrupt for the resizer: fall back to sending
+            // the original bytes (pi keeps the original when its backend
+            // is unavailable).
+        }
         const b64 = base64Encode(ctx.alloc, data) catch
             return .{ .content = "error: oom", .is_error = true };
         const note = std.fmt.allocPrint(ctx.alloc, "Read image file [{s}] ({d} bytes)", .{ m, data.len }) catch

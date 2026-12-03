@@ -1078,11 +1078,15 @@ pub const Session = struct {
             // provider buffer, so clear any stale detail from a prior round.
             self.provider.setLastError(null);
 
-            // Call LLM (retries + abort-aware, see openai.zig)
+            // Call LLM (retries + abort-aware, see openai.zig). Non-vision
+            // models get the image-free wire copy (history keeps the image).
+            // Settings "Block images" (pi images.blockImages) strips image
+            // blocks from every request even when the model has vision.
+            const wire: []ai.OpenAiProvider.ChatMessage = if (self.model.supports_images and !tools.image_policy.block_images) wire_msgs.items else self.withoutImages(wire_msgs.items, tools.image_policy.block_images);
             aiprovider.streamDispatch(
                 self.provider,
                 self.model.id,
-                wire_msgs.items,
+                wire,
                 tools_json,
                 self.model.supports_images,
                 self.thinking_level,
@@ -1354,6 +1358,9 @@ pub const Session = struct {
                             .content = result.content,
                             .is_error = result.is_error,
                             .tool_name = tn_copy,
+                            // pi createToolResultMessage: `durationMs` travels
+                            // with the message so `Took` survives a reload.
+                            .duration_ms = result.duration_ms,
                         } });
                         // Image block (from the read tool). Ownership of
                         // image_data/image_mime moves into the message block.
@@ -1525,7 +1532,9 @@ pub const Session = struct {
     /// a tool error; post_tool_call runs observe-only. `slot` + `id` wire up
     /// the live output stream (bash streaming, pi tool_execution_update).
     fn execToolTimed(self: *Session, slot: usize, name: []const u8, id: []const u8, args_json: []const u8) tools.ToolResult {
-        const start = ss.nowMs(self.io);
+        // pi executePreparedToolCall: performance.now() (monotonic) before
+        // the call, `Math.round(now - startedAt)` after it.
+        const start = ss.monoMs(self.io);
         if (events.getGlobal()) |bus| {
             if (bus.emitBlocking(.{ .pre_tool_call = .{ .name = name, .args_json = args_json } })) |reason| {
                 // The hook's reason (hook stderr) is fed back to the model
@@ -1554,11 +1563,11 @@ pub const Session = struct {
                 .args_json = args_json,
                 .result = result.content,
                 .is_error = result.is_error,
-                .duration_ms = @intCast(ss.nowMs(self.io) - start),
+                .duration_ms = @intCast(@max(0, ss.monoMs(self.io) - start)),
             } });
         }
-        const elapsed = ss.nowMs(self.io) - start;
-        result.duration_ms = if (elapsed > 0) @intCast(elapsed) else 0;
+        const elapsed = @max(0, ss.monoMs(self.io) - start);
+        result.duration_ms = @intCast(elapsed);
         return result;
     }
 
@@ -1585,6 +1594,43 @@ pub const Session = struct {
             }
             try out.append(.{ .role = m.role, .blocks = m.blocks.items });
         }
+    }
+
+    /// The wire copy of the message list with every image block replaced by
+    /// a text note — for models without vision (pi getNonVisionImageNote:
+    /// "[Current model does not support images. The image will be omitted
+    /// from this request.]"). History is untouched; only the request changes.
+    /// Returns the original slice when nothing needs replacing.
+    fn withoutImages(self: *Session, msgs: []ai.OpenAiProvider.ChatMessage, blocked: bool) []ai.OpenAiProvider.ChatMessage {
+        const note = if (blocked)
+            "[Images are blocked by settings. The image will be omitted from this request.]"
+        else
+            "[Current model does not support images. The image will be omitted from this request.]";
+        var any = false;
+        for (msgs) |m| {
+            for (m.blocks) |b| {
+                if (b == .image) {
+                    any = true;
+                    break;
+                }
+            }
+            if (any) break;
+        }
+        if (!any) return msgs;
+        // Wire copy lives until the request completes (freed with the
+        // request's arena semantics: intentionally leaked like bash text).
+        var out = self.alloc.alloc(ai.OpenAiProvider.ChatMessage, msgs.len) catch return msgs;
+        for (msgs, 0..) |m, i| {
+            var blocks = std.array_list.Managed(msg.ContentBlock).init(self.alloc);
+            for (m.blocks) |b| {
+                switch (b) {
+                    .image => blocks.append(.{ .text = note }) catch {},
+                    else => blocks.append(b) catch {},
+                }
+            }
+            out[i] = .{ .role = m.role, .blocks = blocks.toOwnedSlice() catch &.{} };
+        }
+        return out;
     }
 
     fn execTool(self: *Session, slot: usize, name: []const u8, args_json: []const u8) tools.ToolResult {

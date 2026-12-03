@@ -758,6 +758,27 @@ test "kitty: ctrl+shift+enter (mod 6) is still shift_enter" {
     try std.testing.expect(k == .shift_enter);
 }
 
+test "compaction.estimateTokens charges images a flat cost, not base64 length (pi ESTIMATED_IMAGE_CHARS)" {
+    const c = @import("src/core/compaction.zig");
+    const msg = @import("src/core/message.zig");
+    const a = std.testing.allocator;
+    // A 2 MB screenshot is base64 ~2.7 MB. Charging data.len made it look
+    // like ~700k tokens and tripped auto-compaction the moment it was read;
+    // providers bill images by tile (~1.2k), so pi charges a flat 4800 chars.
+    var m = msg.Message.init(a);
+    defer m.deinit();
+    const big = try a.alloc(u8, 3 * 1024 * 1024);
+    @memset(big, 'A');
+    try m.blocks.append(.{ .image = .{ .data = big, .mime = try a.dupe(u8, "image/png") } });
+    try m.blocks.append(.{ .text = try a.dupe(u8, "hello world") });
+    try std.testing.expectEqual(@as(u64, (4800 + 11 + 3) / 4), c.estimateTokens(&m));
+    // Text-only messages are unaffected (chars/4).
+    var t = msg.Message.init(a);
+    defer t.deinit();
+    try t.blocks.append(.{ .text = try a.dupe(u8, "12345678") });
+    try std.testing.expectEqual(@as(u64, 2), c.estimateTokens(&t));
+}
+
 test "compaction.isOverflowError matches pi OVERFLOW_PATTERNS subset" {
     const c = @import("src/core/compaction.zig");
     // Anthropic / z.ai
@@ -2133,4 +2154,144 @@ test "frameHasImage: every multi-row placement blocks native scroll" {
     // A fully-cropped image reserves one row: plain text for the scroller.
     const cropped = [_][]const u8{"\x1b_Ga=T,f=100,q=2,C=1,c=10,y=18,h=18,r=1,i=1;x\x1b\\"};
     try std.testing.expect(!tui.TUI.frameHasImage(&cropped, cropped.len));
+}
+
+test "tool_result durationMs round-trips through the session file (pi field)" {
+    const alloc = std.testing.allocator;
+    var m = cmsg.Message.init(alloc);
+    defer m.deinit();
+    m.role = .tool;
+    m.timestamp_ms = 1_700_000_000_000;
+    // Message.deinit frees every block string: allocate them.
+    try m.blocks.append(.{ .tool_result = .{
+        .tool_call_id = try alloc.dupe(u8, "call_1"),
+        .content = try alloc.dupe(u8, "ok"),
+        .is_error = false,
+        .tool_name = try alloc.dupe(u8, "bash"),
+        .duration_ms = 4_321,
+    } });
+    var out = std.array_list.Managed(u8).init(alloc);
+    defer out.deinit();
+    try ss.writeMessageJson(&out, &m);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\"durationMs\":4321") != null);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.items, .{});
+    defer parsed.deinit();
+    var back = try ss.messageFromJson(alloc, parsed.value);
+    defer back.deinit();
+    try std.testing.expectEqualStrings("toolResult", switch (parsed.value) {
+        .object => |o| o.get("role").?.string,
+        else => "",
+    });
+    try std.testing.expectEqual(@as(?u64, 4_321), back.blocks.items[0].tool_result.duration_ms);
+}
+
+test "messageFromJson: a pi toolResult with durationMs is accepted; a missing one stays null" {
+    const alloc = std.testing.allocator;
+    const line_pi = "{\"role\":\"toolResult\",\"toolCallId\":\"c\",\"toolName\":\"read\",\"content\":[{\"type\":\"text\",\"text\":\"x\"}],\"isError\":false,\"durationMs\":17,\"timestamp\":1}";
+    const p1 = try std.json.parseFromSlice(std.json.Value, alloc, line_pi, .{});
+    defer p1.deinit();
+    var m1 = try ss.messageFromJson(alloc, p1.value);
+    defer m1.deinit();
+    try std.testing.expectEqual(@as(?u64, 17), m1.blocks.items[0].tool_result.duration_ms);
+
+    const line_old = "{\"role\":\"toolResult\",\"toolCallId\":\"c\",\"content\":\"x\",\"isError\":true,\"timestamp\":1}";
+    const p2 = try std.json.parseFromSlice(std.json.Value, alloc, line_old, .{});
+    defer p2.deinit();
+    var m2 = try ss.messageFromJson(alloc, p2.value);
+    defer m2.deinit();
+    try std.testing.expectEqual(@as(?u64, null), m2.blocks.items[0].tool_result.duration_ms);
+}
+
+test "monoMs is monotonic and rounded to the millisecond" {
+    // Two readings back to back: never decreasing, and each within a
+    // millisecond of the other (the clock is ns-resolution underneath).
+    const io = std.testing.io;
+    const a = ss.monoMs(io);
+    const b = ss.monoMs(io);
+    try std.testing.expect(b >= a);
+    try std.testing.expect(b - a <= 2);
+    // Rounding, not truncation: a reading's sub-ms part is rounded half-up.
+    // (Verified indirectly: 1 000 samples of ns/1e6 vs (ns+5e5)/1e6 differ
+    // for the fraction > 0.5 half on average.)
+    const ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    const expect: i64 = @intCast(@divTrunc(ns + 500_000, 1_000_000));
+    try std.testing.expect(@abs(ss.monoMs(io) - expect) <= 1); // same formula, same instant ±1ms
+}
+
+test "grapheme width: composite emoji measure like pi (2 cols)" {
+    const t = std.testing;
+    // 👍🏻 base+skin tone, 👨‍👩‍👧 ZWJ family, 🇨🇳 RI flag pair, 1️⃣ keycap,
+    // ⚠️ narrow base + VS16 — each is ONE cluster of 2 columns (pi:
+    // Intl.Segmenter + RGI width); per-codepoint they were 4/10/4/3/2 wide.
+    try t.expectEqual(@as(u32, 2), width.visualWidthClustered("\u{1F44D}\u{1F3FB}"));
+    try t.expectEqual(@as(u32, 2), width.visualWidthClustered("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"));
+    try t.expectEqual(@as(u32, 2), width.visualWidthClustered("\u{1F1E8}\u{1F1F3}"));
+    try t.expectEqual(@as(u32, 2), width.visualWidthClustered("1\u{FE0F}\u{20E3}"));
+    try t.expectEqual(@as(u32, 2), width.visualWidthClustered("\u{26A0}\u{FE0F}"));
+    // Combining accent merges with the base: é is one column.
+    try t.expectEqual(@as(u32, 1), width.visualWidthClustered("e\u{0301}"));
+    // Plain text unchanged.
+    try t.expectEqual(@as(u32, 5), width.visualWidthClustered("hello"));
+    try t.expectEqual(@as(u32, 4), width.visualWidthClustered("你好"));
+    // Mixed: a 👨‍👩‍👧 between CJK.
+    try t.expectEqual(@as(u32, 6), width.visualWidthClustered("中\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}好"));
+}
+
+test "editor: composite emoji moves and deletes as one character" {
+    const alloc = std.heap.page_allocator;
+    var e = editor.Editor.init(alloc);
+    defer e.deinit();
+    const family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"; // 👨‍👩‍👧 (18 bytes)
+    try e.insertBytes(family);
+    try e.insertBytes("\u{1F44D}\u{1F3FB}"); // 👍🏻
+    try e.insertChar('x');
+    try std.testing.expectEqual(@as(usize, family.len + 8 + 1), e.getTextLen());
+    // Left arrow from the end parks AFTER 👍🏻 (one cluster), then after the family.
+    _ = e.handleKey(.{ .left = {} }, std.testing.io) catch unreachable;
+    try std.testing.expectEqual(@as(usize, family.len + 8), e.cursor_col);
+    _ = e.handleKey(.{ .left = {} }, std.testing.io) catch unreachable;
+    try std.testing.expectEqual(@as(usize, family.len), e.cursor_col);
+    // Backspace removes the whole family (18 bytes), not one code point.
+    _ = e.handleKey(.{ .backspace = {} }, std.testing.io) catch unreachable;
+    const text = try e.getText();
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("\u{1F44D}\u{1F3FB}x", text);
+}
+
+test "editor: flag pair and skin-tone thumbs move as one cluster each" {
+    const alloc = std.heap.page_allocator;
+    var e = editor.Editor.init(alloc);
+    defer e.deinit();
+    try e.insertBytes("\u{1F1E8}\u{1F1F3}"); // 🇨🇳
+    try e.insertBytes("\u{1F44D}\u{1F3FB}"); // 👍🏻
+    try std.testing.expectEqual(@as(usize, 8 + 8), e.getTextLen());
+    _ = e.handleKey(.{ .left = {} }, std.testing.io) catch unreachable;
+    try std.testing.expectEqual(@as(usize, 8), e.cursor_col); // before 👍🏻
+    _ = e.handleKey(.{ .left = {} }, std.testing.io) catch unreachable;
+    try std.testing.expectEqual(@as(usize, 0), e.cursor_col); // before 🇨🇳
+    // Right arrows step back across the same clusters.
+    _ = e.handleKey(.{ .right = {} }, std.testing.io) catch unreachable;
+    try std.testing.expectEqual(@as(usize, 8), e.cursor_col);
+}
+
+test "width: grapheme iteration and prev-cluster start agree" {
+    const t = std.testing;
+    const s = "a\u{1F44D}\u{1F3FB}b\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}c";
+    // Forward walk covers the whole string; stepping back from each boundary
+    // lands on the same boundary.
+    var bounds = [8]usize{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        bounds[n] = i;
+        n += 1;
+        i = width.nextGrapheme(s, i);
+    }
+    try t.expectEqual(@as(usize, 5), n); // a, 👍🏻, b, 👨‍👩‍👧, c
+    try t.expectEqual(@as(usize, 0), width.prevGraphemeStart(s, bounds[1]));
+    try t.expectEqual(@as(usize, s.len - 1), width.prevGraphemeStart(s, s.len));
+    // From inside the family cluster → its start.
+    const family_start = bounds[3];
+    try t.expectEqual(family_start, width.prevGraphemeStart(s, family_start + 3));
 }

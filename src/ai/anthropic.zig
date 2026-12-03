@@ -177,7 +177,6 @@ pub const AnthropicProvider = struct {
         supports_images: bool,
         thinking_level: config.ThinkingLevel,
     ) !void {
-        _ = supports_images;
         try body.appendSlice("{");
         try writeField(body, "model", model);
         try body.append(',');
@@ -299,7 +298,24 @@ pub const AnthropicProvider = struct {
                             if (tr.is_error) try body.appendSlice(",\"is_error\":true");
                             try body.appendSlice(",\"content\":[{\"type\":\"text\",\"text\":");
                             try writeJsonStr(body, tr.content);
-                            try body.appendSlice("}]}");
+                            try body.appendSlice("}]");
+                            // Images from the same tool result ride INSIDE the
+                            // tool_result content array (Anthropic accepts
+                            // image blocks there; this is where a `read` of a
+                            // screenshot must land so the model can see it).
+                            if (supports_images) {
+                                for (m.blocks) |ob| switch (ob) {
+                                    .image => |img| {
+                                        try body.appendSlice(",{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":");
+                                        try writeJsonStr(body, img.mime);
+                                        try body.appendSlice(",\"data\":");
+                                        try writeJsonStr(body, img.data);
+                                        try body.appendSlice("}}");
+                                    },
+                                    else => {},
+                                };
+                            }
+                            try body.append('}');
                         },
                         else => {},
                     };

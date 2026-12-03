@@ -1,11 +1,11 @@
-//! Terminal platform layer: raw mode, window size, input flushing.
+﻿//! Terminal platform layer: raw mode, window size, input flushing.
 //!
 //! POSIX: termios (tcgetattr/tcsetattr), TIOCGWINSZ, tcflush.
-//! Windows: console mode (SetConsoleMode), GetConsoleScreenBufferInformation,
+//! Windows: console mode (SetConsoleMode), GetConsoleScreenBufferInfo,
 //! FlushConsoleInputBuffer. The TUI's ANSI output path is unchanged on both
-//! — Windows Terminal / conhost with VT mode enabled interpret the same
-//! escape sequences (VT enablement is done by the caller via
-//! `enableVirtualTerminal`).
+//! — conhost with VT mode enabled (via `enableVirtualTerminal`, which sets
+//! ENABLE_VIRTUAL_TERMINAL_PROCESSING on the output handle) and Windows
+//! Terminal interpret the same escape sequences.
 //!
 //! NOTE: Zig 0.14+ has no top-level `if (comptime) { }` blocks — platform
 //! selection is `pub const X = if (is_windows) Win else Posix;`.
@@ -64,7 +64,11 @@ const Windows = struct {
 
     const STD_INPUT_HANDLE: u32 = 0xFFFFFFF6;
     const STD_OUTPUT_HANDLE: u32 = 0xFFFFFFF4;
-
+    // Input mode flags (wincon.h): mouse/wheel events are only delivered
+    // when ENABLE_MOUSE_INPUT is set — raw mode is NOT zero, it is
+    // "mouse on, everything else off" (keys arrive unbuffered without
+    // ENABLE_LINE_INPUT either way).
+    const ENABLE_MOUSE_INPUT: u32 = 0x0010;
     /// Output-mode bit that turns on ANSI/VT escape processing (wincon.h).
     const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
 
@@ -76,10 +80,12 @@ const Windows = struct {
         var mode: u32 = 0;
         if (GetConsoleMode(h, &mode) == 0) return;
         saved_mode = mode;
-        // No line buffering / echo / window / mouse / quick-edit: every key
-        // arrives as a KEY_EVENT the app can read immediately (the raw-mode
-        // equivalent).
-        _ = SetConsoleMode(h, 0);
+        // No line buffering / echo / window / quick-edit: every key arrives
+        // as a KEY_EVENT the app can read immediately. Mouse input STAYS ON
+        // (ENABLE_MOUSE_INPUT): the app implements wheel scrolling and text
+        // selection from MOUSE_EVENTs, so clearing the mode to 0 would
+        // silently kill all wheel/pointer events.
+        _ = SetConsoleMode(h, ENABLE_MOUSE_INPUT);
     }
 
     pub fn leaveRawMode() void {
@@ -105,9 +111,12 @@ const Windows = struct {
 
     /// Enable VT (ANSI escape) processing on stdout. Idempotent.
     ///
-    /// Sets the ENABLE_VIRTUAL_TERMINAL_PROCESSING (0x4) bit via
-    /// SetConsoleMode — the same thing EnableVirtualTerminalProcessing does
-    /// internally (that export is missing from zig's mingw kernel32 stubs).
+    /// Uses SetConsoleMode(ENABLE_VIRTUAL_TERMINAL_PROCESSING) — the same
+    /// call EnableVirtualTerminalProcessing wraps (which is missing from
+    /// zig's mingw kernel32 import-lib stubs, so we set the flag directly).
+    /// conhost does NOT enable VT by default (garbage output until this is
+    /// called); Windows Terminal accepts VT regardless, so the call is a
+    /// harmless no-op there.
     ///
     /// NOT SetConsoleDisplayMode(CONSOLE_DISPLAYMODE_EXTENDED): that API
     /// validates the console buffer size and fails with
@@ -124,6 +133,7 @@ const Windows = struct {
         const h = GetStdHandle(STD_OUTPUT_HANDLE);
         var mode: u32 = 0;
         if (GetConsoleMode(h, &mode) == 0) return;
+        if (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0) return;
         _ = SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
         calibrateAmbiguous(h);
     }

@@ -72,6 +72,153 @@ pub fn utf8Len(lead: u8) usize {
     return if (lead < 0xE0) 2 else if (lead < 0xF0) 3 else 4;
 }
 
+// ---- Grapheme clusters (pi: Intl.Segmenter granularity "grapheme") ----
+// A user-perceived character can span several code points: 👍🏻 (base + skin
+// tone), 👨‍👩‍👧 (ZWJ sequence), 🇨🇳 (two regional indicators), e + combining
+// accent. Measuring/editing per code point desyncs the cursor from what the
+// terminal actually draws (pi measures per cluster and never has that
+// problem). These helpers treat the joiner run after a base as ONE cluster.
+
+/// True when `cp` extends the previous character instead of starting one.
+/// pi's cluster rule: ZWJ (infix joiner), skin-tone modifiers and VS16 (emoji
+/// presentation) attach backward; other variation selectors and most marks
+/// attach forward (extended grapheme; conservative vs Intl.Segmenter's
+/// extended_pictographic check, which we don't have tables for).
+fn joinsPrev(cp: u21) bool {
+    if (cp == 0x200D) return true; // ZWJ
+    if (cp >= 0x1F3FB and cp <= 0x1F3FF) return true; // skin tones
+    if (cp == 0xFE0F) return true; // emoji VS
+    if (cp >= 0xFE00 and cp <= 0xFE0E) return true; // other variation selectors
+    if (cp >= 0x0300 and cp <= 0x036F) return true; // combining marks
+    if (cp >= 0x200B and cp <= 0x200F) return false; // zero-width space etc. do NOT join
+    if (cp >= 0x1AB0 and cp <= 0x1AFF) return true; // combining ext
+    if (cp >= 0x20D0 and cp <= 0x20FF) return true; // combining marks for symbols
+    if (cp >= 0xFE20 and cp <= 0xFE2F) return true; // combining half marks
+    return false;
+}
+
+fn isRI(cp: u21) bool {
+    return cp >= 0x1F1E6 and cp <= 0x1F1FF;
+}
+
+/// End offset (exclusive) of the grapheme cluster starting at `start`:
+/// the base character plus every joiner that follows it. An ASCII base can
+/// still carry joiners (e + U+0301 = é), so there is no byte-count fast
+/// path beyond the single trailing joiner check.
+pub fn graphemeEnd(s: []const u8, start: usize) usize {
+    if (start >= s.len) return s.len;
+    var end = nextCharEnd(s, start);
+    while (end < s.len) {
+        const ce = nextCharEnd(s, end);
+        const r = decodeCp(s[end..ce]) orelse break;
+        if (r == 0x200D) {
+            // ZWJ merges the joiner AND the following character into this
+            // cluster (👨 + ZWJ + 👩 + ZWJ + 👧 = one glyph).
+            end = if (ce < s.len) nextCharEnd(s, ce) else ce;
+            continue;
+        }
+        if (joinsPrev(r)) {
+            end = ce;
+            continue;
+        }
+        // Two regional indicators form one cluster (a flag).
+        if (isRI(r)) {
+            const be = nextCharEnd(s, start);
+            if (decodeCp(s[start..be])) |base| {
+                if (isRI(base)) {
+                    end = ce;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    return end;
+}
+
+/// Start offset of the grapheme cluster immediately before byte offset
+/// `col` (backspace / left-arrow step). Never lands inside a cluster.
+pub fn prevGraphemeStart(s: []const u8, col: usize) usize {
+    if (col == 0) return 0;
+    var start = prevCharStart(s, col);
+    while (start > 0) {
+        const ps = prevCharStart(s, start);
+        // The char before `start` belongs to the same cluster when it is a
+        // ZWJ (joins across), when `start`'s char is a backward joiner, or
+        // when both are regional indicators (flag pair).
+        const r_prev = decodeCp(s[ps..start]) orelse break;
+        const r_here = decodeCp(s[start..nextCharEnd(s, start)]) orelse break;
+        if (!(r_prev == 0x200D or joinsPrev(r_here) or (isRI(r_prev) and isRI(r_here)))) break;
+        start = ps;
+    }
+    return start;
+}
+
+fn decodeCp(bytes: []const u8) ?u21 {
+    if (bytes.len == 0) return null;
+    const b = bytes[0];
+    if (b < 0x80) return b;
+    var r: u21 = switch (b) {
+        0xC0...0xDF => @as(u21, b) & 0x1F,
+        0xE0...0xEF => @as(u21, b) & 0x0F,
+        0xF0...0xF7 => @as(u21, b) & 0x07,
+        else => return null,
+    };
+    for (bytes[1..]) |c| {
+        if (c & 0xC0 != 0x80) return null;
+        r = (r << 6) | @as(u21, c & 0x3F);
+    }
+    return r;
+}
+
+/// Width of the grapheme cluster starting at `start` — 2 columns when the
+/// cluster is emoji-ish (pictograph base, ZWJ run, RI pair, or anything
+/// carrying VS16/keycap — what terminals draw as one wide glyph), else the
+/// base's width.
+pub fn graphemeWidth(s: []const u8, start: usize) u32 {
+    const end = graphemeEnd(s, start);
+    if (end == start) return 0;
+    // Pure-ASCII single char: the hot path.
+    if (end == start + 1 and s[start] < 0x80) return 1;
+    const cluster = s[start..end];
+    if (clusterIsEmoji(cluster)) return 2;
+    const base_end = nextCharEnd(cluster, 0);
+    return runeWidth(decodeCp(cluster[0..base_end]) orelse return 1);
+}
+
+/// Heuristic mirroring pi's couldBeEmoji + RGI test, narrowed to what makes
+/// a cluster render wide: pictographs, ZWJ joins, RI pairs, keycaps, VS16.
+fn clusterIsEmoji(cluster: []const u8) bool {
+    // VS16 forces emoji presentation: ⚠️ ©️ 1️⃣ render as one wide cell.
+    if (std.mem.indexOf(u8, cluster, "\xef\xb8\x8f") != null) return true; // FE0F
+    // ZWJ sequence (family, professions, …) — one wide glyph.
+    if (std.mem.indexOf(u8, cluster, "\xe2\x80\x8d") != null) return true; // ZWJ
+    const base_end = nextCharEnd(cluster, 0);
+    const base = decodeCp(cluster[0..base_end]) orelse return false;
+    if (base >= 0x1F000 and base <= 0x1FAFF) return true; // pictographs & supplements
+    if (isRI(base)) return true; // regional indicator (pair)
+    return false;
+}
+
+/// Advance to the start of the next grapheme cluster (for iteration).
+pub fn nextGrapheme(s: []const u8, start: usize) usize {
+    return graphemeEnd(s, start);
+}
+
+/// Display width of `s`, measuring grapheme clusters instead of single code
+/// points (pi visibleWidth, which runs Intl.Segmenter). `text` and friends
+/// stay per-codepoint: they are used on styled/ANSI-carrying fragments where
+/// the cluster boundaries are already respected by construction.
+pub fn visualWidthClustered(s: []const u8) u32 {
+    var w: u32 = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        w += graphemeWidth(s, i);
+        i = graphemeEnd(s, i);
+    }
+    return w;
+}
+
 /// Start byte offset of the character immediately before `col` in `line`.
 /// Backspace should delete from this offset to `col` (a whole character), not
 /// just one byte — otherwise a 3-byte CJK char needs three backspaces.
