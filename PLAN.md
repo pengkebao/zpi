@@ -66,7 +66,7 @@ zpi 扩展系统             →  src/ext/                   (扩展点、钩子
 
 | 工具 | pi | rpi-zig | 差距 |
 |---|---|---|---|
-| read | ✅ 文本+图片 | ✅ | 图片 base64+image 块、truncateHead 截断+pi 提示；缺图片 resize/转换（零依赖限制） |
+| read | ✅ 文本+图片 | ✅ | 图片 base64+image 块、truncateHead 截断+pi 提示；**图片 resize 已实现**（纯 Zig：PNG/JPEG 解码 → Lanczos3 → PNG/JPEG 择小，2000×2000/4.5MB，与 pi 常量一致；见 `src/tools/image_resize.zig`） |
 | bash | ✅ | ✅ | 真 timeout + abort + truncateTail 截断 + 临时文件；缺 stdin/进程组杀 |
 | edit | ✅ | ✅ | `edit_diff.zig`：BOM/行尾探测+LF 归一化、fuzzy 匹配（尾随空白/智能引号/破折号归一，精确优先）、多 edit 全部对原始内容匹配（非增量）、唯一性/重叠检测、行号 diff 渲染（4 行上下文+`...` 折叠）；CRLF 保留 |
 | write | ✅ | ✅ | |
@@ -260,6 +260,8 @@ parse 请求体掩盖——google E2E 抓到 parts 数组 `[,` 非法 JSON）；
 
 > **E1/E2 已完成**：`shell.zig`（ShellConfig/ExecOptions/ExecResult，双 reader 线程 + 主线程轮询，kill/wait 互斥）+ `truncate.zig`（truncateTail/truncateHead，双限制取先触发者，formatSize）+ bash 工具重写（timeout/abort/截断/临时文件）。E2E 验证：echo 成功、timeout 1s 杀 sleep 5、seq 5000 截断到 3001-5000 + 临时文件 5000 行、0 泄漏。
 >
+> **E9 图片 resize（pi processImage 对等）**：`src/tools/image_resize.zig`（流程 + Lanczos3 分离重采样，预乘 alpha）+ `image_png.zig`（PNG 解码：1/2/4/8/16-bit、gray/RGB/RGBA/palette、tRNS 色键与调色板透明、Adam7 隔行、全部 5 种 filter；编码：RGB/RGBA 自动选择 + std zlib）+ `image_jpeg.zig`（JPEG 解码：baseline + progressive（DC/AC first/refine，EOBRUN 严格按 libjpeg jdphuff）、gray/YCbCr/CMYK/YCCK、4:4:4/4:2:2/4:2:0/4:1:1 三角形 fancy 上采样、restart markers、奇数尺寸；编码：baseline 4:4:4，Annex-K Huffman，libjpeg 量化公式，alpha 合成白底）。策略与 pi image-resize-core 一致：尺寸内且 base64<4.5MB 直通；否则缩到 2000×2000 内，PNG 与 JPEG(q80/85/70/55/40) 择小；仍超则 0.75× 递减。read 工具接入：resize 后带 `[Image: original WxH, displayed at WxH. Multiply coordinates by K]` 提示（pi formatDimensionNote）。gif/webp/bmp 无法解码时原样发送。验证：32 单测/模块，PIL 逐像素比对（4:4:4 误差 ≤4，4:2:0 fancy ≤40 边缘），PIL 验证 zpi 编码的 JPEG 有效；4000×3000 照片 4MB→110KB（2.8%），ReleaseFast 975ms。
+
 > **E3/E8 已完成**：read 工具重写（图片扩展名探测 + `readFileAlloc` + base64 + image 块；文本 offset/limit + `truncateHead` + pi 同款截断提示）+ `ImageBlock` content block（deinit/clone/token 估算/HTML 导出）+ openai provider 图片编码（tool 结果只发文本，图片作为后续 user 消息 `image_url`，`Model.supports_images` 门控）。E2E 验证：小文件无截断、big.txt 3000 行截断到 1-2000 + `Use offset=2001`、test.png 读图 + 模型正确描述红色 PNG、0 泄漏。
 >
 > **E5 已完成**：`match.zig`（原生 glob `**`/`*`/`?` + basic regex `.` `*` `+` `?` `[...]` `^` `$`，6 单测）+ grep/find/ls 全部原生实现（`Dir.walk`/`Dir.iterate`，不 shell 出去）：grep（pattern/path/glob/ignore_case/literal/limit，skip 噪声目录，行截 500 字符，100 匹配/50KB 截断+notice）；find（pattern/path/limit，glob 匹配，1000/50KB 截断+notice）；ls（path/limit，case-insensitive 排序，目录加 / 后缀，含 dotfiles，500/50KB 截断+notice）。顺带修复 read 工具 `lines` 数组的 duped 行未释放泄漏。验证：13 用例功能测试全过 + 14 用例 SafeAllocator 泄漏检测 0 泄漏 + ls E2E（release 二进制）正确排序/目录后缀。
