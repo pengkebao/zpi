@@ -3515,10 +3515,17 @@ pub const TUI = struct {
         }
         // Point the global name at the cfg-owned string (stable for the app
         // lifetime) so the ✓ marker and /settings row can compare against it.
+        // `name` may BE cfg.theme_name (applyThemeFromSettings passes it
+        // through): dup first, free after — freeing first turned this into a
+        // use-after-free that segfaulted on startup under a Debug allocator.
         if (self.cfg) |cfg| {
+            const owned = self.alloc.dupe(u8, name) catch {
+                if (cfg.theme_name) |old| theme.active_name = old;
+                return true;
+            };
             if (cfg.theme_name) |old| self.alloc.free(old);
-            cfg.theme_name = self.alloc.dupe(u8, name) catch null;
-            if (cfg.theme_name) |owned| theme.active_name = owned;
+            cfg.theme_name = owned;
+            theme.active_name = owned;
         }
         return true;
     }
@@ -11015,10 +11022,31 @@ pub const TUI = struct {
                 t.spinner_frame = (t.spinner_frame + 1) % spinner.SPINNER_FRAMES.len;
                 last_glyph_advance = now;
             }
+            // Live `Elapsed X.Xs` on pending shell calls (pi toolTimerText:
+            // a 1 s setInterval → context.invalidate()). It must live HERE:
+            // during a turn the main thread is blocked inside runPrompt and
+            // its tick branch never runs, so the row only moved when bash
+            // happened to emit output (updatePendingTool repaints the
+            // block). Rebuild the pending blocks once a second; the
+            // redrawLocked below then paints the fresh text.
+            _ = t.tickToolTimerLocked(now);
             t.redrawLocked();
             t.render_mutex.unlock(io);
             std.Io.sleep(io, std.Io.Duration.fromMilliseconds(22), .real) catch break;
         }
+    }
+
+    /// Repaint pending shell-call blocks when a second has passed since the
+    /// last repaint (pi: setInterval(1000)). Caller holds render_mutex.
+    /// Returns true when a repaint happened.
+    fn tickToolTimerLocked(self: *TUI, now_ms: i64) bool {
+        if (!self.anyPendingShellTool()) return false;
+        if (now_ms < self.last_tool_timer_ms or now_ms - self.last_tool_timer_ms < 1000) return false;
+        self.last_tool_timer_ms = now_ms;
+        for (self.tool_calls.items, 0..) |e, i| {
+            if (e.pending) self.renderToolBlockAtLocked(i);
+        }
+        return true;
     }
 
     pub fn run(self: *TUI) !void {
@@ -11124,15 +11152,7 @@ pub const TUI = struct {
                 // when one exists; otherwise a tick with no work draws
                 // nothing (unconditional redraws here used to chatter the
                 // pipe byte-silently-but-constantly).
-                const tool_timer_ticked = blk: {
-                    if (!self.anyPendingShellTool()) break :blk false;
-                    if (now_ms < self.last_tool_timer_ms or now_ms - self.last_tool_timer_ms < 1000) break :blk false;
-                    self.last_tool_timer_ms = now_ms;
-                    for (self.tool_calls.items, 0..) |e, i| {
-                        if (e.pending) self.renderToolBlockAtLocked(i);
-                    }
-                    break :blk true;
-                };
+                const tool_timer_ticked = self.tickToolTimerLocked(now_ms);
                 const need = drag_ticked or self.wheel_frame_pending or scrollbar_ticked or tool_timer_ticked or
                     (had_flash and self.flash_msg == null);
                 self.wheel_frame_pending = false;
