@@ -758,6 +758,27 @@ test "kitty: ctrl+shift+enter (mod 6) is still shift_enter" {
     try std.testing.expect(k == .shift_enter);
 }
 
+test "compaction.estimateTokens charges images a flat cost, not base64 length (pi ESTIMATED_IMAGE_CHARS)" {
+    const c = @import("src/core/compaction.zig");
+    const msg = @import("src/core/message.zig");
+    const a = std.testing.allocator;
+    // A 2 MB screenshot is base64 ~2.7 MB. Charging data.len made it look
+    // like ~700k tokens and tripped auto-compaction the moment it was read;
+    // providers bill images by tile (~1.2k), so pi charges a flat 4800 chars.
+    var m = msg.Message.init(a);
+    defer m.deinit();
+    const big = try a.alloc(u8, 3 * 1024 * 1024);
+    @memset(big, 'A');
+    try m.blocks.append(.{ .image = .{ .data = big, .mime = try a.dupe(u8, "image/png") } });
+    try m.blocks.append(.{ .text = try a.dupe(u8, "hello world") });
+    try std.testing.expectEqual(@as(u64, (4800 + 11 + 3) / 4), c.estimateTokens(&m));
+    // Text-only messages are unaffected (chars/4).
+    var t = msg.Message.init(a);
+    defer t.deinit();
+    try t.blocks.append(.{ .text = try a.dupe(u8, "12345678") });
+    try std.testing.expectEqual(@as(u64, 2), c.estimateTokens(&t));
+}
+
 test "compaction.isOverflowError matches pi OVERFLOW_PATTERNS subset" {
     const c = @import("src/core/compaction.zig");
     // Anthropic / z.ai

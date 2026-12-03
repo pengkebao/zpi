@@ -22,6 +22,14 @@ pub const DEFAULT_SETTINGS = Settings{ .enabled = true, .reserve_tokens = 16384,
 // ── Token estimation ────────────────────────────────────────────────
 
 /// Conservative chars/4 estimate for one message (pi: estimateTokens).
+///
+/// Images are charged a FLAT cost, not their base64 length: pi uses
+/// ESTIMATED_IMAGE_CHARS = 4800 (≈ 1200 tokens). Charging `data.len` made a
+/// single 2 MB screenshot look like ~700k tokens and trip auto-compaction
+/// the moment it was read, while the provider actually bills images by tile
+/// count (~1–1.6k tokens), independent of base64 size.
+pub const ESTIMATED_IMAGE_CHARS: u64 = 4800;
+
 pub fn estimateTokens(m: *const msg.Message) u64 {
     var chars: u64 = 0;
     for (m.blocks.items) |b| {
@@ -30,7 +38,7 @@ pub fn estimateTokens(m: *const msg.Message) u64 {
             .thinking => |t| chars += t.len,
             .tool_call => |tc| chars += tc.name.len + tc.arguments.len,
             .tool_result => |tr| chars += tr.content.len,
-            .image => |img| chars += img.data.len,
+            .image => chars += ESTIMATED_IMAGE_CHARS,
         }
     }
     return (chars + 3) / 4;

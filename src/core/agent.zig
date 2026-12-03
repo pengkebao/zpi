@@ -1078,11 +1078,13 @@ pub const Session = struct {
             // provider buffer, so clear any stale detail from a prior round.
             self.provider.setLastError(null);
 
-            // Call LLM (retries + abort-aware, see openai.zig)
+            // Call LLM (retries + abort-aware, see openai.zig). Non-vision
+            // models get the image-free wire copy (history keeps the image).
+            const wire: []ai.OpenAiProvider.ChatMessage = if (self.model.supports_images) wire_msgs.items else self.withoutImages(wire_msgs.items);
             aiprovider.streamDispatch(
                 self.provider,
                 self.model.id,
-                wire_msgs.items,
+                wire,
                 tools_json,
                 self.model.supports_images,
                 self.thinking_level,
@@ -1585,6 +1587,40 @@ pub const Session = struct {
             }
             try out.append(.{ .role = m.role, .blocks = m.blocks.items });
         }
+    }
+
+    /// The wire copy of the message list with every image block replaced by
+    /// a text note — for models without vision (pi getNonVisionImageNote:
+    /// "[Current model does not support images. The image will be omitted
+    /// from this request.]"). History is untouched; only the request changes.
+    /// Returns the original slice when nothing needs replacing.
+    fn withoutImages(self: *Session, msgs: []ai.OpenAiProvider.ChatMessage) []ai.OpenAiProvider.ChatMessage {
+        const note = "[Current model does not support images. The image will be omitted from this request.]";
+        var any = false;
+        for (msgs) |m| {
+            for (m.blocks) |b| {
+                if (b == .image) {
+                    any = true;
+                    break;
+                }
+            }
+            if (any) break;
+        }
+        if (!any) return msgs;
+        // Wire copy lives until the request completes (freed with the
+        // request's arena semantics: intentionally leaked like bash text).
+        var out = self.alloc.alloc(ai.OpenAiProvider.ChatMessage, msgs.len) catch return msgs;
+        for (msgs, 0..) |m, i| {
+            var blocks = std.array_list.Managed(msg.ContentBlock).init(self.alloc);
+            for (m.blocks) |b| {
+                switch (b) {
+                    .image => blocks.append(.{ .text = note }) catch {},
+                    else => blocks.append(b) catch {},
+                }
+            }
+            out[i] = .{ .role = m.role, .blocks = blocks.toOwnedSlice() catch &.{} };
+        }
+        return out;
     }
 
     fn execTool(self: *Session, slot: usize, name: []const u8, args_json: []const u8) tools.ToolResult {
