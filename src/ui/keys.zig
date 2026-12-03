@@ -772,6 +772,13 @@ pub const KeyReader = struct {
     // hide deadline, throttled wheel-render flushes), so the tail frame of a
     // scroll burst lands within one poll instead of three.
     const FILL_POLL_MS: i32 = 33;
+    // A reply can arrive one record per fill() on Windows (ConPTY delivers
+    // ESC [ ? 1 ; 0 c as separate key-down records, each followed by its
+    // key-up). An incomplete sequence at the head of `pending` is therefore
+    // NOT garbage on the first timeout — keep waiting up to this many polls
+    // before dropping it (a real fragment survives; a stray ESC still exits
+    // through the lone-ESC branch long before this).
+    const SEQ_STALL_POLLS: usize = 5;
     const FillResult = enum { data, timeout, eof, signal };
 
     /// Read the next key from the terminal (raw mode). Blocks until a key is
@@ -791,26 +798,36 @@ pub const KeyReader = struct {
                     }
                     continue;
                 }
-                // Incomplete sequence at head: read more with a short timeout.
-                switch (self.fill(true)) {
-                    .data => continue,
-                    .timeout => {
-                        if (self.pending_len == 1 and self.pending[0] == 27) {
-                            self.pending_len = 0;
-                            if (self.paste_buf != null) {
-                                // Lone ESC inside a stalled paste: literal.
-                                self.appendPaste(&[_]u8{27});
-                                continue;
+                // Incomplete sequence at head: read more. Reply sequences can
+                // trickle in one record per poll (ConPTY splits an SGR reply
+                // into single-key records with key-ups interleaved), so a
+                // single empty poll is not evidence of a dead fragment —
+                // retry a few times before dropping.
+                var stall: usize = 0;
+                while (true) {
+                    switch (self.fill(true)) {
+                        .data => break, // loop re-checks the head
+                        .timeout => {
+                            stall += 1;
+                            if (stall < SEQ_STALL_POLLS) continue;
+                            if (self.pending_len == 1 and self.pending[0] == 27) {
+                                self.pending_len = 0;
+                                if (self.paste_buf != null) {
+                                    // Lone ESC inside a stalled paste: literal.
+                                    self.appendPaste(&[_]u8{27});
+                                    break;
+                                }
+                                return .escape; // standalone Escape
                             }
-                            return .escape; // standalone Escape
-                        }
-                        if (self.paste_buf != null) return self.flushPaste();
-                        self.pending_len = 0; // corrupt fragment: drop
-                        return .unknown;
-                    },
-                    .eof => return error.EndOfStream,
-                    .signal => return .resize,
+                            if (self.paste_buf != null) return self.flushPaste();
+                            self.pending_len = 0; // corrupt fragment: drop
+                            return .unknown;
+                        },
+                        .eof => return error.EndOfStream,
+                        .signal => return .resize,
+                    }
                 }
+                continue;
             }
             switch (self.fill(if (self.paste_buf != null) true else self.poll)) {
                 .data => {},
@@ -916,12 +933,32 @@ pub const KeyReader = struct {
         if (builtin.os.tag == .windows) {
             // Console input: ReadConsoleA records → terminal-style bytes
             // (keys_windows). No poll on Windows; Sleep bounds the wait.
+            // Reada-head: ConPTY delivers a reply as SEPARATE single-char
+            // records interleaved with their key-ups (ESC [ ? 1 ; 0 c = 14
+            // records). One 128-byte read only drains part of it; the rest
+            // waits for the NEXT fill, which only happens when the head
+            // sequence is incomplete — fine, except each fill costs a full
+            // 33 ms poll. Drain everything that is queued while the records
+            // keep coming (bounded by the pending buffer) so a reply (or a
+            // paste burst) lands whole.
             var buf: [128]u8 = undefined;
-            const got = keys_windows.readInputBytes(&buf, FILL_POLL_MS, 'f');
+            var got_total: usize = 0;
+            var polls: u32 = 0;
+            while (got_total < self.pending.len -| self.pending_len) {
+                const got = keys_windows.readInputBytes(buf[0..], if (got_total == 0) FILL_POLL_MS else 0, 'f');
+                if (got == 0) {
+                    if (got_total > 0) break; // drained what was queued
+                    polls += 1;
+                    if (polls < 3) continue; // first char of a split sequence may still be in flight
+                    return .timeout;
+                }
+                if (self.pending_len + got_total + got > self.pending.len) break; // overflow guard
+                @memcpy(self.pending[self.pending_len..][got_total..][0..got], buf[0..got]);
+                got_total += got;
+            }
+            const got = got_total;
             if (sigwinch_flag.swap(false, .acq_rel)) return .signal;
             if (got == 0) return .timeout;
-            if (self.pending_len + got > self.pending.len) return .timeout; // overflow guard
-            @memcpy(self.pending[self.pending_len..][0..got], buf[0..got]);
             self.pending_len += got;
             return .data;
         }
