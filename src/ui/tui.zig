@@ -686,6 +686,9 @@ pub const TUI = struct {
     /// The active press/drag targets the editor (its anchor/focus live in
     /// self.editor) rather than the transcript (self.sel_anchor/focus).
     sel_in_editor: bool = false,
+    /// `↑ N more` for the top border while working (set per frame next to
+    /// topBorderLine; pi CustomEditor.renderTopBorder embeds both).
+    editor_more_above: usize = 0,
     /// Frame row of the editor's first visible visual line, plus the editor
     /// window offset/height from the last render (mouse hit-testing).
     editor_frame_row: usize = 0,
@@ -5029,8 +5032,10 @@ pub const TUI = struct {
     }
 
     /// Max height (lines) of the editor input area.
+    /// pi editor.render: maxVisibleLines = max(5, floor(rows * 0.3)).
     fn maxEditorHeight(self: *const TUI) usize {
-        return if (3 > self.height / 4) 3 else self.height / 4;
+        const pi: usize = @max(5, self.height * 3 / 10);
+        return @min(self.height, pi);
     }
 
     /// Re-read the terminal size (pi reads terminal.columns live in every
@@ -5201,7 +5206,14 @@ pub const TUI = struct {
         cursor_vis.col = cursor_vis_raw.col + (if (settings_search) @as(u32, 2) else 0);
         var vis_top: usize = 0;
         if (cursor_vis.row >= editor_h) vis_top = cursor_vis.row - editor_h + 1;
+        const max_scroll = visual_total -| editor_h;
+        if (vis_top > max_scroll) vis_top = max_scroll;
         const end = if (visual_total < vis_top + editor_h) visual_total else vis_top + editor_h;
+        // pi editor.render border labels: the count hidden above (the scroll
+        // offset) and below (total - shown), rendered as `↑ N more` /
+        // `↓ N more` centered in the top/bottom border.
+        const hidden_above: usize = vis_top;
+        const hidden_below: usize = visual_total - end;
         // Fixed bottom: menu (menu_h) + top border (1) + editor (editor_h) +
         // bottom border (1) + cwd (1) + status (1). The menu viewport shows
         // at most 16 rows (pi select-list maxVisible).
@@ -5403,8 +5415,10 @@ pub const TUI = struct {
             };
         }
 
-        // 2. Top border (shows spinner + "Working" when busy).
-        const top_border = self.topBorderLine() catch return;
+        // 2. Top border (shows spinner + "Working" when busy; and `↑ N more`
+        // when the input is scrolled — pi createScrollBorder).
+        self.editor_more_above = if (mcp_modal) 0 else hidden_above;
+        const top_border = self.topBorderLine(if (mcp_modal) 0 else hidden_above) catch return;
         frame.append(self.alloc, top_border) catch return;
 
         // 3. Editor visible visual lines (scrolled to the cursor). Move them
@@ -5572,9 +5586,11 @@ pub const TUI = struct {
             self.renderMcpFooter(&frame);
         }
 
-        // 4. Bottom border.
-        const bottom_border = self.borderLine() catch return;
+        // 4. Bottom border, with `↓ N more` when wrapped input is hidden
+        // below the window (pi renderBottomBorder → createScrollBorder).
+        const bottom_border = self.borderLineMore(if (mcp_modal) 0 else hidden_below) catch return;
         frame.append(self.alloc, bottom_border) catch return;
+        self.editor_more_above = 0;
 
         // 4.5 Completion menu rows (pi editor.render: the autocomplete
         // SelectList renders BELOW the input's bottom border). The window
@@ -5731,12 +5747,70 @@ pub const TUI = struct {
 
     /// A horizontal border line spanning the full width, in the state color.
     fn borderLine(self: *TUI) ![]u8 {
+        return self.borderLineMore(0);
+    }
+
+    /// The bottom border, optionally carrying `↓ N more` centered in it
+    /// (pi createScrollBorder: label form, `─── ↓ N more` fallback, then
+    /// `...` truncation for very narrow terminals).
+    fn borderLineMore(self: *TUI, hidden: usize) ![]u8 {
+        if (hidden == 0) return self.plainBorder();
+        var lab_buf: [32]u8 = undefined;
+        const label = std.fmt.bufPrint(&lab_buf, " \u{2193} {d} more ", .{hidden}) catch return self.plainBorder();
+        return self.borderWithLabel(label);
+    }
+
+    fn plainBorder(self: *TUI) ![]u8 {
         var abuf: std.ArrayListUnmanaged(u8) = .empty;
         errdefer abuf.deinit(self.alloc);
         abuf.appendSlice(self.alloc, self.borderColor()) catch return error.OutOfMemory;
         var i: usize = 0;
         while (i < self.width) : (i += 1) {
             abuf.appendSlice(self.alloc, "\u{2500}") catch return error.OutOfMemory; // ─
+        }
+        abuf.appendSlice(self.alloc, "\x1b[0m") catch return error.OutOfMemory;
+        return abuf.toOwnedSlice(self.alloc) catch return error.OutOfMemory;
+    }
+
+    /// A full-width border row with `label` centered between ─ runs, all in
+    /// the border color. Falls back to `─── <label>───…` then to `…` when the
+    /// label alone overflows (pi createScrollBorder's three forms).
+    fn borderWithLabel(self: *TUI, label: []const u8) ![]u8 {
+        var abuf: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer abuf.deinit(self.alloc);
+        const bc = self.borderColor();
+        abuf.appendSlice(self.alloc, bc) catch return error.OutOfMemory;
+        const lw = wmod.visualWidth(label);
+        if (lw + 2 <= self.width) {
+            const left = (self.width - lw) / 2;
+            var i: usize = 0;
+            while (i < left) : (i += 1) abuf.appendSlice(self.alloc, "\u{2500}") catch return error.OutOfMemory;
+            abuf.appendSlice(self.alloc, label) catch return error.OutOfMemory;
+            i = 0;
+            while (i < self.width - left - lw) : (i += 1) abuf.appendSlice(self.alloc, "\u{2500}") catch return error.OutOfMemory;
+        } else {
+            // `─── label ───…` — as much of the label as fits, then dots.
+            var cols: usize = 0;
+            const lead = @min(@as(usize, 3), self.width);
+            cols = lead;
+            var i: usize = 0;
+            while (i < lead) : (i += 1) abuf.appendSlice(self.alloc, "\u{2500}") catch return error.OutOfMemory;
+            var it = std.unicode.Utf8View.initUnchecked(label).iterator();
+            while (it.nextCodepointSlice()) |cp| {
+                const cw = wmod.visualWidth(cp);
+                if (cols + cw + 3 > self.width) break; // room for the trailing "..."
+                abuf.appendSlice(self.alloc, cp) catch return error.OutOfMemory;
+                cols += cw;
+            }
+            i = 0;
+            while (cols + 3 <= self.width) : (i += 1) {
+                abuf.appendSlice(self.alloc, "...") catch return error.OutOfMemory;
+                cols += 3;
+            }
+            while (cols < self.width) : (i += 1) {
+                abuf.appendSlice(self.alloc, "\u{2500}") catch return error.OutOfMemory;
+                cols += 1;
+            }
         }
         abuf.appendSlice(self.alloc, "\x1b[0m") catch return error.OutOfMemory;
         return abuf.toOwnedSlice(self.alloc) catch return error.OutOfMemory;
@@ -5749,8 +5823,14 @@ pub const TUI = struct {
     /// the real terminal — shifting every chained row of the frame down one
     /// screen row and desyncing the diff renderer (squeezed borders, a
     /// stranded stale bottom border). The label truncates instead.
-    fn topBorderLine(self: *TUI) ![]u8 {
-        if (!self.working) return self.borderLine();
+    fn topBorderLine(self: *TUI, hidden: usize) ![]u8 {
+        if (!self.working) return self.borderLineMore(hidden);
+        if (hidden > 0) {
+            var lab_buf: [32]u8 = undefined;
+            if (std.fmt.bufPrint(&lab_buf, " \u{2191} {d} more ", .{hidden})) |label| {
+                return self.borderWithLabel(label);
+            } else |_| {}
+        }
         // pi CompactionStatusIndicator: "Compacting context... (esc to cancel)"
         // rendered in the border while a manual /compact runs.
         const label: []const u8 = if (self.compacting)
@@ -5793,6 +5873,29 @@ pub const TUI = struct {
         if (cols < self.width) {
             abuf.append(self.alloc, ' ') catch return error.OutOfMemory;
             cols += 1;
+        }
+        // A scrolled input puts `↑ N more` into the same border (pi
+        // CustomEditor.renderTopBorder: status + centered overflow label).
+        if (self.editor_more_above > 0) {
+            var lab_buf: [32]u8 = undefined;
+            if (std.fmt.bufPrint(&lab_buf, " \u{2191} {d} more ", .{self.editor_more_above})) |more| {
+                const mw = wmod.visualWidth(more);
+                if (mw + 2 <= self.width - cols) {
+                    const room = self.width - cols;
+                    const left = (room - mw) / 2;
+                    var i: usize = 0;
+                    while (i < left) : (i += 1) abuf.appendSlice(self.alloc, "\u{2500}") catch return error.OutOfMemory;
+                    cols += left;
+                    abuf.appendSlice(self.alloc, MUTED()) catch return error.OutOfMemory;
+                    abuf.appendSlice(self.alloc, more) catch return error.OutOfMemory;
+                    cols += mw;
+                    abuf.appendSlice(self.alloc, bc) catch return error.OutOfMemory;
+                    while (cols < self.width) : (cols += 1)
+                        abuf.appendSlice(self.alloc, "\u{2500}") catch return error.OutOfMemory;
+                    abuf.appendSlice(self.alloc, "\x1b[0m") catch return error.OutOfMemory;
+                    return abuf.toOwnedSlice(self.alloc) catch return error.OutOfMemory;
+                }
+            } else |_| {}
         }
         // Fill the rest with ─ in the border color.
         abuf.appendSlice(self.alloc, bc) catch return error.OutOfMemory;

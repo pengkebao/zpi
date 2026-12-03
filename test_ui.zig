@@ -2218,3 +2218,80 @@ test "monoMs is monotonic and rounded to the millisecond" {
     const expect: i64 = @intCast(@divTrunc(ns + 500_000, 1_000_000));
     try std.testing.expect(@abs(ss.monoMs(io) - expect) <= 1); // same formula, same instant ±1ms
 }
+
+test "grapheme width: composite emoji measure like pi (2 cols)" {
+    const t = std.testing;
+    // 👍🏻 base+skin tone, 👨‍👩‍👧 ZWJ family, 🇨🇳 RI flag pair, 1️⃣ keycap,
+    // ⚠️ narrow base + VS16 — each is ONE cluster of 2 columns (pi:
+    // Intl.Segmenter + RGI width); per-codepoint they were 4/10/4/3/2 wide.
+    try t.expectEqual(@as(u32, 2), width.visualWidthClustered("\u{1F44D}\u{1F3FB}"));
+    try t.expectEqual(@as(u32, 2), width.visualWidthClustered("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"));
+    try t.expectEqual(@as(u32, 2), width.visualWidthClustered("\u{1F1E8}\u{1F1F3}"));
+    try t.expectEqual(@as(u32, 2), width.visualWidthClustered("1\u{FE0F}\u{20E3}"));
+    try t.expectEqual(@as(u32, 2), width.visualWidthClustered("\u{26A0}\u{FE0F}"));
+    // Combining accent merges with the base: é is one column.
+    try t.expectEqual(@as(u32, 1), width.visualWidthClustered("e\u{0301}"));
+    // Plain text unchanged.
+    try t.expectEqual(@as(u32, 5), width.visualWidthClustered("hello"));
+    try t.expectEqual(@as(u32, 4), width.visualWidthClustered("你好"));
+    // Mixed: a 👨‍👩‍👧 between CJK.
+    try t.expectEqual(@as(u32, 6), width.visualWidthClustered("中\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}好"));
+}
+
+test "editor: composite emoji moves and deletes as one character" {
+    const alloc = std.heap.page_allocator;
+    var e = editor.Editor.init(alloc);
+    defer e.deinit();
+    const family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"; // 👨‍👩‍👧 (18 bytes)
+    try e.insertBytes(family);
+    try e.insertBytes("\u{1F44D}\u{1F3FB}"); // 👍🏻
+    try e.insertChar('x');
+    try std.testing.expectEqual(@as(usize, family.len + 8 + 1), e.getTextLen());
+    // Left arrow from the end parks AFTER 👍🏻 (one cluster), then after the family.
+    _ = e.handleKey(.{ .left = {} }, std.testing.io) catch unreachable;
+    try std.testing.expectEqual(@as(usize, family.len + 8), e.cursor_col);
+    _ = e.handleKey(.{ .left = {} }, std.testing.io) catch unreachable;
+    try std.testing.expectEqual(@as(usize, family.len), e.cursor_col);
+    // Backspace removes the whole family (18 bytes), not one code point.
+    _ = e.handleKey(.{ .backspace = {} }, std.testing.io) catch unreachable;
+    const text = try e.getText();
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("\u{1F44D}\u{1F3FB}x", text);
+}
+
+test "editor: flag pair and skin-tone thumbs move as one cluster each" {
+    const alloc = std.heap.page_allocator;
+    var e = editor.Editor.init(alloc);
+    defer e.deinit();
+    try e.insertBytes("\u{1F1E8}\u{1F1F3}"); // 🇨🇳
+    try e.insertBytes("\u{1F44D}\u{1F3FB}"); // 👍🏻
+    try std.testing.expectEqual(@as(usize, 8 + 8), e.getTextLen());
+    _ = e.handleKey(.{ .left = {} }, std.testing.io) catch unreachable;
+    try std.testing.expectEqual(@as(usize, 8), e.cursor_col); // before 👍🏻
+    _ = e.handleKey(.{ .left = {} }, std.testing.io) catch unreachable;
+    try std.testing.expectEqual(@as(usize, 0), e.cursor_col); // before 🇨🇳
+    // Right arrows step back across the same clusters.
+    _ = e.handleKey(.{ .right = {} }, std.testing.io) catch unreachable;
+    try std.testing.expectEqual(@as(usize, 8), e.cursor_col);
+}
+
+test "width: grapheme iteration and prev-cluster start agree" {
+    const t = std.testing;
+    const s = "a\u{1F44D}\u{1F3FB}b\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}c";
+    // Forward walk covers the whole string; stepping back from each boundary
+    // lands on the same boundary.
+    var bounds = [8]usize{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        bounds[n] = i;
+        n += 1;
+        i = width.nextGrapheme(s, i);
+    }
+    try t.expectEqual(@as(usize, 5), n); // a, 👍🏻, b, 👨‍👩‍👧, c
+    try t.expectEqual(@as(usize, 0), width.prevGraphemeStart(s, bounds[1]));
+    try t.expectEqual(@as(usize, s.len - 1), width.prevGraphemeStart(s, s.len));
+    // From inside the family cluster → its start.
+    const family_start = bounds[3];
+    try t.expectEqual(family_start, width.prevGraphemeStart(s, family_start + 3));
+}

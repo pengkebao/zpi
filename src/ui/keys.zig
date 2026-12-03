@@ -406,6 +406,11 @@ fn encodeUtf8(cp: usize, buf: *[4]u8) usize {
         buf[2] = @intCast(0x80 | (cp & 0x3F));
         return 3;
     } else if (cp < 0x110000) {
+        // Surrogates (D800-DFFF) and non-characters must not be encoded —
+        // a Kitty CSI-u sequence with such a codepoint would poison the
+        // buffer: every later decode step treats the bytes as invalid and
+        // miscounts columns.
+        if (cp >= 0xD800 and cp <= 0xDFFF) return 0;
         buf[0] = @intCast(0xF0 | (cp >> 18));
         buf[1] = @intCast(0x80 | ((cp >> 12) & 0x3F));
         buf[2] = @intCast(0x80 | ((cp >> 6) & 0x3F));

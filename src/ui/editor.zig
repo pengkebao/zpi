@@ -279,7 +279,7 @@ pub const Editor = struct {
         defer lk.unlock();
         const line = self.lines.items[self.cursor_line];
         const end = if (self.cursor_col < line.len) self.cursor_col else line.len;
-        return wmod.visualWidth(line[0..end]);
+        return wmod.visualWidthClustered(line[0..end]);
     }
 
     pub fn lineCount(self: *Editor) usize {
@@ -332,8 +332,8 @@ pub const Editor = struct {
         var w: u32 = 0;
         var i: usize = 0;
         while (i < line.len) {
-            const ce = wmod.nextCharEnd(line, i);
-            const cw = wmod.visualWidth(line[i..ce]);
+            const ce = wmod.graphemeEnd(line, i);
+            const cw = wmod.graphemeWidth(line, i);
             if (w + cw > vcol) return i;
             w += cw;
             i = ce;
@@ -499,17 +499,17 @@ pub const Editor = struct {
                 const is_end = (l == b.end.line);
                 const e = if (is_end) @min(b.end.col, off + seg.len) else off + seg.len;
                 if (e <= s) continue;
-                const col = wmod.visualWidth(seg[0..(s - off)]);
+                const col = wmod.visualWidthClustered(seg[0..(s - off)]);
                 // pi parity: middle rows highlight to full editor width
                 // (endCol = line.length after padding); end row highlights
                 // to the selection end column (endCol = end.col).
                 const end_col: usize = if (is_end)
-                    col + wmod.visualWidth(seg[(s - off)..(e - off)])
+                    col + wmod.visualWidthClustered(seg[(s - off)..(e - off)])
                 else
                     width;
                 var row = frame.items[base + fr];
                 var padded: ?[]u8 = null;
-                const rw = wmod.visualWidth(row);
+                const rw = wmod.visualWidthClustered(row);
                 if (rw < end_col) {
                     const p = alloc.alloc(u8, row.len + (end_col - rw)) catch continue;
                     @memcpy(p[0..row.len], row);
@@ -544,14 +544,14 @@ pub const Editor = struct {
             const vl = wrapped[vline];
             if (self.cursor_col <= byte_offset + vl.len) {
                 const col_in_vl = self.cursor_col - byte_offset;
-                const col = wmod.visualWidth(vl[0..col_in_vl]);
+                const col = wmod.visualWidthClustered(vl[0..col_in_vl]);
                 return .{ .row = @intCast(vline), .col = col };
             }
             byte_offset += vl.len;
         }
         // Cursor at the very end: last visual line, its full width.
         const vl = wrapped[last - 1];
-        return .{ .row = @intCast(last - 1), .col = wmod.visualWidth(vl) };
+        return .{ .row = @intCast(last - 1), .col = wmod.visualWidthClustered(vl) };
     }
 
     /// Handle a key. Returns `.submit` if the user pressed Enter to submit.
@@ -952,8 +952,8 @@ pub const Editor = struct {
         self.invalidateWrapCache();
         if (self.cursor_col > 0) {
             const line = self.lines.items[self.cursor_line];
-            // Delete a whole character (CJK = 3 bytes), not just one byte.
-            const start = wmod.prevCharStart(line, self.cursor_col);
+            // Delete a whole grapheme cluster (CJK, or a composite emoji).
+            const start = wmod.prevGraphemeStart(line, self.cursor_col);
             var nl: std.ArrayListUnmanaged(u8) = .empty;
             defer nl.deinit(self.alloc);
             nl.appendSlice(self.alloc, line[0..start]) catch return;
@@ -988,8 +988,8 @@ pub const Editor = struct {
         self.invalidateWrapCache();
         const line = self.lines.items[self.cursor_line];
         if (self.cursor_col < line.len) {
-            // Delete a whole character (CJK = 3 bytes), not just one byte.
-            const end = wmod.nextCharEnd(line, self.cursor_col);
+            // Delete a whole grapheme cluster (CJK, or a composite emoji).
+            const end = wmod.graphemeEnd(line, self.cursor_col);
             var nl: std.ArrayListUnmanaged(u8) = .empty;
             defer nl.deinit(self.alloc);
             nl.appendSlice(self.alloc, line[0..self.cursor_col]) catch return;
@@ -1042,13 +1042,14 @@ pub const Editor = struct {
         if (line > max_line) line = max_line;
         self.cursor_line = @intCast(line);
         const cur_line = self.lines.items[self.cursor_line];
-        // A single-column step moves a whole character (CJK = 3 bytes), so the
-        // cursor never lands in the middle of a multi-byte sequence.
+        // A single-column step moves a whole grapheme cluster (CJK, or a
+        // composite emoji like 👍🏻/👨‍👩‍👧/🇨🇳), so the cursor never lands inside
+        // one.
         var col: isize = 0;
         if (dcol == 1) {
-            col = @as(isize, @intCast(wmod.nextCharEnd(cur_line, self.cursor_col)));
+            col = @as(isize, @intCast(wmod.graphemeEnd(cur_line, self.cursor_col)));
         } else if (dcol == -1) {
-            col = @as(isize, @intCast(wmod.prevCharStart(cur_line, self.cursor_col)));
+            col = @as(isize, @intCast(wmod.prevGraphemeStart(cur_line, self.cursor_col)));
         } else {
             col = @as(isize, @intCast(self.cursor_col)) + dcol;
         }
@@ -1136,8 +1137,8 @@ fn wrapLine(alloc: std.mem.Allocator, line: []const u8, width: u32) ![]const []u
         var w: u32 = 0;
         var last_space: ?usize = null;
         while (end < line.len) {
-            const ce = wmod.nextCharEnd(line, end);
-            const cw = wmod.visualWidth(line[end..ce]);
+            const ce = wmod.graphemeEnd(line, end);
+            const cw = wmod.graphemeWidth(line, end);
             if (w + cw > width) break;
             if (line[end] == ' ') last_space = end;
             w += cw;
@@ -1150,7 +1151,7 @@ fn wrapLine(alloc: std.mem.Allocator, line: []const u8, width: u32) ![]const []u
         } else {
             brk = end;
         }
-        if (brk <= start) brk = wmod.nextCharEnd(line, start); // a single char wider than width
+        if (brk <= start) brk = wmod.graphemeEnd(line, start); // a single cluster wider than width
         const vl = alloc.dupe(u8, line[start..brk]) catch return error.OutOfMemory;
         result.append(alloc, vl) catch return error.OutOfMemory;
         start = brk;
