@@ -650,8 +650,15 @@ pub fn main(init: std.process.Init) !void {
             if (arg.len > 1 and arg[0] == '@') {
                 file_args.append(arg[1..]) catch {};
             } else if (prompt == null) {
+                // Ownership of this argv slot moves to `prompt` (freed at
+                // the end of main). Record the slot index `i` — NOT
+                // argv.items.len - 1: the prompt is often followed by other
+                // flags ("-p 'say ok' -m model"), and the old len-1 marked
+                // the LAST argument instead, so the prompt was freed here
+                // AND by `alloc.free(prompt)` (double free → SIGTRAP on
+                // exit) while the real last arg leaked.
                 prompt = arg;
-                prompt_from_argv = argv.items.len - 1;
+                prompt_from_argv = i;
             }
         }
     }
