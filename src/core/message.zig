@@ -86,6 +86,10 @@ pub const ToolResult = struct {
     is_error: bool,
     /// pi compat: toolName on the wire. Owned, freed by Message.deinit.
     tool_name: ?[]u8 = null,
+    /// Wall time of the execution in ms (pi `durationMs`, from
+    /// performance.now()). Persisted so `Took X.Xs` survives a reload;
+    /// null for results recorded before this field existed.
+    duration_ms: ?u64 = null,
 };
 
 /// Convert a bash execution message to user text for LLM context

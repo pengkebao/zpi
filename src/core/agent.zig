@@ -1356,6 +1356,9 @@ pub const Session = struct {
                             .content = result.content,
                             .is_error = result.is_error,
                             .tool_name = tn_copy,
+                            // pi createToolResultMessage: `durationMs` travels
+                            // with the message so `Took` survives a reload.
+                            .duration_ms = result.duration_ms,
                         } });
                         // Image block (from the read tool). Ownership of
                         // image_data/image_mime moves into the message block.
@@ -1527,7 +1530,9 @@ pub const Session = struct {
     /// a tool error; post_tool_call runs observe-only. `slot` + `id` wire up
     /// the live output stream (bash streaming, pi tool_execution_update).
     fn execToolTimed(self: *Session, slot: usize, name: []const u8, id: []const u8, args_json: []const u8) tools.ToolResult {
-        const start = ss.nowMs(self.io);
+        // pi executePreparedToolCall: performance.now() (monotonic) before
+        // the call, `Math.round(now - startedAt)` after it.
+        const start = ss.monoMs(self.io);
         if (events.getGlobal()) |bus| {
             if (bus.emitBlocking(.{ .pre_tool_call = .{ .name = name, .args_json = args_json } })) |reason| {
                 // The hook's reason (hook stderr) is fed back to the model
@@ -1556,11 +1561,11 @@ pub const Session = struct {
                 .args_json = args_json,
                 .result = result.content,
                 .is_error = result.is_error,
-                .duration_ms = @intCast(ss.nowMs(self.io) - start),
+                .duration_ms = @intCast(@max(0, ss.monoMs(self.io) - start)),
             } });
         }
-        const elapsed = ss.nowMs(self.io) - start;
-        result.duration_ms = if (elapsed > 0) @intCast(elapsed) else 0;
+        const elapsed = @max(0, ss.monoMs(self.io) - start);
+        result.duration_ms = @intCast(elapsed);
         return result;
     }
 

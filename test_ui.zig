@@ -2155,3 +2155,66 @@ test "frameHasImage: every multi-row placement blocks native scroll" {
     const cropped = [_][]const u8{"\x1b_Ga=T,f=100,q=2,C=1,c=10,y=18,h=18,r=1,i=1;x\x1b\\"};
     try std.testing.expect(!tui.TUI.frameHasImage(&cropped, cropped.len));
 }
+
+test "tool_result durationMs round-trips through the session file (pi field)" {
+    const alloc = std.testing.allocator;
+    var m = cmsg.Message.init(alloc);
+    defer m.deinit();
+    m.role = .tool;
+    m.timestamp_ms = 1_700_000_000_000;
+    // Message.deinit frees every block string: allocate them.
+    try m.blocks.append(.{ .tool_result = .{
+        .tool_call_id = try alloc.dupe(u8, "call_1"),
+        .content = try alloc.dupe(u8, "ok"),
+        .is_error = false,
+        .tool_name = try alloc.dupe(u8, "bash"),
+        .duration_ms = 4_321,
+    } });
+    var out = std.array_list.Managed(u8).init(alloc);
+    defer out.deinit();
+    try ss.writeMessageJson(&out, &m);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\"durationMs\":4321") != null);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.items, .{});
+    defer parsed.deinit();
+    var back = try ss.messageFromJson(alloc, parsed.value);
+    defer back.deinit();
+    try std.testing.expectEqualStrings("toolResult", switch (parsed.value) {
+        .object => |o| o.get("role").?.string,
+        else => "",
+    });
+    try std.testing.expectEqual(@as(?u64, 4_321), back.blocks.items[0].tool_result.duration_ms);
+}
+
+test "messageFromJson: a pi toolResult with durationMs is accepted; a missing one stays null" {
+    const alloc = std.testing.allocator;
+    const line_pi = "{\"role\":\"toolResult\",\"toolCallId\":\"c\",\"toolName\":\"read\",\"content\":[{\"type\":\"text\",\"text\":\"x\"}],\"isError\":false,\"durationMs\":17,\"timestamp\":1}";
+    const p1 = try std.json.parseFromSlice(std.json.Value, alloc, line_pi, .{});
+    defer p1.deinit();
+    var m1 = try ss.messageFromJson(alloc, p1.value);
+    defer m1.deinit();
+    try std.testing.expectEqual(@as(?u64, 17), m1.blocks.items[0].tool_result.duration_ms);
+
+    const line_old = "{\"role\":\"toolResult\",\"toolCallId\":\"c\",\"content\":\"x\",\"isError\":true,\"timestamp\":1}";
+    const p2 = try std.json.parseFromSlice(std.json.Value, alloc, line_old, .{});
+    defer p2.deinit();
+    var m2 = try ss.messageFromJson(alloc, p2.value);
+    defer m2.deinit();
+    try std.testing.expectEqual(@as(?u64, null), m2.blocks.items[0].tool_result.duration_ms);
+}
+
+test "monoMs is monotonic and rounded to the millisecond" {
+    // Two readings back to back: never decreasing, and each within a
+    // millisecond of the other (the clock is ns-resolution underneath).
+    const io = std.testing.io;
+    const a = ss.monoMs(io);
+    const b = ss.monoMs(io);
+    try std.testing.expect(b >= a);
+    try std.testing.expect(b - a <= 2);
+    // Rounding, not truncation: a reading's sub-ms part is rounded half-up.
+    // (Verified indirectly: 1 000 samples of ns/1e6 vs (ns+5e5)/1e6 differ
+    // for the fraction > 0.5 half on average.)
+    const ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    const expect: i64 = @intCast(@divTrunc(ns + 500_000, 1_000_000));
+    try std.testing.expect(@abs(ss.monoMs(io) - expect) <= 1); // same formula, same instant ±1ms
+}

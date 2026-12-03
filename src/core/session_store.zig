@@ -27,6 +27,20 @@ pub fn nowMs(io: std.Io) i64 {
     return @intCast(std.math.divTrunc(i96, ns, 1_000_000) catch 0);
 }
 
+/// Monotonic milliseconds for elapsed-time measurement (pi uses
+/// `performance.now()` for durations and the live timer). The wall clock
+/// (`nowMs`) jumps when NTP or the user adjusts the system time, which froze
+/// or raced the `Elapsed` row and could even produce a negative duration;
+/// `Clock.awake` never goes backwards (Linux CLOCK_MONOTONIC, macOS
+/// CLOCK_UPTIME_RAW, Windows QueryPerformanceCounter). Rounded, not
+/// truncated: a sub-millisecond tool shows `0.0s` either way but a 0.6 ms
+/// call must not, matching pi's `Math.round(performance.now() - startedAt)`.
+pub fn monoMs(io: std.Io) i64 {
+    const ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    // round-half-up away from zero on a non-negative clock reading
+    return @intCast(@divTrunc(ns + 500_000, 1_000_000));
+}
+
 /// "YYYY-MM-DDTHH:MM:SS.mmmZ" from unix milliseconds.
 pub fn formatIso(ms: i64, buf: []u8) []const u8 {
     const secs = @divFloor(ms, 1000);
@@ -416,6 +430,10 @@ pub fn writeMessageJson(out: *std.array_list.Managed(u8), m: *const msg.Message)
                         try writeJsonStr(out, tr.content);
                         try out.appendSlice("}],\"isError\":");
                         try out.appendSlice(if (tr.is_error) "true" else "false");
+                        if (tr.duration_ms) |d| {
+                            try out.appendSlice(",\"durationMs\":");
+                            try appendFmt(out, out.allocator, "{d}", .{d});
+                        }
                         try out.appendSlice(",\"timestamp\":");
                         try appendFmt(out, out.allocator, "{d}", .{ts});
                         try out.append('}');
@@ -604,6 +622,17 @@ pub fn messageFromJson(alloc: std.mem.Allocator, v: std.json.Value) !msg.Message
         };
         if (o.get("isError")) |ev| switch (ev) {
             .bool => |b| tr.is_error = b,
+            else => {},
+        };
+        if (o.get("durationMs")) |dv| switch (dv) {
+            .integer => |n| if (n >= 0) {
+                tr.duration_ms = @intCast(n);
+            },
+            // pi's Math.round(performance.now()) is always an integer, but be
+            // lenient with a float that lands on one.
+            .float => |f| if (f >= 0 and @floor(f) == f) {
+                tr.duration_ms = @intFromFloat(f);
+            },
             else => {},
         };
         // Concatenate text blocks into content
@@ -2305,3 +2334,4 @@ test "sanitizeUtf8 keeps valid sequences intact" {
     defer alloc.free(clean);
     try std.testing.expectEqualStrings("abé🎉", clean);
 }
+

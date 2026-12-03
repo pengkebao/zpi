@@ -8351,7 +8351,9 @@ pub const TUI = struct {
             .id = start.id,
             .name = start.name,
             .args = start.arguments,
-            .started_ms = ss.nowMs(self.io),
+            // Same monotonic clock the agent measures `duration_ms` with
+            // (ss.monoMs), so the live `Elapsed` and the final `Took` agree.
+            .started_ms = ss.monoMs(self.io),
         };
         self.tool_calls.append(self.session.alloc, entry) catch {
             // Ownership came with the event; give it back on failure.
@@ -8448,6 +8450,16 @@ pub const TUI = struct {
         }
         // No matching pending entry (result already landed): the event's
         // output is freed by the defer.
+    }
+
+    /// True while a bash/powershell call is running — the only tools with a
+    /// live `Elapsed` row (pi: bash.js is the only renderer that calls
+    /// startToolTimer). Drives both the poll flag and the 1 s tick.
+    fn anyPendingShellTool(self: *TUI) bool {
+        for (self.tool_calls.items) |e| {
+            if (e.pending and (std.mem.eql(u8, e.name, "bash") or std.mem.eql(u8, e.name, "powershell"))) return true;
+        }
+        return false;
     }
 
     /// A tool call finished: fill in its entry and repaint its block. Takes
@@ -9658,6 +9670,10 @@ pub const TUI = struct {
             const copy = alloc.dupe(u8, tr.content) catch return;
             e.result = copy;
             e.is_error = tr.is_error;
+            // pi: the recorded duration "is monotonic and survives reloads"
+            // (render-utils toolTimerText). Older sessions have none: the
+            // row is then simply omitted, as before.
+            e.duration_ms = tr.duration_ms;
             e.pending = false;
             self.renderToolBlockAt(i);
             return;
@@ -9698,7 +9714,7 @@ pub const TUI = struct {
             .home = self.home_dir,
             .cwd = self.cwd_abs,
             .hyperlinks = self.image_caps.hyperlinks,
-            .now_ms = ss.nowMs(self.io),
+            .now_ms = ss.monoMs(self.io),
         }) catch return;
         // A read-of-image result appends its image (an encoded line + spacer
         // rows) or a one-line fallback indicator below the tool text.
@@ -9784,7 +9800,7 @@ pub const TUI = struct {
                         .home = self.home_dir,
                         .cwd = self.cwd_abs,
                         .hyperlinks = self.image_caps.hyperlinks,
-                        .now_ms = ss.nowMs(self.io),
+                        .now_ms = ss.monoMs(self.io),
                     }) catch break :blk null;
                     if (self.blockWithImage(rendered, e) catch null) |wi| {
                         self.alloc.free(rendered);
@@ -10943,7 +10959,12 @@ pub const TUI = struct {
             // While compaction runs the main loop must keep waking to poll
             // compact_done (the worker sets it from its own thread).
             self.key_reader.paste_alloc = self.alloc;
-            self.key_reader.poll = self.sv.hide_at_ms != null or self.flash_msg != null or self.wheel_frame_pending or self.drag_frame_pending or self.compacting;
+            // Also poll while a shell call is pending: the `Elapsed X.Xs` row
+            // is redrawn from the tick below (pi: a 1 s setInterval calls
+            // context.invalidate()). Without this the loop blocked on the
+            // next keypress and the timer froze until some unrelated
+            // redraw happened to repaint the row.
+            self.key_reader.poll = self.sv.hide_at_ms != null or self.flash_msg != null or self.wheel_frame_pending or self.drag_frame_pending or self.compacting or self.anyPendingShellTool();
             const key = self.key_reader.nextKey() catch break;
             // Compaction finished on its worker thread: render the result and
             // flush the queue (main thread only, like a normal turn end).
@@ -11001,14 +11022,7 @@ pub const TUI = struct {
                 // nothing (unconditional redraws here used to chatter the
                 // pipe byte-silently-but-constantly).
                 const tool_timer_ticked = blk: {
-                    var any = false;
-                    for (self.tool_calls.items) |e| {
-                        if (e.pending and (std.mem.eql(u8, e.name, "bash") or std.mem.eql(u8, e.name, "powershell"))) {
-                            any = true;
-                            break;
-                        }
-                    }
-                    if (!any) break :blk false;
+                    if (!self.anyPendingShellTool()) break :blk false;
                     if (now_ms < self.last_tool_timer_ms or now_ms - self.last_tool_timer_ms < 1000) break :blk false;
                     self.last_tool_timer_ms = now_ms;
                     for (self.tool_calls.items, 0..) |e, i| {

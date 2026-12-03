@@ -971,13 +971,20 @@ fn appendJson(arena: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), value:
 // ---- formatting helpers ----
 
 /// Wall time as `4.2s` below a minute, then `1m 30s` and `2h 3m 4s` (pi:
-/// formatToolDuration).
+/// formatToolDuration). The sub-minute branch is `(ms / 1000).toFixed(1)`:
+/// rounding to tenths in integer arithmetic (half-up on the exact decimal
+/// value, which is what the user sees — the float path printed 1.0s for
+/// 950 ms because 0.95 is 0.9499… in binary). The minute/hour branches use
+/// whole seconds, like pi's Math.floor.
 pub fn formatDuration(buf: []u8, ms: u64) []const u8 {
-    const seconds = @as(f64, @floatFromInt(ms)) / 1000.0;
-    if (seconds < 60) return std.fmt.bufPrint(buf, "{d:.1}s", .{seconds}) catch "";
-    const total = ms / 1000;
-    const minutes = total / 60;
-    const rest = total % 60;
+    const seconds = ms / 1000;
+    if (seconds < 60) {
+        // tenths, rounded half-up: (ms + 50) / 100
+        const tenths = (ms + 50) / 100;
+        return std.fmt.bufPrint(buf, "{d}.{d}s", .{ tenths / 10, tenths % 10 }) catch "";
+    }
+    const minutes = seconds / 60;
+    const rest = seconds % 60;
     if (minutes < 60) return std.fmt.bufPrint(buf, "{d}m {d}s", .{ minutes, rest }) catch "";
     return std.fmt.bufPrint(buf, "{d}h {d}m {d}s", .{ minutes / 60, minutes % 60, rest }) catch "";
 }
@@ -1508,6 +1515,19 @@ test "formatDuration" {
     try t.expectEqualStrings("4.2s", formatDuration(&buf, 4200));
     try t.expectEqualStrings("1m 30s", formatDuration(&buf, 90_000));
     try t.expectEqualStrings("1h 2m 5s", formatDuration(&buf, 3_725_000));
+    // Boundaries, each matching pi's formatToolDuration (toFixed(1) below a
+    // minute; whole seconds above). The old float path printed 60.0s,
+    // 3600.0s, 7200.5s and 1.0s for 950 ms.
+    try t.expectEqualStrings("0.0s", formatDuration(&buf, 49));
+    try t.expectEqualStrings("0.1s", formatDuration(&buf, 50));
+    try t.expectEqualStrings("0.9s", formatDuration(&buf, 949));
+    try t.expectEqualStrings("1.0s", formatDuration(&buf, 1000));
+    try t.expectEqualStrings("59.9s", formatDuration(&buf, 59_940));
+    try t.expectEqualStrings("60.0s", formatDuration(&buf, 59_950));
+    try t.expectEqualStrings("1m 0s", formatDuration(&buf, 60_000));
+    try t.expectEqualStrings("1m 1s", formatDuration(&buf, 61_500));
+    try t.expectEqualStrings("1h 0m 0s", formatDuration(&buf, 3_600_000));
+    try t.expectEqualStrings("2h 0m 0s", formatDuration(&buf, 7_200_500));
 }
 
 test "formatReadLineRange" {
