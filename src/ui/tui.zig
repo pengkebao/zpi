@@ -13,7 +13,9 @@ const agent = @import("../core/agent.zig");
 const cmsg = @import("../core/message.zig");
 const config = @import("../core/config.zig");
 const ss = @import("../core/session_store.zig");
+const stream_guard = @import("../ai/stream_guard.zig");
 const shell = @import("../tools/shell.zig");
+const tools = @import("../tools/registry.zig");
 const clipboard = @import("../core/clipboard.zig");
 const ptmod = @import("../core/prompt_template.zig");
 const trust = @import("../core/trust.zig");
@@ -273,14 +275,13 @@ pub const TUI = struct {
         cache_warming,
         hide_thinking,
         mermaid,
-        cache_miss_notices,
         collapse_changelog,
         quiet_startup,
-        install_telemetry,
         default_project_trust,
         double_escape,
         tree_filter,
         warnings,
+        notices,
         model_thinking,
         tui_mode,
         fs_exit_output,
@@ -302,7 +303,6 @@ pub const TUI = struct {
         .{ .kind = .auto_resize_images, .label = "Auto-resize images", .desc = "Resize large images to 2000x2000 max for better model compatibility", .values = &.{ "true", "false" } },
         .{ .kind = .block_images, .label = "Block images", .desc = "Prevent images from being sent to LLM providers", .values = &.{ "true", "false" } },
         .{ .kind = .skill_commands, .label = "Skill commands", .desc = "Register skills as /skill:name commands", .values = &.{ "true", "false" } },
-        .{ .kind = .show_hardware_cursor, .label = "Show hardware cursor", .desc = "Use the terminal cursor instead of Pi's drawn cursor", .values = &.{ "true", "false" } },
         .{ .kind = .editor_padding, .label = "Editor padding", .desc = "Horizontal padding for input editor (0-3)", .values = &.{ "0", "1", "2", "3" } },
         .{ .kind = .output_padding, .label = "Output padding", .desc = "Horizontal padding for messages, tool output, and command output", .values = &.{ "0", "1" } },
         .{ .kind = .autocomplete_max, .label = "Autocomplete max items", .desc = "Max visible items in autocomplete dropdown (3-20)", .values = &.{ "3", "5", "7", "10", "15", "20" } },
@@ -310,27 +310,47 @@ pub const TUI = struct {
         .{ .kind = .terminal_progress, .label = "Terminal progress", .desc = "Show OSC 9;4 progress indicators in the terminal tab bar", .values = &.{ "true", "false" } },
         .{ .kind = .steering_mode, .label = "Steering mode", .desc = "Enter while streaming queues steering messages. 'one-at-a-time': deliver one, wait for response. 'all': deliver all at once.", .values = &.{ "one-at-a-time", "all" } },
         .{ .kind = .follow_up_mode, .label = "Follow-up mode", .desc = "alt+enter queues follow-up messages until agent stops. 'one-at-a-time': deliver one, wait for response. 'all': deliver all at once.", .values = &.{ "one-at-a-time", "all" } },
-        .{ .kind = .transport, .label = "Transport", .desc = "Preferred transport for providers that support multiple transports", .values = &.{"auto"} },
-        .{ .kind = .share_destination, .label = "Session share destination", .desc = "Where to upload sessions with /share (auto prefers Radius when authenticated, otherwise GitHub Gist)", .values = &.{ "auto", "radius", "gist" } },
-        .{ .kind = .http_idle_timeout, .label = "HTTP idle timeout", .desc = "Maximum idle gap while waiting for HTTP headers or body chunks. Disable for local models that pause longer than five minutes.", .values = &.{"default"} },
-        .{ .kind = .cache_warming, .label = "Cache warming", .desc = "off; streaming while the agent runs; idle also between runs while continuation stays profitable", .values = &.{"off"} },
+        .{ .kind = .transport, .label = "Transport", .desc = "Preferred transport for providers that support multiple transports", .values = &.{ "sse", "websocket", "websocket-cached", "auto" } },
+        .{ .kind = .share_destination, .label = "Session share destination", .desc = "Where to upload sessions with /share (auto prefers Radius when authenticated, otherwise GitHub Gist)", .values = &.{ "auto", "gist", "radius" } },
+        .{ .kind = .http_idle_timeout, .label = "HTTP idle timeout", .desc = "Maximum idle gap while waiting for HTTP headers or body chunks. Disable for local models that pause longer than five minutes.", .values = &.{ "30 sec", "1 min", "2 min", "5 min", "disabled" } },
+        .{ .kind = .cache_warming, .label = "Cache warming", .desc = "off; streaming while the agent runs; idle also between runs while continuation stays profitable", .values = &.{ "off", "streaming", "idle" } },
         .{ .kind = .hide_thinking, .label = "Hide thinking", .desc = "Hide thinking blocks in assistant responses", .values = &.{ "true", "false" } },
-        .{ .kind = .mermaid, .label = "Mermaid diagrams", .desc = "Render Mermaid code blocks as Unicode diagrams", .values = &.{"off"} },
-        .{ .kind = .cache_miss_notices, .label = "Cache miss notices", .desc = "Show transcript notices for cache costs and provider recovery diagnostics", .values = &.{ "true", "false" } },
+        .{ .kind = .mermaid, .label = "Mermaid diagrams", .desc = "Render Mermaid code blocks as Unicode diagrams", .values = &.{ "off", "final", "streaming" } },
         .{ .kind = .collapse_changelog, .label = "Collapse changelog", .desc = "Show condensed changelog after updates", .values = &.{ "true", "false" } },
-        .{ .kind = .quiet_startup, .label = "Quiet startup", .desc = "Disable verbose printing at startup (header: keep only the startup header)", .values = &.{"false"} },
-        .{ .kind = .install_telemetry, .label = "Install telemetry", .desc = "Send an anonymous version/update ping after changelog-detected updates", .values = &.{ "true", "false" } },
+        .{ .kind = .quiet_startup, .label = "Quiet startup", .desc = "Disable verbose printing at startup (header: keep only the startup header)", .values = &.{ "true", "header", "false" } },
         .{ .kind = .default_project_trust, .label = "Default project trust", .desc = "Fallback behavior when no extension or saved trust decision decides project trust", .values = &.{ "Ask", "Always trust", "Never trust" } },
-        .{ .kind = .double_escape, .label = "Double-escape action", .desc = "Action when pressing Escape twice with empty editor", .values = &.{"none"} },
-        .{ .kind = .tree_filter, .label = "Tree filter mode", .desc = "Default filter when opening /tree", .values = &.{"all"} },
-        .{ .kind = .warnings, .label = "Warnings", .desc = "Enable or disable individual warnings", .values = &.{"true"} },
-        .{ .kind = .model_thinking, .label = "Default thinking level per model", .desc = "Override the default thinking level for specific models.", .values = &.{"none"} },
+        .{ .kind = .double_escape, .label = "Double-escape action", .desc = "Action when pressing Escape twice with empty editor", .values = &.{ "tree", "fork", "none" } },
+        .{ .kind = .tree_filter, .label = "Tree filter mode", .desc = "Default filter when opening /tree", .values = &.{ "default", "no-tools", "user-only", "labeled-only", "all" } },
+        .{ .kind = .warnings, .label = "Warnings", .desc = "Enable or disable individual warnings", .values = &.{"configure"} },
+        .{ .kind = .notices, .label = "Notices", .desc = "Notices about cache misses, cache warming, compaction costs and dropped reasoning", .values = &.{"configure"} },
+        .{ .kind = .model_thinking, .label = "Default thinking level per model", .desc = "Override the default thinking level for specific models. shift+tab cycles in-session.", .values = &.{"none"} },
         .{ .kind = .tui_mode, .label = "TUI mode", .desc = "Interface layout; regular mode uses the terminal's normal scrollback", .values = &.{ "regular", "fullscreen" } },
         .{ .kind = .fs_exit_output, .label = "Fullscreen exit output", .desc = "Print the transcript or only a session resume hint when exiting fullscreen mode", .values = &.{ "transcript", "resume-hint" } },
         .{ .kind = .fs_scrollbar, .label = "Fullscreen scrollbar", .desc = "Scrollbar behavior in fullscreen mode; has no effect in regular mode", .values = &.{ "auto", "always", "hidden" } },
         .{ .kind = .fs_copy_on_select, .label = "Fullscreen copy on select", .desc = "Automatically copy selected text in fullscreen mode; disable to copy selections with Ctrl+X", .values = &.{ "true", "false" } },
         .{ .kind = .fs_wheel_lines, .label = "Fullscreen wheel scrolling", .desc = "Lines per mouse-wheel event in fullscreen mode; 'auto' speeds up fast wheel spins where the terminal does not", .values = &.{ "auto", "1", "2", "3", "5", "10" } },
-        .{ .kind = .theme, .label = "Theme", .desc = "Color theme for the interface (dark / light; custom themes via /themes)", .values = &.{ "dark", "light" } },
+        .{ .kind = .theme, .label = "Theme", .desc = "Color theme for the interface", .values = &.{ "dark", "light" } },
+    };
+    /// Sub-menu rows (pi ToggleSettingsSubmenu / the model step of the
+    /// thinking SteppedSubmenu). Rendered through the same .settings list
+    /// machinery with `settings_sub` selecting the row source.
+    const SubKind = enum {
+        warn_anthropic_extra_usage,
+        notice_cache_misses,
+        notice_cache_warming,
+        notice_compaction_costs,
+        notice_reasoning_drops,
+        model_thinking_pick,
+    };
+    const SubDef = struct { kind: SubKind, label: []const u8, desc: []const u8 };
+    const WARNING_DEFS = [_]SubDef{
+        .{ .kind = .warn_anthropic_extra_usage, .label = "Anthropic extra usage", .desc = "Warn when Anthropic subscription auth may use paid extra usage" },
+    };
+    const NOTICE_DEFS = [_]SubDef{
+        .{ .kind = .notice_cache_misses, .label = "Cache misses", .desc = "Show a notice when a response re-bills a significant part of the prompt cache" },
+        .{ .kind = .notice_cache_warming, .label = "Cache warming", .desc = "Show the cost of cache warming requests" },
+        .{ .kind = .notice_compaction_costs, .label = "Compaction costs", .desc = "Show the cost of compactions and branch summaries" },
+        .{ .kind = .notice_reasoning_drops, .label = "Reasoning drops", .desc = "Show a notice when a provider drops reasoning items from a request" },
     };
     /// Selector row capacity (sessions/tree/fork pickers).
     // Modal picker capacity (sessions/tree/fork/trust). pi has no cap; 256
@@ -791,6 +811,14 @@ pub const TUI = struct {
     /// /settings selector state (pi SettingsSelectorComponent): the editor
     /// line doubles as the search input; these hold the filtered view.
     settings_filtered: [SETTING_DEFS.len]usize = undefined,
+    /// Open sub-menu inside the settings list (null = top level).
+    settings_sub: ?SettingKind = null,
+    /// Wall-clock ms of the last idle-Escape (pi lastEscapeTime; 0 = none).
+    last_escape_ms: i64 = 0,
+    /// Wall-clock ms of the last OSC 9;4 keepalive write (spinner thread).
+    last_progress_ms: i64 = 0,
+    /// Model picker step of "Default thinking level per model": selected row.
+    model_think_sel: usize = 0,
     settings_visible: usize = 0,
     settings_sel: usize = 0,
     /// /model selector state (pi ModelSelectorComponent): filtered model
@@ -850,8 +878,8 @@ pub const TUI = struct {
     cmd_exit_requested: bool = false,
     /// Backed settings fields (see settingsApply).
     skill_commands: bool = true,
-    steering_mode_all: bool = true,
-    follow_up_mode_all: bool = true,
+    steering_mode_all: bool = false,
+    follow_up_mode_all: bool = false,
     fullscreen_copy_on_select: bool = true,
     autocomplete_max: usize = 5,
     /// Last emitted cursor park (hidden flag + row<<32|col): a no-change
@@ -1794,8 +1822,8 @@ pub const TUI = struct {
         if (self.settings_visible > 10) h += 1; // "(n/total)"
         h += 1; // blank
         if (self.settings_visible > 0) {
-            const def = SETTING_DEFS[self.settings_filtered[self.settings_sel]];
-            h += wrapDescLines(def.desc, self.width).len; // description
+            const desc = self.settingsRowDesc(self.settings_filtered[self.settings_sel]);
+            h += wrapDescLines(desc, self.width).len; // description
         }
         h += 1; // hint
         return h;
@@ -1850,11 +1878,14 @@ pub const TUI = struct {
             const line = std.fmt.allocPrint(self.alloc, "  {s}No matching settings{s}", .{ muted, reset }) catch return;
             frame.append(self.alloc, line) catch return;
         } else {
-            // Max label width across ALL settings (pi: min(36, widest)).
+            // Max label width across ALL rows (pi: min(36, widest)).
             var max_label: usize = 0;
-            for (SETTING_DEFS) |def| {
-                const w = wmod.visualWidth(def.label);
-                if (w > max_label) max_label = w;
+            {
+                var ri: usize = 0;
+                while (ri < self.settingsRowCount()) : (ri += 1) {
+                    const w = wmod.visualWidth(self.settingsRowLabel(ri));
+                    if (w > max_label) max_label = w;
+                }
             }
             if (max_label > 36) max_label = 36;
             // Scroll window centered on the selection.
@@ -1866,12 +1897,12 @@ pub const TUI = struct {
             var vbuf: [64]u8 = undefined;
             for (0..visible_rows) |v| {
                 const idx = self.settings_filtered[start + v];
-                const def = SETTING_DEFS[idx];
                 const selected = (start + v) == self.settings_sel;
                 const prefix: []const u8 = if (selected) "\u{2192} " else "  ";
-                const cur = self.settingsCurrentValue(def, &vbuf);
+                const label = self.settingsRowLabel(idx);
+                const cur = if (self.settings_sub != null) self.settingsRowValue(idx, &vbuf) else self.settingsCurrentValue(SETTING_DEFS[idx], &vbuf);
                 // label padded to max_label + two spaces + value
-                const label_w = wmod.visualWidth(def.label);
+                const label_w = wmod.visualWidth(label);
                 const pad = if (max_label > label_w) max_label - label_w else 0;
                 const line = std.fmt.allocPrint(
                     self.alloc,
@@ -1879,7 +1910,7 @@ pub const TUI = struct {
                     .{
                         prefix,
                         if (selected) accent else "",
-                        def.label,
+                        label,
                         reset,
                         (SPACES48)[0..@min(48, pad)],
                         if (selected) muted else muted,
@@ -1895,9 +1926,9 @@ pub const TUI = struct {
             }
             // Blank + wrapped description.
             if (self.settings_visible > 0) {
-                const def = SETTING_DEFS[self.settings_filtered[self.settings_sel]];
+                const desc = self.settingsRowDesc(self.settings_filtered[self.settings_sel]);
                 frame.append(self.alloc, "") catch return;
-                for (wrapDescLines(def.desc, width)) |dl| {
+                for (wrapDescLines(desc, width)) |dl| {
                     const dl_line = std.fmt.allocPrint(self.alloc, "  {s}{s}{s}", .{ muted, dl, reset }) catch return;
                     frame.append(self.alloc, dl_line) catch return;
                 }
@@ -2491,14 +2522,184 @@ pub const TUI = struct {
         self.redraw();
     }
 
+    /// Rows of the currently shown settings list: the top-level items, or
+    /// the open sub-menu's toggle rows (pi ToggleSettingsSubmenu items).
+    fn settingsRowCount(self: *const TUI) usize {
+        return switch (self.settings_sub orelse return SETTING_DEFS.len) {
+            .warnings => WARNING_DEFS.len,
+            .notices => NOTICE_DEFS.len,
+            // model step: every configured model + "(clear override)" when
+            // the picked model has one
+            .model_thinking => blk: {
+                const cfg = self.cfg orelse break :blk 0;
+                break :blk cfg.models.items.len;
+            },
+            else => 0,
+        };
+    }
+
+    fn settingsRowLabel(self: *const TUI, row: usize) []const u8 {
+        if (self.settings_sub) |sub| {
+            switch (sub) {
+                .warnings => return WARNING_DEFS[row].label,
+                .notices => return NOTICE_DEFS[row].label,
+                .model_thinking => {
+                    const cfg = self.cfg orelse return "";
+                    const m = cfg.models.items[row];
+                    return m.id;
+                },
+                else => return "",
+            }
+        }
+        return SETTING_DEFS[row].label;
+    }
+
+    fn settingsRowDesc(self: *const TUI, row: usize) []const u8 {
+        if (self.settings_sub) |sub| {
+            switch (sub) {
+                .warnings => return WARNING_DEFS[row].desc,
+                .notices => return NOTICE_DEFS[row].desc,
+                .model_thinking => {
+                    const cfg = self.cfg orelse return "";
+                    if (row < cfg.models.items.len) {
+                        const m = cfg.models.items[row];
+                        if (m.thinking_level_override) |lv| return lv.name();
+                        return m.provider;
+                    }
+                    return "Revert to global default";
+                },
+                else => return "",
+            }
+        }
+        return SETTING_DEFS[row].desc;
+    }
+
+    /// Display value of a row (the right column).
+    fn settingsRowValue(self: *const TUI, row: usize, buf: *[64]u8) []const u8 {
+        const cfg = self.cfg;
+        if (self.settings_sub) |sub| {
+            const b: bool = switch (sub) {
+                .warnings => if (cfg) |c| c.warn_anthropic_extra_usage else true,
+                .notices => switch (row) {
+                    0 => if (cfg) |c| c.notice_cache_misses else false,
+                    1 => if (cfg) |c| c.notice_cache_warming else false,
+                    2 => if (cfg) |c| c.notice_compaction_costs else false,
+                    else => if (cfg) |c| c.notice_reasoning_drops else false,
+                },
+                .model_thinking => {
+                    if (cfg) |c| {
+                        if (row < c.models.items.len) {
+                            return if (c.models.items[row].thinking_level_override) |lv| lv.name() else "default";
+                        }
+                    }
+                    return "";
+                },
+                else => false,
+            };
+            return if (b) "true" else "false";
+        }
+        _ = buf;
+        return "";
+    }
+
+    /// Enter on a "configure" row opens its sub-menu (pi SettingsList
+    /// item.submenu). Caller holds render_mutex.
+    fn openSettingsSubmenu(self: *TUI, kind: SettingKind) void {
+        self.settings_sub = switch (kind) {
+            .warnings => .warnings,
+            .notices => .notices,
+            .model_thinking => .model_thinking,
+            else => return,
+        };
+        // Sub-menus carry no search box (pi ToggleSettingsSubmenu): reset
+        // the query and lay the rows out 0..n so settings_filtered is
+        // valid for the new source (the previous list's tail is stale).
+        self.editor.clear() catch {};
+        self.settings_visible = 0;
+        var i: usize = 0;
+        while (i < self.settingsRowCount() and i < self.settings_filtered.len) : (i += 1) {
+            self.settings_filtered[i] = i;
+            self.settings_visible += 1;
+        }
+        self.settings_sel = 0;
+        // Preselect the current model (pi preselect: currentModelKey).
+        if (kind == .model_thinking) {
+            const cur = self.session.model;
+            for (self.cfg.?.models.items, 0..) |*m, mi| {
+                if (m == cur) {
+                    self.settings_sel = mi;
+                    break;
+                }
+            }
+        }
+        self.redrawLocked();
+    }
+
+    /// True when the editor holds non-whitespace text (pi
+    /// `editor.getText().trim()` emptiness test).
+    fn editor_has_text(self: *TUI) bool {
+        const t = self.editor.getText() catch return true;
+        defer self.alloc.free(t);
+        return std.mem.trim(u8, t, " \t\r\n").len > 0;
+    }
+
+    /// Leave a sub-menu back to the top-level list (Esc / left).
+    fn closeSettingsSubmenu(self: *TUI) void {
+        self.settings_sub = null;
+        self.settingsRefilter();
+        self.redrawLocked();
+    }
+
+    /// Cycle a sub-menu row's value (true/false) and persist.
+    fn settingsSubApplyNext(self: *TUI, row: usize) bool {
+        const cfg = self.cfg orelse return false;
+        switch (self.settings_sub orelse return false) {
+            .warnings => cfg.warn_anthropic_extra_usage = !cfg.warn_anthropic_extra_usage,
+            .notices => switch (row) {
+                0 => cfg.notice_cache_misses = !cfg.notice_cache_misses,
+                1 => cfg.notice_cache_warming = !cfg.notice_cache_warming,
+                2 => cfg.notice_compaction_costs = !cfg.notice_compaction_costs,
+                else => cfg.notice_reasoning_drops = !cfg.notice_reasoning_drops,
+            },
+            .model_thinking => {
+                // Step 2 (pi SteppedSubmenu "level"): cycle this model's
+                // override through off..max then back to "default" (clear).
+                if (row >= cfg.models.items.len) return false;
+                const m = &cfg.models.items[row];
+                const levels = [_]config.ThinkingLevel{ .off, .low, .medium, .high, .xhigh, .max };
+                if (m.thinking_level_override) |cur| {
+                    var idx: usize = 0;
+                    for (levels, 0..) |lv, i| {
+                        if (lv == cur) idx = i;
+                    }
+                    m.thinking_level_override = if (idx + 1 < levels.len) levels[idx + 1] else null;
+                } else {
+                    m.thinking_level_override = .off;
+                }
+                // Live: if this is the active model, switch its level now.
+                self.applyModelThinkingIfActive(m);
+            },
+            else => return false,
+        }
+        cfg.persistSettings(self.alloc, self.io) catch {};
+        return true;
+    }
+
+    fn applyModelThinkingIfActive(self: *TUI, m: *const config.Config.Model) void {
+        if (self.session.model != m) return;
+        self.session.thinking_level = m.thinking_level_override orelse m.thinking_level;
+    }
+
     /// pi SettingsList: label contains the query (case-insensitive).
     fn settingsRefilter(self: *TUI) void {
         const query_raw = self.editor.getText() catch "";
         defer self.alloc.free(query_raw);
         const query = std.mem.trim(u8, query_raw, " ");
         var n: usize = 0;
-        for (SETTING_DEFS, 0..) |def, i| {
-            if (query.len > 0 and !containsIgnoreCase2(def.label, query)) continue;
+        const count = self.settingsRowCount();
+        var i: usize = 0;
+        while (i < count) : (i += 1) {
+            if (query.len > 0 and !containsIgnoreCase2(self.settingsRowLabel(i), query)) continue;
             self.settings_filtered[n] = i;
             n += 1;
         }
@@ -2517,54 +2718,96 @@ pub const TUI = struct {
     }
 
     /// Current value of a setting (pi item.currentValue). `buf` holds small
-    /// formatted numbers; static strings are returned directly.
+    /// formatted numbers; static strings are returned directly. Every value
+    /// comes from cfg (pi SettingsManager) so the row shows what a restart
+    /// will actually use.
     fn settingsCurrentValue(self: *TUI, def: SettingDef, buf: *[64]u8) []const u8 {
         const cfg = self.cfg;
         return switch (def.kind) {
             .autocompact => if (cfg) |c| (if (c.compaction.enabled) "true" else "false") else "true",
             .show_images => if (cfg) |c| (if (c.show_images) "true" else "false") else "true",
             .image_width => if (cfg) |c| std.fmt.bufPrint(buf, "{d}", .{c.image_width_cells}) catch "60" else "60",
-            .auto_resize_images => "true",
-            .block_images => "false",
-            .skill_commands => if (self.skill_commands) "true" else "false",
-            .show_hardware_cursor => "false",
-            .editor_padding => "0",
-            .output_padding => "1",
-            .autocomplete_max => std.fmt.bufPrint(buf, "{d}", .{self.autocomplete_max}) catch "5",
-            .clear_on_shrink => "false",
-            .terminal_progress => "false",
-            .steering_mode => if (self.steering_mode_all) "all" else "one-at-a-time",
-            .follow_up_mode => if (self.follow_up_mode_all) "all" else "one-at-a-time",
-            .transport => "auto",
-            .share_destination => "auto",
-            .http_idle_timeout => "default",
-            .cache_warming => "off",
-            .hide_thinking => if (self.thinking_hidden) "true" else "false",
-            .mermaid => "off",
-            .cache_miss_notices => "false",
-            .collapse_changelog => "true",
-            .quiet_startup => "false",
-            .install_telemetry => "false",
+            .auto_resize_images => if (cfg) |c| (if (c.auto_resize_images) "true" else "false") else "true",
+            .block_images => if (cfg) |c| (if (c.block_images) "true" else "false") else "false",
+            .skill_commands => if (cfg) |c| (if (c.skill_commands) "true" else "false") else "true",
+            .show_hardware_cursor => if (cfg) |c| (if (c.show_hardware_cursor) "true" else "false") else "false",
+            .editor_padding => if (cfg) |c| std.fmt.bufPrint(buf, "{d}", .{c.editor_padding_x}) catch "0" else "0",
+            .output_padding => if (cfg) |c| std.fmt.bufPrint(buf, "{d}", .{c.output_pad}) catch "1" else "1",
+            .autocomplete_max => if (cfg) |c| std.fmt.bufPrint(buf, "{d}", .{c.autocomplete_max_visible}) catch "5" else "5",
+            .clear_on_shrink => if (cfg) |c| (if (c.clear_on_shrink) "true" else "false") else "false",
+            .terminal_progress => if (cfg) |c| (if (c.show_terminal_progress) "true" else "false") else "false",
+            .steering_mode => if (cfg) |c| (if (c.steering_mode_all) "all" else "one-at-a-time") else "one-at-a-time",
+            .follow_up_mode => if (cfg) |c| (if (c.follow_up_mode_all) "all" else "one-at-a-time") else "one-at-a-time",
+            .transport => if (cfg) |c| switch (c.transport) {
+                .sse => "sse",
+                .websocket => "websocket",
+                .websocket_cached => "websocket-cached",
+                .auto => "auto",
+            } else "auto",
+            .share_destination => if (cfg) |c| switch (c.share_destination) {
+                .auto => "auto",
+                .gist => "gist",
+                .radius => "radius",
+            } else "auto",
+            .http_idle_timeout => config.httpIdleLabel(if (cfg) |c| c.http_idle_timeout_ms else 300_000),
+            .cache_warming => if (cfg) |c| switch (c.cache_warming) {
+                .off => "off",
+                .streaming => "streaming",
+                .idle => "idle",
+            } else "idle",
+            .hide_thinking => if (cfg) |c| (if (c.hide_thinking) "true" else "false") else "false",
+            .mermaid => if (cfg) |c| switch (c.mermaid) {
+                .off => "off",
+                .final => "final",
+                .streaming => "streaming",
+            } else "streaming",
+            .collapse_changelog => if (cfg) |c| (if (c.collapse_changelog) "true" else "false") else "false",
+            .quiet_startup => if (cfg) |c| switch (c.quiet_startup) {
+                .off => "false",
+                .header => "header",
+                .full => "true",
+            } else "false",
             .default_project_trust => if (cfg) |c| switch (c.default_project_trust) {
                 .ask => "Ask",
                 .always => "Always trust",
                 .never => "Never trust",
             } else "Ask",
-            .double_escape => "none",
-            .tree_filter => "all",
-            .warnings => "true",
-            .model_thinking => "none",
+            .double_escape => if (cfg) |c| switch (c.double_escape) {
+                .tree => "tree",
+                .fork => "fork",
+                .none => "none",
+            } else "tree",
+            .tree_filter => if (cfg) |c| switch (c.tree_filter) {
+                .default => "default",
+                .no_tools => "no-tools",
+                .user_only => "user-only",
+                .labeled_only => "labeled-only",
+                .all => "all",
+            } else "default",
+            .warnings => "configure",
+            .notices => "configure",
+            .model_thinking => blk: {
+                var n: usize = 0;
+                for (cfg.?.models.items) |m| {
+                    if (m.thinking_level_override != null) n += 1;
+                }
+                if (n == 0) break :blk "none";
+                break :blk std.fmt.bufPrint(buf, "{d} configured", .{n}) catch "none";
+            },
             .tui_mode => if (cfg) |c| switch (c.tui_mode) {
                 .regular => "regular",
                 .fullscreen => "fullscreen",
             } else "fullscreen",
-            .fs_exit_output => "transcript",
+            .fs_exit_output => if (cfg) |c| switch (c.fullscreen_exit_output) {
+                .transcript => "transcript",
+                .resume_hint => "resume-hint",
+            } else "transcript",
             .fs_scrollbar => if (cfg) |c| switch (c.fullscreen_scrollbar) {
                 .auto => "auto",
                 .always => "always",
                 .hidden => "hidden",
             } else "auto",
-            .fs_copy_on_select => if (self.fullscreen_copy_on_select) "true" else "false",
+            .fs_copy_on_select => if (cfg) |c| (if (c.fullscreen_copy_on_select) "true" else "false") else "true",
             .fs_wheel_lines => blk_wl: {
                 if (cfg) |c| {
                     if (c.fullscreen_wheel_lines) |wl| {
@@ -2577,8 +2820,10 @@ pub const TUI = struct {
         };
     }
 
-    /// Cycle to the next value; returns false when zpi cannot back the
-    /// setting (placeholder items don't cycle — pi backs all of them).
+    /// Cycle to the next value (pi SettingsList onSelect → callbacks.* →
+    /// settingsManager.set* → save). Every setting writes cfg (the single
+    /// source of truth, persisted to settings.json) and applies the live
+    /// effect where one exists.
     fn settingsApplyNext(self: *TUI, def: SettingDef) bool {
         var vbuf: [64]u8 = undefined;
         const cur = self.settingsCurrentValue(def, &vbuf);
@@ -2592,112 +2837,174 @@ pub const TUI = struct {
             }
         }
         const next = def.values[if (found) (pos + 1) % def.values.len else 0];
-        const cfg = self.cfg;
+        const cfg = self.cfg orelse return false;
         switch (def.kind) {
             .autocompact => {
                 const on = std.mem.eql(u8, next, "true");
-                if (cfg) |c| c.compaction.enabled = on;
+                cfg.compaction.enabled = on;
                 // Session holds a copy consumed by maybeAutoCompact and the
                 // footer "(auto)" marker — keep them in sync immediately.
                 self.session.compaction.enabled = on;
             },
-            .skill_commands => self.skill_commands = std.mem.eql(u8, next, "true"),
             .show_images => {
-                if (cfg) |c| c.show_images = std.mem.eql(u8, next, "true");
-                // Re-encode every inline image (or its fallback) at the new
-                // setting and repaint. rerenderAtWidth requires the render
-                // lock (the run loop does not hold it here).
-                if (blk: {
-                    self.render_mutex.lock(self.io) catch break :blk false;
-                    break :blk true;
-                }) {
-                    self.rerenderAtWidth();
-                    self.redrawLocked();
-                    self.render_mutex.unlock(self.io);
-                }
+                cfg.show_images = std.mem.eql(u8, next, "true");
+                self.repaintImagesLocked();
             },
             .image_width => {
-                if (cfg) |c| c.image_width_cells = std.fmt.parseInt(u32, next, 10) catch 60;
-                // New cell-width cap: re-encode every inline image at the new
-                // width (placement id stays stable, so the image moves in
-                // place) and repaint.
-                if (blk: {
-                    self.render_mutex.lock(self.io) catch break :blk false;
-                    break :blk true;
-                }) {
-                    self.rerenderAtWidth();
-                    self.redrawLocked();
-                    self.render_mutex.unlock(self.io);
-                }
+                cfg.image_width_cells = std.fmt.parseInt(u32, next, 10) catch 60;
+                self.repaintImagesLocked();
             },
-            .autocomplete_max => self.autocomplete_max = std.fmt.parseInt(usize, next, 10) catch 5,
+            .auto_resize_images => {
+                cfg.auto_resize_images = std.mem.eql(u8, next, "true");
+                tools.image_policy.auto_resize = cfg.auto_resize_images;
+            },
+            .block_images => {
+                cfg.block_images = std.mem.eql(u8, next, "true");
+                tools.image_policy.block_images = cfg.block_images;
+            },
+            .skill_commands => {
+                cfg.skill_commands = std.mem.eql(u8, next, "true");
+                // Re-register (or drop) the /skill:name commands now.
+                self.refreshSlashExtras();
+            },
+            .show_hardware_cursor => cfg.show_hardware_cursor = std.mem.eql(u8, next, "true"),
+            .editor_padding => cfg.editor_padding_x = std.fmt.parseInt(u8, next, 10) catch 0,
+            .output_padding => cfg.output_pad = std.fmt.parseInt(u8, next, 10) catch 1,
+            .autocomplete_max => cfg.autocomplete_max_visible = std.fmt.parseInt(u8, next, 10) catch 5,
+            .clear_on_shrink => cfg.clear_on_shrink = std.mem.eql(u8, next, "true"),
+            .terminal_progress => cfg.show_terminal_progress = std.mem.eql(u8, next, "true"),
             .steering_mode => {
-                self.steering_mode_all = std.mem.eql(u8, next, "all");
-                self.session.steering_mode_all = self.steering_mode_all;
+                cfg.steering_mode_all = std.mem.eql(u8, next, "all");
+                self.session.steering_mode_all = cfg.steering_mode_all;
             },
             .follow_up_mode => {
-                self.follow_up_mode_all = std.mem.eql(u8, next, "all");
-                self.session.follow_up_mode_all = self.follow_up_mode_all;
+                cfg.follow_up_mode_all = std.mem.eql(u8, next, "all");
+                self.session.follow_up_mode_all = cfg.follow_up_mode_all;
             },
-            .hide_thinking => self.thinking_hidden = std.mem.eql(u8, next, "true"),
-            .default_project_trust => {
-                if (cfg) |c| {
-                    c.default_project_trust = if (std.mem.eql(u8, next, "Always trust"))
-                        .always
-                    else if (std.mem.eql(u8, next, "Never trust"))
-                        .never
-                    else
-                        .ask;
+            .transport => cfg.transport = if (std.mem.eql(u8, next, "sse"))
+                .sse
+            else if (std.mem.eql(u8, next, "websocket"))
+                .websocket
+            else if (std.mem.eql(u8, next, "websocket-cached"))
+                .websocket_cached
+            else
+                .auto,
+            .share_destination => cfg.share_destination = if (std.mem.eql(u8, next, "gist"))
+                .gist
+            else if (std.mem.eql(u8, next, "radius"))
+                .radius
+            else
+                .auto,
+            .http_idle_timeout => {
+                // Live: the SSE watchdog reads stream_guard.idle_timeout_ms
+                // at the start of every request.
+                for (config.HTTP_IDLE_CHOICES) |ch| {
+                    if (std.mem.eql(u8, ch.label, next)) {
+                        cfg.http_idle_timeout_ms = ch.ms;
+                        stream_guard.idle_timeout_ms = @intCast(ch.ms);
+                        stream_guard.data_timeout_ms = @intCast(ch.ms);
+                    }
                 }
+            },
+            .cache_warming => cfg.cache_warming = if (std.mem.eql(u8, next, "off"))
+                .off
+            else if (std.mem.eql(u8, next, "streaming"))
+                .streaming
+            else
+                .idle,
+            .hide_thinking => {
+                cfg.hide_thinking = std.mem.eql(u8, next, "true");
+                self.thinking_hidden = cfg.hide_thinking;
+                self.transcript_gen +%= 1;
+            },
+            .mermaid => cfg.mermaid = if (std.mem.eql(u8, next, "off"))
+                .off
+            else if (std.mem.eql(u8, next, "final"))
+                .final
+            else
+                .streaming,
+            .collapse_changelog => cfg.collapse_changelog = std.mem.eql(u8, next, "true"),
+            .quiet_startup => cfg.quiet_startup = if (std.mem.eql(u8, next, "true"))
+                .full
+            else if (std.mem.eql(u8, next, "header"))
+                .header
+            else
+                .off,
+            .default_project_trust => {
+                cfg.default_project_trust = if (std.mem.eql(u8, next, "Always trust"))
+                    .always
+                else if (std.mem.eql(u8, next, "Never trust"))
+                    .never
+                else
+                    .ask;
+            },
+            .double_escape => cfg.double_escape = if (std.mem.eql(u8, next, "tree"))
+                .tree
+            else if (std.mem.eql(u8, next, "fork"))
+                .fork
+            else
+                .none,
+            .tree_filter => cfg.tree_filter = if (std.mem.eql(u8, next, "default"))
+                .default
+            else if (std.mem.eql(u8, next, "no-tools"))
+                .no_tools
+            else if (std.mem.eql(u8, next, "user-only"))
+                .user_only
+            else if (std.mem.eql(u8, next, "labeled-only"))
+                .labeled_only
+            else
+                .all,
+            .warnings, .notices, .model_thinking => {
+                // Submenus (pi ToggleSettingsSubmenu / SteppedSubmenu):
+                // opened by Enter in the key handler; Space on the row is
+                // a no-op.
+                self.openSettingsSubmenu(def.kind);
+                return true;
             },
             .fs_scrollbar => {
-                if (cfg) |c| {
-                    c.fullscreen_scrollbar = if (std.mem.eql(u8, next, "always"))
-                        .always
-                    else if (std.mem.eql(u8, next, "hidden"))
-                        .hidden
-                    else
-                        .auto;
-                }
+                cfg.fullscreen_scrollbar = if (std.mem.eql(u8, next, "always"))
+                    .always
+                else if (std.mem.eql(u8, next, "hidden"))
+                    .hidden
+                else
+                    .auto;
             },
-            .fs_copy_on_select => self.fullscreen_copy_on_select = std.mem.eql(u8, next, "true"),
+            .fs_copy_on_select => cfg.fullscreen_copy_on_select = std.mem.eql(u8, next, "true"),
             .fs_wheel_lines => {
-                if (cfg) |c| {
-                    c.fullscreen_wheel_lines = if (std.mem.eql(u8, next, "auto")) null else std.fmt.parseInt(u16, next, 10) catch null;
-                }
+                cfg.fullscreen_wheel_lines = if (std.mem.eql(u8, next, "auto")) null else std.fmt.parseInt(u32, next, 10) catch null;
+                self.wheel.lines = if (cfg.fullscreen_wheel_lines) |n| .{ .fixed = n } else .auto;
             },
+            .fs_exit_output => cfg.fullscreen_exit_output = if (std.mem.eql(u8, next, "resume-hint")) .resume_hint else .transcript,
             .tui_mode => {
-                if (cfg) |c| {
-                    const want_regular = std.mem.eql(u8, next, "regular");
-                    if ((c.tui_mode == .regular) != want_regular) {
-                        c.tui_mode = if (want_regular) .regular else .fullscreen;
-                        // LIVE screen-protocol swap (both directions go
-                        // through the full teardown/setup so the alt screen,
-                        // mouse modes and the scroll region are torn down in
-                        // the right order): teardown writes the EXIT
-                        // sequences for the OLD mode, setup re-arms for the
-                        // new one. flushTerminal writes synchronously (the
-                        // renders below must not interleave).
-                        self.restoreTerminal();
-                        self.regular = want_regular;
-                        self.regular_needs_setup = want_regular;
-                        self.regular_setup_done = false;
-                        self.setupTerminal();
-                        // The other renderer's diff state is meaningless:
-                        // rebuild from a clean slate, like a resize.
-                        for (self.prev_lines.items) |l| self.alloc.free(l);
-                        self.prev_lines.clearRetainingCapacity();
-                        self.prev_transcript_h = 0;
-                        self.rendered_scroll_top = null;
-                        if (self.scroll_glyphs.len > 0) {
-                            self.alloc.free(self.scroll_glyphs);
-                            self.scroll_glyphs = &.{};
-                        }
-                        self.force_full_repaint = true;
-                        // render_mutex is held here (the run loop's key
-                        // handling); redrawLocked renders + flushes inline.
-                        self.redrawLocked();
+                const want_regular = std.mem.eql(u8, next, "regular");
+                if ((cfg.tui_mode == .regular) != want_regular) {
+                    cfg.tui_mode = if (want_regular) .regular else .fullscreen;
+                    // LIVE screen-protocol swap (both directions go
+                    // through the full teardown/setup so the alt screen,
+                    // mouse modes and the scroll region are torn down in
+                    // the right order): teardown writes the EXIT
+                    // sequences for the OLD mode, setup re-arms for the
+                    // new one. flushTerminal writes synchronously (the
+                    // renders below must not interleave).
+                    self.restoreTerminal();
+                    self.regular = want_regular;
+                    self.regular_needs_setup = want_regular;
+                    self.regular_setup_done = false;
+                    self.setupTerminal();
+                    // The other renderer's diff state is meaningless:
+                    // rebuild from a clean slate, like a resize.
+                    for (self.prev_lines.items) |l| self.alloc.free(l);
+                    self.prev_lines.clearRetainingCapacity();
+                    self.prev_transcript_h = 0;
+                    self.rendered_scroll_top = null;
+                    if (self.scroll_glyphs.len > 0) {
+                        self.alloc.free(self.scroll_glyphs);
+                        self.scroll_glyphs = &.{};
                     }
+                    self.force_full_repaint = true;
+                    // render_mutex is held here (the run loop's key
+                    // handling); redrawLocked renders + flushes inline.
+                    self.redrawLocked();
                 }
             },
             .theme => {
@@ -2705,11 +3012,19 @@ pub const TUI = struct {
                 // which the cycle cannot enumerate). Persist below.
                 if (!self.setThemeActive(next)) return false;
             },
-            // etc: zpi cannot back these yet.
-            else => return false,
         }
-        if (cfg) |c| c.persistSettings(self.alloc, self.io) catch {};
+        cfg.persistSettings(self.alloc, self.io) catch {};
         return true;
+    }
+
+    /// Re-encode every inline image (or its fallback) at the current
+    /// show_images / image_width_cells and repaint. Takes the render lock
+    /// (the settings key path does not hold it).
+    fn repaintImagesLocked(self: *TUI) void {
+        self.render_mutex.lock(self.io) catch return;
+        defer self.render_mutex.unlock(self.io);
+        self.rerenderAtWidth();
+        self.redrawLocked();
     }
 
     // ---- modal selectors (pi session/tree selectors) ----
@@ -2838,8 +3153,27 @@ pub const TUI = struct {
         const ok_green = "\x1b[38;2;126;188;135m";
         const warn = "\x1b[38;2;222;147;95m";
         const reset = ansi.RESET;
+        // pi TreeSelector filterMode (Settings "Tree filter mode"):
+        //   default      hide settings/bookkeeping entries
+        //   no-tools     default minus tool results
+        //   user-only    user messages only
+        //   labeled-only labelled entries only (zpi stores no labels)
+        //   all          everything
+        const filter: config.TreeFilterMode = if (self.cfg) |c| c.tree_filter else .default;
         for (chain[0..cnt]) |ci| {
             if (self.sel_len >= SEL_MAX) break;
+            const is_settings_entry = switch (ci.kind) {
+                .model_change, .thinking_level_change, .session_info, .custom => true,
+                else => false,
+            };
+            const passes = switch (filter) {
+                .user_only => ci.kind == .message and ci.is_user_message,
+                .no_tools => !is_settings_entry and !(ci.kind == .message and ci.is_tool_result),
+                .labeled_only => false, // zpi has no entry labels yet
+                .all => true,
+                .default => !is_settings_entry,
+            };
+            if (!passes) continue;
             const row = self.sel_len;
             const preview = ci.preview[0..ci.preview_len];
             // pi getEntryDisplayText: role prefixes and dim meta rows.
@@ -3127,7 +3461,9 @@ pub const TUI = struct {
         self.owned_provider = p;
         self.session.provider = p;
         self.session.model = m;
-        self.session.thinking_level = m.thinking_level;
+        // Settings "Default thinking level per model" overrides the
+        // models.json default (pi modelThinkingLevels).
+        self.session.thinking_level = m.thinking_level_override orelse m.thinking_level;
         self.model_name = m.name;
         // Persist the switch so `-c`/resume restores this model (pi
         // recordModelChange): the restore path reads the last model_change
@@ -3135,8 +3471,8 @@ pub const TUI = struct {
         if (self.session.store) |st| st.recordModelChange(m.provider, m.id);
         // pi showStatus: "Switched to <name>[ (thinking: <level>)]" in dim
         // gray. Reasoning models follow the model's default thinking level.
-        if (m.reasoning and m.thinking_level != .off) {
-            self.note("\x1b[90mSwitched to {s} (thinking: {s})\x1b[0m", .{ m.name, m.thinking_level.name() });
+        if (m.reasoning and self.session.thinking_level != .off) {
+            self.note("\x1b[90mSwitched to {s} (thinking: {s})\x1b[0m", .{ m.name, self.session.thinking_level.name() });
         } else {
             self.note("\x1b[90mSwitched to {s}\x1b[0m", .{m.name});
         }
@@ -4743,10 +5079,16 @@ pub const TUI = struct {
         // pi: steeringMode / followUpMode come from settings (agent-session
         // bind). The TUI's own copy is for the settings selector only.
         if (cfg) |c| {
+            tools.image_policy = .{ .auto_resize = c.auto_resize_images, .block_images = c.block_images };
             t.session.steering_mode_all = c.steering_mode_all;
             t.session.follow_up_mode_all = c.follow_up_mode_all;
             t.steering_mode_all = c.steering_mode_all;
             t.follow_up_mode_all = c.follow_up_mode_all;
+            // Settings-menu values that have a live effect from frame one.
+            t.thinking_hidden = c.hide_thinking;
+            t.skill_commands = c.skill_commands;
+            t.autocomplete_max = c.autocomplete_max_visible;
+            t.fullscreen_copy_on_select = c.fullscreen_copy_on_select;
         }
         return t;
     }
@@ -5196,7 +5538,10 @@ pub const TUI = struct {
             .mcp, .mcp_server, .mcp_tools, .mcp_exposure => true,
             else => false,
         };
-        const ed_width: usize = if (mcp_modal) self.width else if (modal_search) (if (self.width > 2) self.width - 2 else 1) else self.width;
+        // pi editorPaddingX (Settings "Editor padding"): the text starts
+        // `pad` cells in from the border; wrap width shrinks to match.
+        const ed_pad: usize = if (self.cfg) |c| (if (mcp_modal or modal_search) 0 else c.editor_padding_x) else 0;
+        const ed_width: usize = if (mcp_modal) self.width else if (modal_search) (if (self.width > 2) self.width - 2 else 1) else (if (self.width > ed_pad + 1) self.width - ed_pad - 1 else 1);
         var ed = self.editor.render(ed_width) catch return;
         var ed_consumed = false;
         errdefer {
@@ -5210,7 +5555,7 @@ pub const TUI = struct {
         const cursor_vis_raw = self.editor.cursorVisualPos(ed_width);
         var cursor_vis = self.editor.cursorVisualPos(self.width);
         cursor_vis.row = cursor_vis_raw.row;
-        cursor_vis.col = cursor_vis_raw.col + (if (settings_search) @as(u32, 2) else 0);
+        cursor_vis.col = cursor_vis_raw.col + (if (settings_search) @as(u32, 2) else 0) + @as(u32, @intCast(ed_pad));
         var vis_top: usize = 0;
         if (cursor_vis.row >= editor_h) vis_top = cursor_vis.row - editor_h + 1;
         const max_scroll = visual_total -| editor_h;
@@ -5439,7 +5784,16 @@ pub const TUI = struct {
                 continue;
             }
             if (!modal_search) {
-                frame.append(self.alloc, line) catch return;
+                if (ed_pad == 0) {
+                    frame.append(self.alloc, line) catch return;
+                } else {
+                    const padded = std.fmt.allocPrint(self.alloc, "{s}{s}", .{ (SPACES48)[0..@min(48, ed_pad)], line }) catch {
+                        frame.append(self.alloc, line) catch return;
+                        continue;
+                    };
+                    frame.append(self.alloc, padded) catch return;
+                    self.alloc.free(line);
+                }
             } else {
                 // pi LoginDialog Input type "secret": the key echoes as a
                 // fixed-width dot run (the length still leaks; that matches
@@ -6099,7 +6453,10 @@ pub const TUI = struct {
         if (row < self.editor_frame_row or row >= self.editor_frame_row + self.editor_visible_rows) return null;
         const vrow = row - self.editor_frame_row;
         if (col == 0 or col >= self.width) return null; // border columns
-        const c: u32 = @intCast(col - 1);
+        // Clicks inside the left padding land on column 0 (pi: the pad is
+        // part of the editor, not a gutter).
+        const pad: usize = if (self.cfg) |c| c.editor_padding_x else 0;
+        const c: u32 = @intCast(if (col - 1 > pad) col - 1 - pad else 0);
         return .{ .vrow = vrow, .vcol = c };
     }
 
@@ -6533,13 +6890,18 @@ pub const TUI = struct {
             self.render_mutex.unlock(self.io);
             return true;
         }
-        // Dragged: copy the selected text (pi: copyOnSelect defaults true).
-        if (self.selectionText()) |text| {
-            defer self.alloc.free(text);
-            self.render_mutex.unlock(self.io);
-            self.copyToClipboard(text);
-            self.flash("Copied!");
-            return true;
+        // Dragged: copy the selected text (pi: copyOnSelect defaults true;
+        // Settings "Fullscreen copy on select" = false keeps the highlight
+        // and leaves the copy to ctrl+x).
+        const copy_on_select = if (self.cfg) |c| c.fullscreen_copy_on_select else true;
+        if (copy_on_select) {
+            if (self.selectionText()) |text| {
+                defer self.alloc.free(text);
+                self.render_mutex.unlock(self.io);
+                self.copyToClipboard(text);
+                self.flash("Copied!");
+                return true;
+            }
         }
         self.render_mutex.unlock(self.io);
         return true;
@@ -8768,13 +9130,20 @@ pub const TUI = struct {
             defer self.alloc.free(logo);
             w.appendSlice(self.alloc, logo) catch return null;
         }
+        // pi quietStartup (Settings "Quiet startup"): true hides the hint
+        // lines AND the Model scope / resource lists (logo only); "header"
+        // keeps the hints but hides the lists. Ctrl+O (expanded) always
+        // shows everything (pi options.verbose).
+        const quiet: config.QuietStartup = if (self.cfg) |c| c.quiet_startup else .off;
+        const show_hints = expanded or quiet != .full;
+        const show_details = expanded or quiet == .off;
         // Hint lines: compact one-liner or the full keybindings list
         // (pi compactInstructions/expandedInstructions, trimmed to what zpi
         // actually binds).
-        if (!expanded) {
+        if (show_hints and !expanded) {
             w.appendSlice(self.alloc, "\x1b[2mesc interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more\x1b[0m\n" ++
                 "\x1b[2mPress ctrl+o to show full startup help and loaded resources.\x1b[0m\n") catch return null;
-        } else {
+        } else if (show_hints) {
             const hints = [_][2][]const u8{
                 .{ "escape", "to interrupt" },
                 .{ "ctrl+c", "to clear" },
@@ -8802,8 +9171,10 @@ pub const TUI = struct {
                 w.appendSlice(self.alloc, line) catch return null;
             }
         }
+        if (!show_hints) return out.toOwnedSlice(self.alloc) catch null;
         // Onboarding line preceded by a blank row (pi BuiltInHeader layout).
         w.appendSlice(self.alloc, "\n\x1b[2mzpi can explain its own features and look up its docs. Ask it how to use or extend zpi.\x1b[0m\n") catch return null;
+        if (!show_details) return out.toOwnedSlice(self.alloc) catch null;
         // Model scope notice (pi getModelScopeNotice): the Ctrl+P cycle set —
         // scoped models when /scoped-models is set, else every configured
         // model id (pi shows sm.model.id) — dim + cycle hint.
@@ -10728,7 +11099,22 @@ pub const TUI = struct {
                 self.redraw();
                 return false;
             }
+            // openTreeMenu applies the Settings "Tree filter mode"; an empty
+            // result (e.g. labeled-only, which zpi cannot show) says so
+            // instead of opening a blank picker.
             self.openTreeMenu();
+            if (self.sel_len == 0) {
+                self.menu_mode = .hidden;
+                self.note("No entries match the tree filter ({s})", .{switch (if (self.cfg) |c| c.tree_filter else .default) {
+                    .default => @as([]const u8, "default"),
+                    .no_tools => "no-tools",
+                    .user_only => "user-only",
+                    .labeled_only => "labeled-only",
+                    .all => "all",
+                }});
+                self.redraw();
+                return false;
+            }
             self.redraw();
             return false;
         }
@@ -10973,12 +11359,27 @@ pub const TUI = struct {
 
     /// Start the background spinner thread (animates the "Working" border while
     /// the agent runs). The thread ticks the frame ~every 80ms and redraws.
+    /// OSC 9;4 terminal progress (pi ui.terminal.setProgress, gated by
+    /// Settings "Terminal progress"): `3` = indeterminate activity in the
+    /// tab bar, `0` = clear. Some terminals drop the state after a while,
+    /// so the spinner thread re-asserts it every second (pi keepalive).
+    fn progressEnabled(self: *const TUI) bool {
+        return if (self.cfg) |c| c.show_terminal_progress else false;
+    }
+
+    fn setTerminalProgress(self: *TUI, active: bool) void {
+        if (!self.progressEnabled()) return;
+        self.writeRaw(if (active) "\x1b]9;4;3\x07" else "\x1b]9;4;0\x07");
+    }
+
     fn startSpinner(self: *TUI) void {
         self.render_mutex.lock(self.io) catch {};
         self.working = true;
         self.spinner_frame = 0;
         self.spinner_stop = false;
         self.render_mutex.unlock(self.io);
+        self.last_progress_ms = 0;
+        self.setTerminalProgress(true);
         const spawned = std.Thread.spawn(.{}, spinnerLoop, .{self}) catch {
             self.spinner_thread_active = false;
             return;
@@ -10989,6 +11390,7 @@ pub const TUI = struct {
 
     /// Stop the spinner thread and wait for it to finish.
     fn stopSpinner(self: *TUI) void {
+        self.setTerminalProgress(false);
         self.render_mutex.lock(self.io) catch {};
         self.spinner_stop = true;
         self.working = false;
@@ -11021,6 +11423,13 @@ pub const TUI = struct {
             if (now - last_glyph_advance >= 80) {
                 t.spinner_frame = (t.spinner_frame + 1) % spinner.SPINNER_FRAMES.len;
                 last_glyph_advance = now;
+            }
+            // OSC 9;4 keepalive (pi re-asserts the progress state every
+            // 1 s; terminals time it out). Written under the lock so it
+            // never interleaves with a frame flush.
+            if (t.progressEnabled() and now - t.last_progress_ms >= 1000) {
+                t.last_progress_ms = now;
+                t.writeRaw("\x1b]9;4;3\x07");
             }
             // Live `Elapsed X.Xs` on pending shell calls (pi toolTimerText:
             // a 1 s setInterval → context.invalidate()). It must live HERE:
@@ -11961,30 +12370,41 @@ pub const TUI = struct {
                     self.redraw();
                     continue;
                 } else if (self.bindings.matches(key, .menu_close)) {
-                    self.menu_mode = .hidden;
-                    self.editor.clear() catch {};
-                    self.redraw();
+                    // Esc: a sub-menu goes back one level (pi submenu
+                    // onCancel → done), the top level closes the selector.
+                    self.render_mutex.lock(self.io) catch continue;
+                    defer self.render_mutex.unlock(self.io);
+                    if (self.settings_sub != null) {
+                        self.closeSettingsSubmenu();
+                    } else {
+                        self.menu_mode = .hidden;
+                        self.editor.clear() catch {};
+                        self.redrawLocked();
+                    }
                     continue;
-                } else if (self.bindings.matches(key, .menu_confirm)) {
+                } else if (self.bindings.matches(key, .menu_confirm) or key == .space) {
                     // pi applies silently — the row's value already shows it.
+                    // Enter/Space: cycle the value, or open a sub-menu.
+                    self.render_mutex.lock(self.io) catch continue;
+                    defer self.render_mutex.unlock(self.io);
                     if (self.settings_visible > 0) {
-                        const def = SETTING_DEFS[self.settings_filtered[self.settings_sel]];
-                        if (!self.settingsApplyNext(def)) {
-                            self.note("{s}: not implemented yet", .{def.label});
+                        const idx = self.settings_filtered[self.settings_sel];
+                        if (self.settings_sub != null) {
+                            _ = self.settingsSubApplyNext(idx);
+                            self.redrawLocked();
+                        } else {
+                            const def = SETTING_DEFS[idx];
+                            switch (def.kind) {
+                                .warnings, .notices, .model_thinking => self.openSettingsSubmenu(def.kind),
+                                else => {
+                                    if (!self.settingsApplyNext(def)) {
+                                        self.note("{s}: not implemented yet", .{def.label});
+                                    }
+                                    self.redrawLocked();
+                                },
+                            }
                         }
                     }
-                    self.redraw();
-                    continue;
-                }
-                // Space also cycles (pi Enter/Space to change).
-                if (key == .space) {
-                    if (self.settings_visible > 0) {
-                        const def = SETTING_DEFS[self.settings_filtered[self.settings_sel]];
-                        if (!self.settingsApplyNext(def)) {
-                            self.note("{s}: not implemented yet", .{def.label});
-                        }
-                    }
-                    self.redraw();
                     continue;
                 }
                 if (key == .backspace) {
@@ -12187,6 +12607,29 @@ pub const TUI = struct {
                 }
                 // Other keys edit the buffer normally (pi keeps the editor
                 // active during compaction).
+            }
+            // pi onEscape (interactive-mode.js): with the agent idle, the
+            // bash mode off and the editor EMPTY, a second Escape within
+            // 500 ms runs doubleEscapeAction — /tree, /fork, or nothing.
+            if (key == .escape and !self.working and !self.compacting and !self.bash_mode and
+                self.menu_mode == .hidden and !self.editor_has_text())
+            {
+                const action: config.DoubleEscapeAction = if (self.cfg) |c| c.double_escape else .tree;
+                if (action != .none) {
+                    const now = ss.nowMs(self.io);
+                    if (self.last_escape_ms != 0 and now - self.last_escape_ms < 500) {
+                        self.last_escape_ms = 0;
+                        switch (action) {
+                            .tree => self.openTreeMenu(),
+                            else => self.openForkMenu(),
+                        }
+                        self.redraw();
+                        continue;
+                    }
+                    self.last_escape_ms = now;
+                }
+            } else if (key != .escape) {
+                self.last_escape_ms = 0;
             }
             // Translate configured newline/submit keys into canonical editor
             // keys so the editor stays mapping-agnostic.

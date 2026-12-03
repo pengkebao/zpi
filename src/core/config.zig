@@ -89,6 +89,34 @@ pub const ScrollbarMode = enum { auto, always, hidden };
 /// native main screen + scrollback (pi TuiMainScreen semantics).
 pub const TuiMode = enum { regular, fullscreen };
 
+/// pi quietStartup: false (full startup text) | "header" (logo + key hints
+/// only, no Model scope / resource lists) | true (logo only).
+pub const QuietStartup = enum { off, header, full };
+
+/// pi doubleEscapeAction: what a second Escape within 500 ms does when the
+/// editor is empty and the agent is idle.
+pub const DoubleEscapeAction = enum { tree, fork, none };
+
+/// pi treeFilterMode: initial filter of the /tree picker.
+pub const TreeFilterMode = enum { default, no_tools, user_only, labeled_only, all };
+
+/// pi httpIdleTimeoutMs choices (http-dispatcher HTTP_IDLE_TIMEOUT_CHOICES);
+/// 0 disables the idle watchdog.
+pub const HTTP_IDLE_CHOICES = [_]struct { label: []const u8, ms: u32 }{
+    .{ .label = "30 sec", .ms = 30_000 },
+    .{ .label = "1 min", .ms = 60_000 },
+    .{ .label = "2 min", .ms = 120_000 },
+    .{ .label = "5 min", .ms = 300_000 },
+    .{ .label = "disabled", .ms = 0 },
+};
+
+pub fn httpIdleLabel(ms: u32) []const u8 {
+    for (HTTP_IDLE_CHOICES) |c| {
+        if (c.ms == ms) return c.label;
+    }
+    return "5 min";
+}
+
 pub const Config = struct {
     base_dir: []u8,
     models: std.array_list.Managed(Model),
@@ -138,6 +166,63 @@ pub const Config = struct {
     /// the model as tools. Owned; merged across global + project settings.
     command_tools: []command_tools.CommandTool = &.{},
 
+    // ---- Settings-menu values (pi settings-manager, persisted so pi and
+    // zpi agree on settings.json). Defaults are pi's SETTINGS_DEFAULTS. ----
+    /// "hideThinkingBlock": hide thinking blocks (pi default false).
+    hide_thinking: bool = false,
+    /// "enableSkillCommands": register skills as /skill:name (pi default true).
+    skill_commands: bool = true,
+    /// "editorPaddingX" (pi default 0): input editor left padding in cells.
+    editor_padding_x: u8 = 0,
+    /// "outputPad" (pi default 1): left padding of messages/tool output.
+    output_pad: u8 = 1,
+    /// "autocompleteMaxVisible" (pi default 5).
+    autocomplete_max_visible: u8 = 5,
+    /// "clearOnShrink" (pi default false).
+    clear_on_shrink: bool = false,
+    /// "showTerminalProgress" (pi default false): OSC 9;4 progress in the
+    /// terminal tab bar while the agent works.
+    show_terminal_progress: bool = false,
+    /// "quietStartup": false | "header" | true.
+    quiet_startup: QuietStartup = .off,
+    /// "doubleEscapeAction" (pi default "tree").
+    double_escape: DoubleEscapeAction = .tree,
+    /// "treeFilterMode" (pi default "default": hide bookkeeping entries).
+    tree_filter: TreeFilterMode = .default,
+    /// "httpIdleTimeoutMs" (pi default 300_000; 0 disables).
+    http_idle_timeout_ms: u32 = 300_000,
+    /// "fullscreenCopyOnSelect" (pi default true).
+    fullscreen_copy_on_select: bool = true,
+    /// "fullscreenExitOutput": "transcript" (pi default) | "resume-hint".
+    fullscreen_exit_output: enum { transcript, resume_hint } = .transcript,
+    /// "transport": "sse" | "websocket" | "websocket-cached" | "auto"
+    /// (pi default "auto"). zpi only speaks SSE; stored for pi.
+    transport: enum { sse, websocket, websocket_cached, auto } = .auto,
+    /// "sessionShareDestination": "auto" | "gist" | "radius" (pi default auto).
+    share_destination: enum { auto, gist, radius } = .auto,
+    /// "cacheWarming": "off" | "streaming" | "idle" (pi default "idle").
+    cache_warming: enum { off, streaming, idle } = .idle,
+    /// "markdown.mermaid": "off" | "final" | "streaming" (pi default streaming).
+    mermaid: enum { off, final, streaming } = .streaming,
+    /// "collapseChangelog" (pi default false).
+    collapse_changelog: bool = false,
+    /// "images.autoResize" (pi default true) — zpi always downsizes large
+    /// images to the 2000x2000 model cap; false is honoured by skipping it.
+    auto_resize_images: bool = true,
+    /// "images.blockImages" (pi default false): strip image blocks before
+    /// they reach the provider (attachments + read results still render).
+    block_images: bool = false,
+    /// "showHardwareCursor" (pi default false): move the real terminal
+    /// cursor instead of drawing an inverse-video cursor.
+    show_hardware_cursor: bool = false,
+    /// "warnings.anthropicExtraUsage" (pi default true).
+    warn_anthropic_extra_usage: bool = true,
+    /// "notices.*" (pi default all false).
+    notice_cache_misses: bool = false,
+    notice_cache_warming: bool = false,
+    notice_compaction_costs: bool = false,
+    notice_reasoning_drops: bool = false,
+
     pub fn deinitCommandTools(self: *Config, alloc: std.mem.Allocator) void {
         command_tools.freeAll(alloc, self.command_tools);
         self.command_tools = &.{};
@@ -171,12 +256,17 @@ pub const Config = struct {
         thinking_level_map: [6]?[]u8 = .{null, null, null, null, null, null},
         /// Whether the model accepts image input (gates image content blocks).
         supports_images: bool = true,
+        /// settings.json "modelThinkingLevels"["provider/id"]: the per-model
+        /// default thinking level chosen in Settings (pi onModelThinkingLevel
+        /// Change). null = no override (global defaultThinkingLevel applies).
+        thinking_level_override: ?ThinkingLevel = null,
         // USD per million tokens; null = unknown (cost stays 0)
         cost_input: ?f64 = null,
         cost_output: ?f64 = null,
         cost_cache_read: ?f64 = null,
         cost_cache_write: ?f64 = null,
     };
+
 
     pub fn deinit(self: *Config, alloc: std.mem.Allocator) void {
         if (self.enabled_models) |pats| {
@@ -422,6 +512,112 @@ pub const Config = struct {
             if (std.mem.eql(u8, t, "never")) self.default_project_trust = .never;
             if (std.mem.eql(u8, t, "ask")) self.default_project_trust = .ask;
         }
+        // ---- Settings-menu values (pi settings-manager). Each key is
+        // optional; absent keeps the pi default. ----
+        if (root.get("hideThinkingBlock")) |v| {
+            if (v == .bool) self.hide_thinking = v.bool;
+        }
+        if (root.get("enableSkillCommands")) |v| {
+            if (v == .bool) self.skill_commands = v.bool;
+        }
+        if (numIn(root, "editorPaddingX")) |n| self.editor_padding_x = @intCast(@min(n, 3));
+        if (numIn(root, "outputPad")) |n| self.output_pad = if (n == 0) 0 else 1;
+        if (numIn(root, "autocompleteMaxVisible")) |n| self.autocomplete_max_visible = @intCast(@min(@max(n, 3), 20));
+        if (root.get("clearOnShrink")) |v| {
+            if (v == .bool) self.clear_on_shrink = v.bool;
+        }
+        if (root.get("showTerminalProgress")) |v| {
+            if (v == .bool) self.show_terminal_progress = v.bool;
+        }
+        if (root.get("quietStartup")) |v| switch (v) {
+            .bool => |b| self.quiet_startup = if (b) .full else .off,
+            .string => |sv| self.quiet_startup = if (std.mem.eql(u8, sv, "header")) .header else .off,
+            else => {},
+        };
+        if (strIn(root, "doubleEscapeAction")) |a| {
+            if (std.mem.eql(u8, a, "tree")) self.double_escape = .tree;
+            if (std.mem.eql(u8, a, "fork")) self.double_escape = .fork;
+            if (std.mem.eql(u8, a, "none")) self.double_escape = .none;
+        }
+        if (strIn(root, "treeFilterMode")) |m| {
+            if (std.mem.eql(u8, m, "default")) self.tree_filter = .default;
+            if (std.mem.eql(u8, m, "no-tools")) self.tree_filter = .no_tools;
+            if (std.mem.eql(u8, m, "user-only")) self.tree_filter = .user_only;
+            if (std.mem.eql(u8, m, "labeled-only")) self.tree_filter = .labeled_only;
+            if (std.mem.eql(u8, m, "all")) self.tree_filter = .all;
+        }
+        if (numIn(root, "httpIdleTimeoutMs")) |n| self.http_idle_timeout_ms = @intCast(@min(n, 3_600_000));
+        if (root.get("fullscreenCopyOnSelect")) |v| {
+            if (v == .bool) self.fullscreen_copy_on_select = v.bool;
+        }
+        if (strIn(root, "fullscreenExitOutput")) |m| {
+            if (std.mem.eql(u8, m, "resume-hint")) self.fullscreen_exit_output = .resume_hint;
+            if (std.mem.eql(u8, m, "transcript")) self.fullscreen_exit_output = .transcript;
+        }
+        if (strIn(root, "transport")) |m| {
+            if (std.mem.eql(u8, m, "sse")) self.transport = .sse;
+            if (std.mem.eql(u8, m, "websocket")) self.transport = .websocket;
+            if (std.mem.eql(u8, m, "websocket-cached")) self.transport = .websocket_cached;
+            if (std.mem.eql(u8, m, "auto")) self.transport = .auto;
+        }
+        if (strIn(root, "sessionShareDestination")) |m| {
+            if (std.mem.eql(u8, m, "gist")) self.share_destination = .gist;
+            if (std.mem.eql(u8, m, "radius")) self.share_destination = .radius;
+            if (std.mem.eql(u8, m, "auto")) self.share_destination = .auto;
+        }
+        if (strIn(root, "cacheWarming")) |m| {
+            if (std.mem.eql(u8, m, "off")) self.cache_warming = .off;
+            if (std.mem.eql(u8, m, "streaming")) self.cache_warming = .streaming;
+            if (std.mem.eql(u8, m, "idle")) self.cache_warming = .idle;
+        }
+        if (root.get("markdown")) |mv| {
+            if (mv == .object) {
+                if (strIn(mv.object, "mermaid")) |m| {
+                    if (std.mem.eql(u8, m, "off")) self.mermaid = .off;
+                    if (std.mem.eql(u8, m, "final")) self.mermaid = .final;
+                    if (std.mem.eql(u8, m, "streaming")) self.mermaid = .streaming;
+                }
+            }
+        }
+        if (root.get("collapseChangelog")) |v| {
+            if (v == .bool) self.collapse_changelog = v.bool;
+        }
+        if (root.get("images")) |iv| {
+            if (iv == .object) {
+                if (iv.object.get("autoResize")) |v| {
+                    if (v == .bool) self.auto_resize_images = v.bool;
+                }
+                if (iv.object.get("blockImages")) |v| {
+                    if (v == .bool) self.block_images = v.bool;
+                }
+            }
+        }
+        if (root.get("showHardwareCursor")) |v| {
+            if (v == .bool) self.show_hardware_cursor = v.bool;
+        }
+        if (root.get("warnings")) |wv| {
+            if (wv == .object) {
+                if (wv.object.get("anthropicExtraUsage")) |v| {
+                    if (v == .bool) self.warn_anthropic_extra_usage = v.bool;
+                }
+            }
+        }
+        if (root.get("notices")) |nv| {
+            if (nv == .object) {
+                if (nv.object.get("cacheMisses")) |v| {
+                    if (v == .bool) self.notice_cache_misses = v.bool;
+                }
+                if (nv.object.get("cacheWarming")) |v| {
+                    if (v == .bool) self.notice_cache_warming = v.bool;
+                }
+                if (nv.object.get("compactionCosts")) |v| {
+                    if (v == .bool) self.notice_compaction_costs = v.bool;
+                }
+                if (nv.object.get("reasoningDrops")) |v| {
+                    if (v == .bool) self.notice_reasoning_drops = v.bool;
+                }
+            }
+        }
         // defaultTools: ["read", "+bash", ...] (may contain +name/-name modifiers)
         if (root.get("defaultTools")) |tv| {
             const arr = switch (tv) {
@@ -554,6 +750,12 @@ pub fn loadProjectSettings(self: *Config, alloc: std.mem.Allocator, io: std.Io, 
             else => return error.InvalidJson,
         };
         self.applySettingsValue(alloc, root);
+        // modelThinkingLevels need the model list (already loaded by now);
+        // the project file is <cwd>/.pi/settings.json.
+        if (std.fmt.allocPrint(alloc, "{s}/.pi", .{cwd})) |pi_dir| {
+            defer alloc.free(pi_dir);
+            applyModelThinkingOverrides(self, alloc, io, pi_dir);
+        } else |_| {}
     }
 
     pub fn persistSettings(self: *Config, alloc: std.mem.Allocator, io: std.Io) !void {
@@ -613,6 +815,104 @@ pub fn loadProjectSettings(self: *Config, alloc: std.mem.Allocator, io: std.Io, 
             .regular => "regular",
             .fullscreen => "fullscreen",
         } });
+        // Every settings-menu value (pi writes each on change too). Only
+        // keys that differ from the pi defaults are written, so a fresh
+        // settings.json stays as small as pi's.
+        if (self.steering_mode_all) try root.object.put(arena, "steeringMode", .{ .string = "all" });
+        if (self.follow_up_mode_all) try root.object.put(arena, "followUpMode", .{ .string = "all" });
+        if (self.fullscreen_scrollbar != .auto) try root.object.put(arena, "fullscreenScrollbar", .{ .string = switch (self.fullscreen_scrollbar) {
+            .auto => "auto",
+            .always => "always",
+            .hidden => "hidden",
+        } });
+        if (self.fullscreen_wheel_lines) |wl| try root.object.put(arena, "fullscreenWheelScrollLines", .{ .integer = @intCast(wl) });
+        if (self.default_project_trust != .ask) try root.object.put(arena, "defaultProjectTrust", .{ .string = switch (self.default_project_trust) {
+            .ask => "ask",
+            .always => "always",
+            .never => "never",
+        } });
+        if (self.hide_thinking) try root.object.put(arena, "hideThinkingBlock", .{ .bool = true });
+        if (!self.skill_commands) try root.object.put(arena, "enableSkillCommands", .{ .bool = false });
+        if (self.editor_padding_x != 0) try root.object.put(arena, "editorPaddingX", .{ .integer = self.editor_padding_x });
+        if (self.output_pad != 1) try root.object.put(arena, "outputPad", .{ .integer = self.output_pad });
+        if (self.autocomplete_max_visible != 5) try root.object.put(arena, "autocompleteMaxVisible", .{ .integer = self.autocomplete_max_visible });
+        if (self.clear_on_shrink) try root.object.put(arena, "clearOnShrink", .{ .bool = true });
+        if (self.show_terminal_progress) try root.object.put(arena, "showTerminalProgress", .{ .bool = true });
+        switch (self.quiet_startup) {
+            .off => {},
+            .header => try root.object.put(arena, "quietStartup", .{ .string = "header" }),
+            .full => try root.object.put(arena, "quietStartup", .{ .bool = true }),
+        }
+        if (self.double_escape != .tree) try root.object.put(arena, "doubleEscapeAction", .{ .string = switch (self.double_escape) {
+            .tree => "tree",
+            .fork => "fork",
+            .none => "none",
+        } });
+        if (self.tree_filter != .default) try root.object.put(arena, "treeFilterMode", .{ .string = switch (self.tree_filter) {
+            .default => "default",
+            .no_tools => "no-tools",
+            .user_only => "user-only",
+            .labeled_only => "labeled-only",
+            .all => "all",
+        } });
+        if (self.http_idle_timeout_ms != 300_000) try root.object.put(arena, "httpIdleTimeoutMs", .{ .integer = self.http_idle_timeout_ms });
+        if (!self.fullscreen_copy_on_select) try root.object.put(arena, "fullscreenCopyOnSelect", .{ .bool = false });
+        if (self.fullscreen_exit_output == .resume_hint) try root.object.put(arena, "fullscreenExitOutput", .{ .string = "resume-hint" });
+        if (self.transport != .auto) try root.object.put(arena, "transport", .{ .string = switch (self.transport) {
+            .sse => "sse",
+            .websocket => "websocket",
+            .websocket_cached => "websocket-cached",
+            .auto => "auto",
+        } });
+        if (self.share_destination != .auto) try root.object.put(arena, "sessionShareDestination", .{ .string = switch (self.share_destination) {
+            .auto => "auto",
+            .gist => "gist",
+            .radius => "radius",
+        } });
+        if (self.cache_warming != .idle) try root.object.put(arena, "cacheWarming", .{ .string = switch (self.cache_warming) {
+            .off => "off",
+            .streaming => "streaming",
+            .idle => "idle",
+        } });
+        if (self.mermaid != .streaming) {
+            var md = std.json.ObjectMap.empty;
+            try md.put(arena, "mermaid", .{ .string = switch (self.mermaid) {
+                .off => "off",
+                .final => "final",
+                .streaming => "streaming",
+            } });
+            // Preserve other markdown.* keys (codeBlockIndent...).
+            if (root.object.get("markdown")) |old_md| {
+                if (old_md == .object) {
+                    var it = old_md.object.iterator();
+                    while (it.next()) |e| {
+                        if (!std.mem.eql(u8, e.key_ptr.*, "mermaid")) try md.put(arena, e.key_ptr.*, e.value_ptr.*);
+                    }
+                }
+            }
+            try root.object.put(arena, "markdown", .{ .object = md });
+        }
+        if (self.collapse_changelog) try root.object.put(arena, "collapseChangelog", .{ .bool = true });
+        if (!self.auto_resize_images or self.block_images) {
+            var imgs = std.json.ObjectMap.empty;
+            if (!self.auto_resize_images) try imgs.put(arena, "autoResize", .{ .bool = false });
+            if (self.block_images) try imgs.put(arena, "blockImages", .{ .bool = true });
+            try root.object.put(arena, "images", .{ .object = imgs });
+        }
+        if (self.show_hardware_cursor) try root.object.put(arena, "showHardwareCursor", .{ .bool = true });
+        if (!self.warn_anthropic_extra_usage) {
+            var w = std.json.ObjectMap.empty;
+            try w.put(arena, "anthropicExtraUsage", .{ .bool = false });
+            try root.object.put(arena, "warnings", .{ .object = w });
+        }
+        if (self.notice_cache_misses or self.notice_cache_warming or self.notice_compaction_costs or self.notice_reasoning_drops) {
+            var n = std.json.ObjectMap.empty;
+            if (self.notice_cache_misses) try n.put(arena, "cacheMisses", .{ .bool = true });
+            if (self.notice_cache_warming) try n.put(arena, "cacheWarming", .{ .bool = true });
+            if (self.notice_compaction_costs) try n.put(arena, "compactionCosts", .{ .bool = true });
+            if (self.notice_reasoning_drops) try n.put(arena, "reasoningDrops", .{ .bool = true });
+            try root.object.put(arena, "notices", .{ .object = n });
+        }
 
         const json_text = try std.json.Stringify.valueAlloc(arena, root, .{});
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = json_text });
@@ -1257,7 +1557,48 @@ pub fn load(io: std.Io, alloc: std.mem.Allocator, environ: std.process.Environ) 
         return error.NoModels;
     }
 
+    // settings.json "modelThinkingLevels" keys are "provider/id" — they can
+    // only be matched once the model list exists, so they are applied last.
+    // (loadProjectSettings re-applies on top for trusted projects.)
+    applyModelThinkingOverrides(&cfg, alloc, io, cfg.base_dir);
+
     return cfg;
+}
+
+/// Read <dir>/settings.json → for each modelThinkingLevels entry that names
+/// a known model, set its thinking_level_override. Public: main.zig calls
+/// it again after loadProjectSettings (project scope overrides global).
+pub fn applyModelThinkingOverrides(self: *Config, alloc: std.mem.Allocator, io: std.Io, dir: []const u8) void {
+    var buf: [1 << 20]u8 = undefined;
+    const path = std.fmt.allocPrint(alloc, "{s}/settings.json", .{dir}) catch return;
+    defer alloc.free(path);
+    const data = std.Io.Dir.cwd().readFile(io, path, &buf) catch return;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, data, .{}) catch return;
+    defer parsed.deinit();
+    const root = switch (parsed.value) {
+        .object => |o| o,
+        else => return,
+    };
+    const mtl = switch (root.get("modelThinkingLevels") orelse return) {
+        .object => |o| o,
+        else => return,
+    };
+    var it = mtl.iterator();
+    while (it.next()) |e| {
+        const level = switch (e.value_ptr.*) {
+            .string => |sv| ThinkingLevel.fromStr(sv) orelse continue,
+            else => continue,
+        };
+        const key = e.key_ptr.*;
+        const slash = std.mem.indexOfScalar(u8, key, '/') orelse continue;
+        const prov = key[0..slash];
+        const mid = key[slash + 1 ..];
+        for (self.models.items) |*m| {
+            if (std.mem.eql(u8, m.provider, prov) and std.mem.eql(u8, m.id, mid)) {
+                m.thinking_level_override = level;
+            }
+        }
+    }
 }
 
 /// Append every catalog model of provider `pid` (object `po`) to `cfg.models`

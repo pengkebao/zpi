@@ -1080,7 +1080,9 @@ pub const Session = struct {
 
             // Call LLM (retries + abort-aware, see openai.zig). Non-vision
             // models get the image-free wire copy (history keeps the image).
-            const wire: []ai.OpenAiProvider.ChatMessage = if (self.model.supports_images) wire_msgs.items else self.withoutImages(wire_msgs.items);
+            // Settings "Block images" (pi images.blockImages) strips image
+            // blocks from every request even when the model has vision.
+            const wire: []ai.OpenAiProvider.ChatMessage = if (self.model.supports_images and !tools.image_policy.block_images) wire_msgs.items else self.withoutImages(wire_msgs.items, tools.image_policy.block_images);
             aiprovider.streamDispatch(
                 self.provider,
                 self.model.id,
@@ -1599,8 +1601,11 @@ pub const Session = struct {
     /// "[Current model does not support images. The image will be omitted
     /// from this request.]"). History is untouched; only the request changes.
     /// Returns the original slice when nothing needs replacing.
-    fn withoutImages(self: *Session, msgs: []ai.OpenAiProvider.ChatMessage) []ai.OpenAiProvider.ChatMessage {
-        const note = "[Current model does not support images. The image will be omitted from this request.]";
+    fn withoutImages(self: *Session, msgs: []ai.OpenAiProvider.ChatMessage, blocked: bool) []ai.OpenAiProvider.ChatMessage {
+        const note = if (blocked)
+            "[Images are blocked by settings. The image will be omitted from this request.]"
+        else
+            "[Current model does not support images. The image will be omitted from this request.]";
         var any = false;
         for (msgs) |m| {
             for (m.blocks) |b| {

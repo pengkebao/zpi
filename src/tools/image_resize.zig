@@ -40,6 +40,9 @@ pub const Options = struct {
     /// Max ENCODED (base64) size in bytes (pi: 4.5 MB).
     max_bytes: usize = 4_500_000,
     jpeg_quality: u8 = 80,
+    /// Settings "Auto-resize images" = false (pi images.autoResize):
+    /// skip the downscale entirely and hand back the original bytes.
+    no_resize: bool = false,
 };
 
 pub const Result = struct {
@@ -85,8 +88,8 @@ pub fn process(alloc: std.mem.Allocator, bytes: []const u8, mime_in: []const u8,
 
     const in_mime: []const u8 = if (kind == .jpeg) "image/jpeg" else "image/png";
 
-    // Step 1: already within every limit → pass through.
-    if (img.width <= opts.max_width and img.height <= opts.max_height and base64Len(bytes.len) < opts.max_bytes) {
+    // Step 1: already within every limit (or resizing disabled) → pass through.
+    if (opts.no_resize or (img.width <= opts.max_width and img.height <= opts.max_height and base64Len(bytes.len) < opts.max_bytes)) {
         const copy = try alloc.dupe(u8, bytes);
         return .{
             .data = copy,

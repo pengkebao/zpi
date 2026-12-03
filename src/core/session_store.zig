@@ -249,6 +249,7 @@ fn extractPreview(alloc: std.mem.Allocator, e: EntryRef, item: *Store.ChainItem)
             if (jsonStringField(alloc, e.line, "role")) |role| {
                 defer alloc.free(role);
                 item.is_user_message = std.mem.eql(u8, role, "user");
+                item.is_tool_result = std.mem.eql(u8, role, "toolResult");
             }
             // Content is either a string or a block array: take the first
             // text block text, falling back to the raw string content.
@@ -1255,6 +1256,8 @@ pub const Store = struct {
         id: [16]u8,
         id_len: usize,
         is_user_message: bool,
+        /// role == "toolResult" (pi tree filter "no-tools" hides these).
+        is_tool_result: bool = false,
         preview: [72]u8,
         preview_len: usize,
     };

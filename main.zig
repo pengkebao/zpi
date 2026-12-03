@@ -813,6 +813,26 @@ pub fn main(init: std.process.Init) !void {
     if (project_trusted) {
         cfg.loadProjectSettings(alloc, io, cwd_abs) catch {};
     }
+    // Settings "HTTP idle timeout" (pi httpIdleTimeoutMs) feeds the SSE
+    // watchdog; the $ZPI_HTTP_* env vars above still win when set (they
+    // were applied first, so re-apply them after the setting).
+    {
+        const env = init.minimal.environ;
+        stream_guard.idle_timeout_ms = @intCast(cfg.http_idle_timeout_ms);
+        stream_guard.data_timeout_ms = @intCast(cfg.http_idle_timeout_ms);
+        if (platform.envGet(env, "ZPI_HTTP_IDLE_TIMEOUT_MS")) |raw| {
+            if (std.fmt.parseInt(i64, raw, 10)) |ms| {
+                if (ms >= 0) stream_guard.idle_timeout_ms = ms;
+            } else |_| {}
+        }
+        if (platform.envGet(env, "ZPI_HTTP_DATA_TIMEOUT_MS")) |raw| {
+            if (std.fmt.parseInt(i64, raw, 10)) |ms| {
+                if (ms >= 0) stream_guard.data_timeout_ms = ms;
+            } else |_| {}
+        }
+        // Settings "Auto-resize images" / "Block images" (pi images.*).
+        tools.image_policy = .{ .auto_resize = cfg.auto_resize_images, .block_images = cfg.block_images };
+    }
 
     const home_dir = home_dir_early;
 
