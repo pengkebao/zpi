@@ -602,6 +602,9 @@ pub const TUI = struct {
     cwd_display: []const u8,
     working: bool = false,
     spinner_frame: usize = 0,
+    /// Spinner glyph set (spinner.frames): braille where the font has it
+    /// (POSIX, Windows Terminal), the 1/8-block bar on classic conhost.
+    spinner_frames: []const []const u8 = spinner.BRAILLE_FRAMES,
     last_tick_ns: u64 = 0,
     bash_mode: bool = false,
     render_mutex: std.Io.Mutex = std.Io.Mutex.init,
@@ -5122,6 +5125,9 @@ pub const TUI = struct {
             t.autocomplete_max = c.autocomplete_max_visible;
             t.fullscreen_copy_on_select = c.fullscreen_copy_on_select;
         }
+        // Spinner glyphs: Windows Terminal (WT_SESSION in the environment)
+        // renders braille; classic conhost's CJK font does not.
+        t.spinner_frames = spinner.frames(builtin.os.tag != .windows or t.envGet("WT_SESSION") != null);
         return t;
     }
 
@@ -5259,7 +5265,16 @@ pub const TUI = struct {
             // by key_reader; when flags != 0 the protocol is active (Ghostty then
             // sends shift+enter as `ESC [ 13 ; 2 u`); when flags == 0 or only DA
             // answers, we fall back to modifyOtherKeys (see the run loop).
-            self.writeRaw("\x1b[>7u\x1b[?u\x1b[c");
+            // NOT on Windows: the bridge synthesizes legacy sequences from
+            // INPUT_RECORDs and gains nothing from the protocol, while
+            // Windows Terminal >= 1.22 honors the push and then reports key
+            // RELEASES — which ConPTY turns into a second key-down record for
+            // every arrow/F-key press (menus stepped two rows per press).
+            // DA1 stays: it is harmless and keeps the negotiation bookkeeping
+            // (modifyOtherKeys is only armed on a reply, which conhost never
+            // sends and Windows Terminal answers without the push).
+            if (builtin.os.tag != .windows) self.writeRaw("\x1b[>7u\x1b[?u");
+            self.writeRaw("\x1b[c");
         }
         // Terminal resizes must reach the run loop even while it blocks on
         // input (pi: process.stdout.on("resize") → requestRender).
@@ -6232,7 +6247,12 @@ pub const TUI = struct {
             " Compacting context... (esc to cancel)"
         else
             " Working";
-        const frame = spinner.SPINNER_FRAMES[self.spinner_frame];
+        const frame = self.spinner_frames[self.spinner_frame % self.spinner_frames.len];
+        // The frame's real cell count: conhost's CJK font draws the block
+        // glyphs two cells wide (measured at startup by calibrateAmbiguous).
+        // A hardcoded 1 made the border one column too long, so every spinner
+        // tick autowrapped the row and shifted the frame.
+        const frame_w = wmod.visualWidth(frame);
         var abuf: std.ArrayListUnmanaged(u8) = .empty;
         errdefer abuf.deinit(self.alloc);
         const bc = self.borderColor();
@@ -6249,10 +6269,10 @@ pub const TUI = struct {
             abuf.appendSlice(self.alloc, "\x1b[0m") catch return error.OutOfMemory;
             return abuf.toOwnedSlice(self.alloc) catch return error.OutOfMemory;
         }
-        if (cols + 1 <= self.width) {
+        if (cols + frame_w <= self.width) {
             abuf.appendSlice(self.alloc, ACCENT()) catch return error.OutOfMemory;
-            abuf.appendSlice(self.alloc, frame) catch return error.OutOfMemory; // spinner (1 col)
-            cols += 1;
+            abuf.appendSlice(self.alloc, frame) catch return error.OutOfMemory;
+            cols += frame_w;
         }
         abuf.appendSlice(self.alloc, MUTED()) catch return error.OutOfMemory;
         // Label, capped to the remaining width (wide chars drop whole).
@@ -9192,15 +9212,24 @@ pub const TUI = struct {
             defer self.alloc.free(wm);
             w.appendSlice(self.alloc, wm) catch return null;
             w.appendSlice(self.alloc, "\n") catch return null;
+        } else if (builtin.os.tag == .windows) {
+            // Windows: the CJK console font (NSimSun, conhost's zh-CN default)
+            // lacks ▀ (U+2580) but has ▄ (U+2584), so every ▀ is drawn as ▄ in
+            // REVERSE VIDEO (SGR 7): the block's ink (lower half) then takes
+            // the background color and the empty upper half the foreground —
+            // exactly ▀'s pixels. Plain ▄ swaps every cell's halves and the
+            // logo is no longer pi's.
+            const logo = std.fmt.allocPrint(self.alloc,
+                // top: [coral on blue]▀, coral ▀█, pad to the bottom row's width
+                "{s}{s}\x1b[7m\u{2584}\x1b[0m{s}\x1b[7m\u{2584}\x1b[0m{s}\u{2588}\x1b[0m {s}\n" ++
+                    // bottom: blue █▀, space, yellow █
+                    "{s}\u{2588}\x1b[0m{s}\x1b[7m\u{2584}\x1b[0m {s}\u{2588}\x1b[0m", .{ LOGO_CORAL, LOGO_BLUE_BG, LOGO_CORAL, LOGO_CORAL, version_line, LOGO_BLUE, LOGO_BLUE, LOGO_YELLOW }) catch return null;
+            defer self.alloc.free(logo);
+            w.appendSlice(self.alloc, logo) catch return null;
         } else {
             const logo = std.fmt.allocPrint(self.alloc,
-                // top: bg blue fg coral ▄, then coral ▄█, padded to 4 cells.
-                // ▄ (U+2584), not ▀ (U+2580): the Windows console's CJK font
-                // (SimSun/NSimSun) lacks ▀ but has ▄ (cmap-verified), so the
-                // logo renders on conhost instead of .notdef boxes.
-                "{s}{s}\u{2584}\x1b[0m{s}\u{2584}\u{2588}\x1b[0m {s}\n" ++
-                    // bottom: blue █▄, space, yellow █
-                    "{s}\u{2588}\u{2584}\x1b[0m {s}\u{2588}\x1b[0m", .{ LOGO_BLUE_BG, LOGO_CORAL, LOGO_CORAL, version_line, LOGO_BLUE, LOGO_YELLOW }) catch return null;
+                "{s}{s}\u{2580}\x1b[0m{s}\u{2580}\u{2588}\x1b[0m {s}\n" ++
+                    "{s}\u{2588}\u{2580}\x1b[0m {s}\u{2588}\x1b[0m", .{ LOGO_CORAL, LOGO_BLUE_BG, LOGO_CORAL, version_line, LOGO_BLUE, LOGO_YELLOW }) catch return null;
             defer self.alloc.free(logo);
             w.appendSlice(self.alloc, logo) catch return null;
         }
@@ -11520,7 +11549,7 @@ pub const TUI = struct {
             }
             const now = ss.nowMs(io);
             if (now - last_glyph_advance >= 80) {
-                t.spinner_frame = (t.spinner_frame + 1) % spinner.SPINNER_FRAMES.len;
+                t.spinner_frame = (t.spinner_frame + 1) % t.spinner_frames.len;
                 last_glyph_advance = now;
             }
             // OSC 9;4 keepalive (pi re-asserts the progress state every
