@@ -104,6 +104,26 @@ pub fn formatDetail(detail: []const u8, buf: []u8, max: usize) []const u8 {
     return out[0..w];
 }
 
+/// Advertise `accept-encoding: identity` only. std.http.Client's default
+/// advertises gzip + deflate and then decompresses the *successful* body
+/// through a flate reader — but a 4xx/5xx body is read raw by the error
+/// paths, so a compressed error page reached the screen as binary garbage
+/// (DeepSeek's 401 is gzipped). Streaming endpoints do not benefit from
+/// compression anyway (it buffers and breaks chunk cadence). If a server
+/// ignores this and compresses regardless, `receiveHead` fails with
+/// `HttpContentEncodingUnsupported`, which callers report as fatal.
+pub fn requestIdentityEncoding(request: anytype) void {
+    // Override emits the literal header (the array-driven path writes a
+    // malformed header when only identity is enabled — std skips the
+    // identity tag and then undoes two bytes of the prefix); the array is
+    // what receiveHead validates the response against, so a server that
+    // compresses anyway fails with HttpContentEncodingUnsupported instead
+    // of handing us raw gzip bytes.
+    request.headers.accept_encoding = .{ .override = "identity" };
+    request.accept_encoding = @splat(false);
+    request.accept_encoding[@backingInt(std.http.ContentEncoding.identity)] = true;
+}
+
 pub fn postSse(
     client: *std.http.Client,
     alloc: std.mem.Allocator,
@@ -163,6 +183,7 @@ pub fn postSse(
         .extra_headers = headers.items,
         .keep_alive = false,
     }) catch return .transport_error;
+    requestIdentityEncoding(&request);
     // keep_alive=false promises a fresh connection per request — enforce it
     // from the moment the request exists. std only sets closing=true inside
     // receiveHead on success; a failure before head (watchdog shutdown during
@@ -182,6 +203,12 @@ pub fn postSse(
         return .transport_error;
     };
     var response = request.receiveHead(&[_]u8{}) catch |err| {
+        // Server ignored `accept-encoding: identity` and compressed anyway;
+        // std refuses to hand out the head. Same answer on every retry.
+        if (err == error.HttpContentEncodingUnsupported) {
+            store.put(err_buf, err_len, "server sent a compressed response despite accept-encoding: identity", .{});
+            return .fatal_status;
+        }
         store.put(err_buf, err_len, "no response: {s}", .{@errorName(err)});
         return .transport_error;
     };

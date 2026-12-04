@@ -242,6 +242,13 @@ pub const OpenAiProvider = struct {
         // socket back into the pool and poison every later request.
         if (request.connection) |conn| conn.closing = true;
         defer request.deinit();
+        // Ask for an uncompressed body. std's default advertises gzip +
+        // deflate, and servers apply Content-Encoding to 4xx/5xx pages too
+        // (DeepSeek's 401 is gzipped) — the error body then has to be read
+        // through the decompressor or it shows up as binary garbage. We
+        // never want compression on a streaming endpoint anyway (it breaks
+        // chunk cadence); identity makes the error text readable.
+        sse.requestIdentityEncoding(&request);
 
         // Debug: dump the outgoing body for inspection (ZPI_DEBUG_BODY=path,
         // wired from main.zig into `debug_body_path`).
@@ -258,6 +265,13 @@ pub const OpenAiProvider = struct {
         };
         var response = request.receiveHead(&[_]u8{}) catch |err| {
             self.noteTransport("no response: {s}", .{@errorName(err)});
+            // The server ignored `accept-encoding: identity` and compressed
+            // the body anyway; std refuses to hand out the head. Not
+            // retryable (same answer every time) — say what happened.
+            if (err == error.HttpContentEncodingUnsupported) {
+                self.storeErrorText("server sent a compressed response despite accept-encoding: identity");
+                return .fatal_status;
+            }
             return .transport_error;
         };
 
