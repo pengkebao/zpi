@@ -354,7 +354,7 @@ pub fn registerBash(registry: *Registry) !void {
     });
 }
 
-var tmp_file_counter = std.atomic.Value(u64).init(0);
+var tmp_file_counter = std.atomic.Value(u32).init(0); // u32: 32-bit x86 has no 64-bit atomics; 4B files before wrap
 
 /// Save full (untruncated) output to a temp file; returns the path (owned) or null.
 fn saveFullOutput(alloc: std.mem.Allocator, io: std.Io, data: []const u8) ?[]u8 {

@@ -93,7 +93,7 @@ const GENERIC_WRITE: u32 = 0x40000000; // NOTE: 0x80000000 is GENERIC_READ!
 const FILE_SHARE_RW: u32 = 0x00000003;
 const CREATE_ALWAYS: u32 = 2;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
-const INVALID_HANDLE: windows.HANDLE = @ptrFromInt(@as(usize, 0xFFFFFFFFFFFFFFFF));
+const INVALID_HANDLE: windows.HANDLE = @ptrFromInt(@as(usize, @bitCast(@as(isize, -1))));
 
 var dbg_handle: windows.HANDLE = INVALID_HANDLE;
 var dbg_opened: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);

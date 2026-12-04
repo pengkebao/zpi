@@ -33,7 +33,7 @@ const edbg = if (builtin.os.tag == .windows) struct {
     extern "kernel32" fn WriteFile(hFile: windows.HANDLE, lpBuffer: *const anyopaque, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: *u32, lpOverlapped: ?*const anyopaque) callconv(.winapi) c_int;
     extern "kernel32" fn GetEnvironmentVariableA(lpEnvName: [*:0]const u8, lpEnvBuffer: ?*u8, nSize: u32) callconv(.winapi) u32;
 
-    const INVALID: windows.HANDLE = @ptrFromInt(@as(usize, 0xFFFFFFFFFFFFFFFF));
+    const INVALID: windows.HANDLE = @ptrFromInt(@as(usize, @bitCast(@as(isize, -1))));
     var handle: windows.HANDLE = INVALID;
     var opened: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 

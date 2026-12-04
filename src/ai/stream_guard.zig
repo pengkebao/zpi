@@ -67,12 +67,17 @@ pub fn Guard(Sess: type) type {
         io: std.Io = undefined,
         idle_ms: i64 = 0,
         data_ms: i64 = 0,
-        /// Last time ANY bytes arrived (epoch ms); the stream loop refreshes
-        /// it on every read (keep-alive heartbeats count).
-        last_any_ms: std.atomic.Value(i64) = .init(0),
-        /// Last time a real `data:` line arrived (epoch ms); heartbeats do
-        /// NOT refresh this — that is the point of the two-tier window.
-        last_data_ms: std.atomic.Value(i64) = .init(0),
+        /// Last time ANY bytes arrived (epoch ms, LOW 32 bits); the stream
+        /// loop refreshes it on every read (keep-alive heartbeats count).
+        /// u32 because 32-bit x86 has no lock-free 64-bit atomics: the low
+        /// 32 bits wrap every ~49.7 days and deltas are recovered exactly
+        /// (for differences < 24.8 days) with wrapping subtraction — the
+        /// stall windows are minutes, so wrap-around never lies.
+        last_any_ms: std.atomic.Value(u32) = .init(0),
+        /// Last time a real `data:` line arrived (epoch ms, LOW 32 bits);
+        /// heartbeats do NOT refresh this — that is the point of the
+        /// two-tier window.
+        last_data_ms: std.atomic.Value(u32) = .init(0),
         done: std.atomic.Value(bool) = .init(false),
         thread: ?std.Thread = null,
 
@@ -97,21 +102,21 @@ pub fn Guard(Sess: type) type {
         /// Call on the stream thread whenever ANY bytes arrive (every read):
         /// resets the any-byte idle window. Cheap (one atomic store).
         pub fn noteAny(self: *Self) void {
-            self.last_any_ms.store(nowMs(self.io), .release);
+            self.last_any_ms.store(ms32(nowMs(self.io)), .release);
         }
 
         /// Call on the stream thread when a real `data:` payload line is
         /// parsed: resets the data-line window. SSE comments / blank lines /
         /// keep-alive bytes must NOT call this.
         pub fn noteData(self: *Self) void {
-            self.last_data_ms.store(nowMs(self.io), .release);
+            self.last_data_ms.store(ms32(nowMs(self.io)), .release);
         }
 
         fn guardMain(self: *Self, s: Sess) void {
             const POLL_MS: i64 = 250;
             const t0 = nowMs(self.io);
-            self.last_any_ms.store(t0, .release);
-            self.last_data_ms.store(t0, .release);
+            self.last_any_ms.store(ms32(t0), .release);
+            self.last_data_ms.store(ms32(t0), .release);
             while (!self.done.load(.acquire)) {
                 std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(POLL_MS), .real) catch return;
                 if (s.*.isAborted()) {
@@ -121,7 +126,12 @@ pub fn Guard(Sess: type) type {
                     return;
                 }
                 const now = nowMs(self.io);
-                switch (checkTimers(now, self.idle_ms, self.data_ms, self.last_any_ms.load(.acquire), self.last_data_ms.load(.acquire))) {
+                // Reconstruct true i64 timestamps from the wrapped u32 lows
+                // (checkTimers keeps its i64 contract and tests).
+                const now_lo = ms32(now);
+                const d_any: i64 = @as(i64, @as(i32, @bitCast(now_lo -% self.last_any_ms.load(.acquire))));
+                const d_data: i64 = @as(i64, @as(i32, @bitCast(now_lo -% self.last_data_ms.load(.acquire))));
+                switch (checkTimers(now, self.idle_ms, self.data_ms, now - d_any, now - d_data)) {
                     .none => {},
                     .stalled => {
                         std.debug.print("error: SSE stream stalled for {d}s (no data lines; keep-alive bytes do not count) — aborting stream\n", .{@divTrunc(self.data_ms, 1000)});
@@ -140,6 +150,11 @@ pub fn Guard(Sess: type) type {
         fn nowMs(io: std.Io) i64 {
             const ns = std.Io.Timestamp.now(io, .real).nanoseconds;
             return @intCast(std.math.divTrunc(i96, ns, 1_000_000) catch 0);
+        }
+
+        /// Low 32 bits of an epoch-ms timestamp (see the field docs).
+        inline fn ms32(ms: i64) u32 {
+            return @truncate(@as(u64, @bitCast(ms)));
         }
 
         fn shutdownFd(fd: ?std.Io.net.Socket.Handle) void {

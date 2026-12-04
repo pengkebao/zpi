@@ -1864,8 +1864,8 @@ test "jump hint line: styled prefix is heap-built, no garbage bytes from stack s
     t.redraw();
 
     const v = t.jump_hint.load(.acquire);
-    try std.testing.expect(v >> 48 != 0); // hint is set
-    const hint_row: usize = @intCast((v >> 32) & 0xFFFF);
+    try std.testing.expect(v != 0); // hint is set
+    const hint_row: usize = @intCast(v >> 20);
     const row = t.prev_lines.items[hint_row];
     // The composed hint row must contain the label exactly, with no bytes
     // between the hint's SGR prefix and the label that are not the hint's own

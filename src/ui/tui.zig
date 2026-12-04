@@ -777,7 +777,11 @@ pub const TUI = struct {
     /// shown, packed for lock-free hit-testing from the input threads: bit 48
     /// set when shown, bits 32..47 row, 16..31 column, 0..15 width (cells,
     /// 0-based). Rewritten under the render mutex; read by both input paths.
-    jump_hint: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// Packed jump-label hit rect: row u12 | col u12 | width u8 (0 = none).
+    /// u32, not u64: 32-bit x86 has no lock-free 64-bit atomics. The fields
+    /// cover every real screen (rows/cols < 4096, label width < 256); a
+    /// bigger rect simply is not clickable.
+    jump_hint: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// Tool output fully shown instead of pi's collapsed preview (Ctrl+O).
     tools_expanded: bool = false,
     /// Startup header scrollback index (pi BuiltInHeader: Ctrl+O also flips
@@ -7481,8 +7485,9 @@ pub const TUI = struct {
     }
 
     pub fn setJumpHint(self: *TUI, row: usize, col: usize, width: usize) void {
-        const v: u64 = (@as(u64, 1) << 48) | (@as(u64, row) << 32) |
-            (@as(u64, col) << 16) | @as(u64, width);
+        if (row > 0xFFF or col > 0xFFF or width > 0xFF or width == 0) return;
+        const v: u32 = (@as(u32, @intCast(row)) << 20) |
+            (@as(u32, @intCast(col)) << 8) | @as(u32, @intCast(width));
         self.jump_hint.store(v, .release);
     }
 
@@ -7493,10 +7498,10 @@ pub const TUI = struct {
     /// Did a mouse press at this 0-based cell land on the jump label?
     pub fn jumpHintHit(self: *TUI, col: usize, row: usize) bool {
         const v = self.jump_hint.load(.acquire);
-        if (v >> 48 == 0) return false;
-        const r = (v >> 32) & 0xFFFF;
-        const c = (v >> 16) & 0xFFFF;
-        const w = v & 0xFFFF;
+        if (v == 0) return false;
+        const r = v >> 20;
+        const c = (v >> 8) & 0xFFF;
+        const w = v & 0xFF;
         return row == r and col >= c and col < c + w;
     }
 
