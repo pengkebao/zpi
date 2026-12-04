@@ -185,6 +185,8 @@ p a, li a { color: var(--border); }
 footer { border-top: 1px solid var(--line); margin-top: 3rem; padding: 2rem 0 3rem; font-size: 0.85rem; }
 footer p { color: var(--dim); margin: 0.3rem 0; max-width: none; }
 footer a { color: var(--muted); }
+footer .company { margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--line); color: var(--muted); }
+footer .company a { color: var(--border); }
 
 /* ---- responsive ---- */
 @media (max-width: 760px) {
