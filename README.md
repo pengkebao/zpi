@@ -1,8 +1,8 @@
 # zpi
 
-> 一个用纯 Zig 写的终端编程智能体 —— [pi](https://pi.dev) 1.5.0 的行为级重实现
+> 一个用纯 Zig 写的终端编程智能体 —— [pi](https://pi.dev) 的行为级重实现（对齐 1.7.0）
 
-![Zig](https://img.shields.io/badge/zig-0.17.0-orange) ![License](https://img.shields.io/badge/license-MIT-blue) ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey) ![Tests](https://img.shields.io/badge/tests-718%2B-brightgreen)
+![Zig](https://img.shields.io/badge/zig-0.17.0-orange) ![License](https://img.shields.io/badge/license-MIT-blue) ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey) ![Tests](https://img.shields.io/badge/tests-1042-brightgreen)
 
 **零第三方依赖 · 单二进制 · 与 pi 配置/会话双向兼容**
 
@@ -14,7 +14,8 @@ zpi 把 pi 的完整交互体验 —— 流式 Markdown、差分渲染 TUI、MCP
 
 - **零依赖**：仅 `std`，不引任何第三方包。所有协议解析（SSE / JSON / ANSI / MCP）均为手写实现
 - **单二进制**：`zig build` 产出一个静态倾向的可执行文件，拷贝即用
-- **性能**：ReleaseFast 构建 ~3MB；渲染路径为帧预算精确设计（增量 markdown 渲染、DECSTBM 原生滚动、差分帧）
+- **性能**：ReleaseFast 构建 ~3.5MB；渲染路径为帧预算精确设计（增量 markdown 渲染、DECSTBM 原生滚动、差分帧）；无 Node 启动开销，`ZPI_DEBUG=1` 可输出分阶段启动计时
+- **跨平台**：macOS / Linux / Windows（conhost + Windows Terminal，VT 模式）各一个二进制，`zig build -Dtarget=x86_64-windows-gnu` 直接交叉编译出 `zpi.exe`
 
 ## 特性
 
@@ -22,14 +23,15 @@ zpi 把 pi 的完整交互体验 —— 流式 Markdown、差分渲染 TUI、MCP
 
 - OpenAI 兼容 SSE 流式协议（text / thinking / tool_calls 增量；逐行解析，包级到达即渲染）
 - 四种线路协议：openai-completions / anthropic-messages / openai-responses / google-generative-ai
-- 工具：shell、read、edit（diff 预览）、glob 匹配、选区截断
+- 工具：bash、read、write、edit（diff 预览）、grep、ls、find、tool_search；进程树级 kill（abort/timeout 不留孤儿进程）
+- **图片输入**（pi `processImage` 对齐）：`read` 读图、ctrl+v 粘贴图片、`@file` 附件——发送前**纯 Zig 实现**的 PNG/JPEG 解码 → 等比缩放到 2000×2000 上限 → 重编码（取 PNG/JPEG 中更小者），并附 `[Image: original WxH, displayed WxH]` 坐标换算注释；`Auto-resize` / `Block images` 设置可控，非视觉模型自动替换为说明文字
 - 会话持久化（jsonl，pi 同格式）+ `-c`/`-r` 继续会话（模型上下文与 TUI 界面双恢复）；**存储加固**：无效 UTF-8 工具输出清理为 U+FFFD（JSONL 不再因二进制字节损坏整行）、原子持久化（tmp + rename，写一半崩溃不截断会话文件）
 - 上下文压缩：手动 `/compact` + 阈值自动压缩，压缩摘要块入转写
 - 成本 / 缓存命中率 / token 统计（footer 实时显示）
 - **运行中可干预**（pi 同款 steering / follow-up）：流式期间 Enter 排入 steering（下个 LLM 请求前注入上下文）、alt+Enter 排入 follow-up（本回合结束后跑新回合），编辑器上方实时显示 `Steering: …` / `Follow-up: …` pending 行；ESC 中断时全部排队消息恢复回编辑器（不丢失）；`steeringMode` / `followUpMode` 设置（all / one-at-a-time）从 settings.json 读取
-- **运行中完整交互**（pi input in every state）：流式期间编辑器不只是能打字——`/` 补全菜单、`/model` `/thinking` 选择器、Cmd+V 整块粘贴、ctrl+v 剪贴板（图片→临时路径 / 文本直插）全部实时响应；会重建回合数据的命令（`/new` `/resume` `/fork` `/clear` `/compact` 等）会提示先按 Esc 而不是悄悄炸掉当前回合
+- **运行中完整交互**（pi input in every state）：流式期间编辑器不只是能打字——`/` 补全菜单、`/model` `/thinking` 选择器、Cmd+V 整块粘贴、ctrl+v 剪贴板（图片→临时路径 / 文本直插）、鼠标点击折叠块/拖选复制全部实时响应；会重建回合数据的命令（`/new` `/resume` `/fork` `/clear` `/compact` 等）会提示先按 Esc 而不是悄悄炸掉当前回合。工具卡片的 `Elapsed x.xs` 在回合期间每秒推进（独立于主循环的计时线程，安静命令如 `sleep` 也不会冻住），结束后定格为 `Took`
 - **流式韧性**（对齐 pi 1.5.0 的 `http-dispatcher` / `retry` / `overflow` 三层防护）：
-  - **空闲看门狗**：网络读取是阻塞 `read(2)`，看门狗线程轮询 abort 标志 + 空闲计时（默认 300s，`$ZPI_HTTP_IDLE_TIMEOUT_MS` 可调，`0` 关闭），超时或对 ESC 时 `shutdown(fd)` 解除阻塞。看门狗从**建连/发送/等待响应头**阶段即启动（响应头到达后绑定 fd），覆盖请求全生命周期——网关静默挂起不再卡死，ESC 即时响应
+  - **空闲看门狗**：网络读取是阻塞 `read(2)`，看门狗线程轮询 abort 标志 + 空闲计时（默认 5 min，`/settings` → HTTP idle timeout 可选 30s/1m/2m/5m/disabled，`$ZPI_HTTP_IDLE_TIMEOUT_MS` 环境变量优先，`0` 关闭），超时或对 ESC 时 `shutdown(fd)` 解除阻塞。看门狗从**建连/发送/等待响应头**阶段即启动（响应头到达后绑定 fd），覆盖请求全生命周期——网关静默挂起不再卡死，ESC 即时响应。另有一层 **data-line 超时**：代理以 keep-alive 心跳维持 TCP 但上游已停时，字节级超时看不见，`data:` 行级超时能
   - **空响应自动重试**：网关偶发返回 200 但空/截断 SSE 体时，指数退避重试（默认 3 次，1s/2s/4s），不再静默 `EmptyResponse` 死回合
   - **长度截断恢复**（pi `isRecoverableLength`）：`finish_reason=length` 且 `output < max_tokens` 时判定上下文压力/网关截断，一次性压缩并重试
   - **纯思考回合轻推**：某轮只产出 thinking（无文本无工具调用）时注入一次 continue 提示，防止模型把输出预算耗在推理上后静默停滞
@@ -38,6 +40,7 @@ zpi 把 pi 的完整交互体验 —— 流式 Markdown、差分渲染 TUI、MCP
 - MCP 客户端：stdio + HTTP 传输、OAuth 登录、工具注册与热重载、`zpi mcp add/remove/list` 全套管理
 - 技能（Skills）与提示模板（Prompts）：pi 同款发现机制与 `SKILL.md` 格式；`/skill:name` 调用时**完整技能体发给模型，但转写只占一行** `[skill] name (ctrl+o to expand)`——点击或 Ctrl+O 才展开正文（对齐 pi `SkillInvocationMessageComponent`，不再把整个 SKILL.md 刷屏）；**会话列表预览智能折叠**：`/skill:name` 提交后首条 user 消息是整块 `<skill>` XML，会话列表自动折叠为 `skill: <name>`（裸调用）或用户实际输入的参数（带 args），不再显示一大坨 SKILL.md 头
 - 事件总线 + hooks.json 钩子（session_start / pre_tool_call / post_tool_call / compaction）
+- **per-model thinking 默认值**（pi `modelThinkingLevels`）：`/settings` → Default thinking level per model，为每个模型单独设默认档位，切模型时优先于 models.json
 
 **TUI**
 
@@ -47,30 +50,36 @@ zpi 把 pi 的完整交互体验 —— 流式 Markdown、差分渲染 TUI、MCP
 - 工具块 / thinking 块：折叠展开、点击切换单块、耗时与错误着色
 - 补全菜单（`/` 命令、模型名、`!` bash）、转写内搜索（高亮 + 前后导航）
 - 滚动体验：follow-end 钉底、滚轮加速度计、到底惰性（no-op 拉拽零字节）
-- 鼠标：点击折叠块、拖拽选区、松开复制（OSC52）、水平滚轮过滤
-- 编辑器：鼠标拖拽选区 + 双击选词（CJK 逐字）+ 三击选行、滚轮滚动编辑区；粘贴走 bracketed paste（多行整体粘贴，不再逐行提交）
+- 鼠标：点击折叠块、拖拽选区、松开复制（OSC52；`Fullscreen copy on select` 关闭时改用 ctrl+x）、水平滚轮过滤、滚轮加速度计（`Fullscreen wheel scrolling` 可固定行数）
+- 编辑器：鼠标拖拽选区 + 双击选词（CJK 逐字）+ 三击选行、滚轮滚动编辑区；粘贴走 bracketed paste（多行整体粘贴，不再逐行提交）；**字素簇级光标**（`Intl.Segmenter` 语义）——ZWJ 组合 emoji 👨‍👩‍👧、肤色修饰、旗帜 🇨🇳、组合符号都作为一个整体移动/删除，光标永不落在组合 emoji 中间；输入区折叠时上下边框显示 `↑ N more` / `↓ N more`
+- **双 Esc 动作**（pi `doubleEscapeAction`）：空编辑器 500ms 内连按两次 Esc → 打开 `/tree`（默认）/ `/fork` / 无动作
 - 剪贴板双通道：OSC 52（SSH/远程终端）+ 系统剪贴板（macOS pbcopy / Linux xclip·wl-copy / Windows PowerShell），覆盖 Terminal.app 忽略 OSC 52 的场景
-- 启动欢迎头：半块像素 logo、双态键位提示（Ctrl+O 展开）、Model scope、技能/模板清单 —— 与 pi 逐行对齐
+- 启动欢迎头：半块像素 logo、双态键位提示（Ctrl+O 展开）、Model scope、技能/模板清单 —— 与 pi 逐行对齐；`Quiet startup` 三档（完整 / 只留 header / 只留 logo）
+- **OSC 9;4 终端进度**：回合运行时在终端标签页显示进行中状态（`Terminal progress` 开关，默认关），部分终端会超时丢弃，所以每秒重发一次 keepalive
 - **主题系统**（pi 同款 JSON 主题引擎）：53 个颜色 token，支持 hex / `okhsl()` / `oklch()` / 256 色索引 / `var()` 引用，内置 dark / light 双主题（逐字节对齐 pi 1.5.0），`/themes` 打开选择器（输入过滤、Enter 应用、✓ 标记当前主题）；自定义主题放 `~/.pi/agent/themes/*.json`，选择自动写入 settings.json 的 `theme` 字段并在下次启动时加载
-- **图片内联渲染**（pi 同款）：`read` 工具读取图片文件（PNG/GIF/WebP/JPEG）时，在 Kitty 图形协议终端（Ghostty / WezTerm / Kitty，自动按环境变量检测）内联渲染，宽度受 `image_width` 限制、按宽高比占多行；不支持协议的终端降级为 `[Image: image/png 1280x720]` 文本指示；`show_images` 开关（默认开）
+- **图片内联渲染**（pi 同款）：`read` 工具读取图片文件（PNG/GIF/WebP/JPEG）时，在 Kitty 图形协议终端（Ghostty / WezTerm / Kitty，自动按环境变量检测）内联渲染，宽度受 `Image width` 设置限制、按宽高比占多行，改宽度即时重编码；不支持协议的终端降级为 `[Image: image/png 1280x720]` 文本指示；`Show images` 开关（默认开）
 
 ## 快速开始
 
 ```bash
 # 构建（Zig 0.17.0）
-zig build
+zig build                                        # macOS / Linux（默认 ReleaseFast）
+zig build -Dtarget=x86_64-windows-gnu            # 交叉编译 → zig-out/bin/zpi.exe
 
 # 运行
 ./zig-out/bin/zpi            # 交互 TUI
 ./zig-out/bin/zpi -c         # 继续当前目录最近会话
 ./zig-out/bin/zpi -p "问题"   # 单条模式（输出到 stdout）
+zpi -m provider/model        # 指定模型（同名模型多提供方时用 provider/id）
 ```
+
+Windows：`zpi.exe` 在 conhost（需 VT 模式，程序自动开启）和 Windows Terminal 下均可运行；输入走 Win32 控制台 API（不是 ANSI 流），键位与 macOS/Linux 一致。
 
 首次在某个目录使用会提示信任确认（pi 同款 trust 机制）。
 
 ### 命令行参数
 
-与 pi 1.5.0 同名同义：`-p/--print`、`-m/--model`、`--model-id`、`--provider`、`--api-key`、`--models`、`--mode text|json|rpc`、`--thinking`、`-c/--continue`、`-r/--resume`、`--session`、`--session-id`、`--session-dir`、`--fork`、`--name`、`--no-session`、`--list-sessions`、`--list-models`、`--cwd`、`--no-tui`、`-t/--tools`、`-xt/--exclude-tools`、`-nt/--no-tools`、`-nbt/--no-builtin-tools`、`-a/--approve`、`-na/--no-approve`、`--append-system-prompt`、`--system-prompt`、`@file` 附加文件、子命令 `zpi mcp …`。
+与 pi 同名同义：`-p/--print`、`-m/--model`、`--model-id`、`--provider`、`--api-key`、`--models`、`--mode text|json|rpc`、`--thinking`、`-c/--continue`、`-r/--resume`、`--session`、`--session-id`、`--session-dir`、`--fork`、`--name`、`--no-session`、`--list-sessions`、`--list-models`、`--cwd`、`--no-tui`、`-t/--tools`、`-xt/--exclude-tools`、`-nt/--no-tools`、`-nbt/--no-builtin-tools`、`-a/--approve`、`-na/--no-approve`、`--append-system-prompt`、`--system-prompt`、`@file` 附加文件、子命令 `zpi mcp …`。
 
 诊断开关：`--version`、`--no-mcp`（跳过 MCP 服务器加载）、`--no-context-files`（跳过 AGENTS.md/CLAUDE.md 注入）、`--quiet`（抑制匹配提示等诊断输出）、`--verbose`（stderr 输出传输/重试诊断）。
 
@@ -94,11 +103,17 @@ zig build
 }
 ```
 
-`settings.json` — 默认模型与行为开关：
+`settings.json` — 默认模型与行为开关，键名与 pi **完全一致**（pi 和 zpi 读写同一份文件）：
 
 ```json
-{ "defaultProvider": "my-provider", "defaultModel": "my-model", "theme": "dark" }
+{
+  "defaultProvider": "my-provider", "defaultModel": "my-model",
+  "theme": "dark", "tuiMode": "fullscreen",
+  "compaction": { "enabled": true, "reserveTokens": 16384, "keepRecentTokens": 20000 }
+}
 ```
+
+`/settings` 里的 33 项设置（见下文）每一项都会写回这个文件；**只写与 pi 默认值不同的键**，所以文件和 pi 自己写出来的一样精简，pi 不认识的键原样保留。
 
 `theme` 取值 `dark` / `light` / 自定义主题名（`~/.pi/agent/themes/<name>.json` 的文件名，不含 `.json`）；缺省为 `dark`，也可在运行时用 `/themes` 切换（自动写回该字段）。
 
@@ -111,7 +126,7 @@ apiKey 支持 字面量 / `$ENV_VAR` / `!command` 三种写法；凭据回退顺
 | Enter | 提交（**运行中** = 排入 steering 队列） |
 | alt+Enter | 运行中排入 follow-up 队列（结束后作为新回合执行） |
 | alt+↑ | 恢复全部排队消息到编辑器（pi dequeue） |
-| esc | 中止运行中的回合（排队消息先恢复回编辑器） |
+| esc | 中止运行中的回合（排队消息先恢复回编辑器）；**空闲 + 空编辑器时连按两次** → `/tree`（可设为 `/fork` 或关闭） |
 | ctrl+c | 清空编辑器；空时退出 |
 | ctrl+d | 空编辑器时退出 |
 | ctrl+z | 挂起后台（fg 恢复） |
@@ -134,11 +149,18 @@ apiKey 支持 字面量 / `$ENV_VAR` / `!command` 三种写法；凭据回退顺
 
 ## 斜杠命令
 
-常用：`/help` `/model` `/think` `/compact` `/new` `/session` `/name` `/tree` `/fork` `/resume` `/settings` `/mcp` `/skills` `/trust` `/login` `/logout` `/copy` `/export` `/share` `/themes` `/reload` `/bug` `/debug` 等 24+ 个，与 pi 1.5.0 同名同义。
+常用：`/help` `/model` `/think` `/compact` `/new` `/session` `/name` `/tree` `/fork` `/resume` `/settings` `/mcp` `/skills` `/trust` `/login` `/logout` `/copy` `/export` `/themes` `/reload` `/bug` `/debug` 等 26+ 个，与 pi 同名同义（`/share` 尚未实现，命令存在但会提示）。
 
 亮点：
 
-- **`/settings`**：pi SettingsSelectorComponent 全对齐的 35 项设置选择器（边框内渲染 + type-to-search + Enter/Space 循环值 + 即时持久化）
+- **`/settings`**：与 pi 1.7.0 `SettingsSelectorComponent` 逐项对齐的 **33 项**设置，每一项都真实生效并持久化（边框内渲染 + type-to-search + Enter/Space 循环值）：
+  - 外观：Theme、TUI mode（regular/fullscreen 可热切换）、Fullscreen scrollbar / copy-on-select / wheel scrolling / exit output、Editor padding、Output padding
+  - 模型：Steering mode、Follow-up mode、Default thinking level per model（子菜单，每模型一行）、HTTP idle timeout、Transport
+  - 上下文：Auto-compact、Quiet startup、Hide thinking
+  - 图片：Show images、Image width、Auto-resize、Block images
+  - 行为：Double-escape action、Tree filter mode（default / no-tools / user-only / labeled-only / all）、Default project trust、Skill commands、Autocomplete max items、Clear on shrink、Terminal progress
+  - 子菜单：Warnings（Anthropic extra usage）、Notices（cache misses / cache warming / compaction costs / reasoning drops）
+  - 仅持久化（zpi 无对应子系统，值写入 settings.json 供 pi 读取）：Cache warming、Mermaid、Collapse changelog、Session share destination
 - **`/mcp`**：MCP 服务器管理器（状态/工具浏览、重连、全局/项目配置），`zpi mcp add|remove|list|login|logout` 命令行全套
 - **`/model`** `/scoped-models`：模型选择器与 Ctrl+P 循环范围管理
 - **`/tree` `/fork` `/resume`**：会话树、分支继承、跨目录恢复
@@ -146,37 +168,42 @@ apiKey 支持 字面量 / `$ENV_VAR` / `!command` 三种写法；凭据回退顺
 ## 架构
 
 ```
+main.zig                CLI 入口：参数、模式分发（TUI / print / json / rpc）、启动时序
 src/
-├── core/               智能体循环、会话、配置、压缩、存储、MCP、事件、hooks
-├── ai/                 四协议 SSE 客户端（openai / anthropic / responses / google）
-├── tools/              shell / read / edit / match / selection / truncate / tool_search
-└── ui/                 TUI 引擎：差分渲染、markdown、滚动视图、编辑器、搜索、补全
+├── core/               智能体循环、会话、配置（pi settings.json 读写）、压缩、存储、MCP、事件、hooks、技能、信任
+├── ai/                 四协议 SSE 客户端（openai / anthropic / responses / google）+ 流式看门狗
+├── tools/              bash / read / write / edit / grep / ls / find / tool_search；纯 Zig PNG·JPEG 解码/编码/缩放
+└── ui/                 TUI 引擎：差分渲染、markdown、滚动视图、编辑器（字素簇感知）、搜索、补全、主题；终端层 POSIX/Windows 双实现
 ```
 
-零依赖解析器均为手写：SSE 逐行解码、JSON 增量读取、ANSI 序列宽度计算、MCP stdio/HTTP 传输。
+约 5.2 万行 Zig（60 个文件），零第三方依赖。所有解析器均为手写：SSE 逐行解码、JSON、ANSI 序列与字素簇宽度、MCP stdio/HTTP 传输、PNG/JPEG 编解码、okhsl/oklch 色彩空间。
 
 设计决策与完整功能审计史见 [PLAN.md](PLAN.md)。
 
 ## 测试
 
+共 **1042** 个测试，全部 `zig test` 直跑、无测试框架依赖：
+
 ```bash
-zig test test_ui.zig              # 277 个 UI/逻辑测试
-zig test leak_g2.zig              # 195 个泄漏回归测试（SafeAllocator 全路径）
-zig test src/ui/keys.zig          # 按键/鼠标序列解析（19）
-zig test src/ui/tool_block.zig    # 工具块渲染：diff/ANSI/CJK 折行/实时输出（27）
-zig test src/ui/theme.zig         # 主题引擎：token 解析/JSON 加载/内置主题（9）
-zig test src/ui/oklab.zig         # okhsl/oklch → sRGB 颜色转换（2）
-zig test test_openai.zig          # SSE 协议解析（11）
-zig test test_mcp.zig             # MCP 客户端单测（9）
-zig test test_pt.zig              # bracketed paste（4）
-zig test test_clip.zig            # 剪贴板（2）
-zig test test_pending.zig         # steering/follow-up 队列（含传递依赖共 187）
-zig run bench_scroll.zig    # 滚动帧基准
-zig run bench_stream.zig    # 流式帧基准
-zig run bench_markdown.zig  # markdown 渲染基准
+zig test test_ui.zig                  # 356  UI / 编辑器 / 工具块 / markdown / 滚动 / 字素簇
+zig test leak_g2.zig                  # 265  泄漏回归（SafeAllocator 全路径）
+zig test test_pending.zig             # 254  steering / follow-up 队列
+zig test src/tools/image_png.zig      #  32  PNG 解码/编码
+zig test src/tools/image_jpeg.zig     #  32  JPEG 解码（含 fdct/idct 逆变换）
+zig test src/tools/image_resize.zig   #  32  缩放 + 重编码 + 尺寸注记
+zig test src/ui/keys.zig              #  20  按键 / 鼠标 / Kitty 协议序列解析
+zig test test_openai.zig              #  11  SSE 协议解析
+zig test src/ui/theme.zig             #   9  主题引擎
+zig test test_mcp.zig                 #   9  MCP 客户端
+zig test test_ss_list.zig             #   7  会话列表
+zig test src/ai/stream_guard.zig      #   5  流式看门狗（空闲 / data-line / 回绕）
+zig test test_pt.zig                  #   4  bracketed paste
+zig test test_clip.zig                #   2  剪贴板
+zig test src/ai/sse.zig               #   2  SSE 错误分类
+zig test src/ui/oklab.zig             #   2  okhsl/oklch → sRGB
 ```
 
-除单测外，开发流程使用 pty + 终端模拟器（pyte）驱动真实二进制的 E2E：mock SSE LLM + mock MCP stdio server + 原始 ANSI 字节流断言。
+开发流程还有两层验证：**pty 端到端**（Python `pty` 驱动真实二进制，解析屏幕字节流，断言 Elapsed 计时推进、设置写入、picker 打开等真实行为）和 **双平台构建门禁**（每个提交同时过 `zig build` 和 `zig build -Dtarget=x86_64-windows-gnu`）。
 
 ## 与 pi 的兼容性
 
@@ -186,15 +213,19 @@ zig run bench_markdown.zig  # markdown 渲染基准
 | 会话 | jsonl 格式互通，`zpi -c` 可继续 pi 开的会话，反之亦然 |
 | 技能/模板 | 同一发现机制与目录布局（`skills/` `prompts/`，user + project 两级） |
 | MCP | 同一 `mcp.json` 结构与工具命名（`mcp__server__tool`） |
-| 交互 | 键位、命令、启动头、footer 均按 pi 1.5.0 源码逐行对齐 |
+| 设置 | `/settings` 33 项与 pi 1.7.0 逐项对齐，读写同一 settings.json，默认值相同 |
+| 交互 | 键位、命令、启动头、footer、工具卡片（Elapsed/Took 格式）均按 pi 源码逐行对齐 |
 
 ## Roadmap
 
-- [x] 图片输入（ctrl+v 粘贴图片、拖放文件路径入输入框，均走 bracketed paste）
-- [ ] 会话分享 / 导出
+- [x] 图片输入（ctrl+v 粘贴图片、`@file` 附件；纯 Zig 缩放 + 重编码）
+- [x] 会话导出（`/export` HTML / JSONL）
 - [x] 主题体系（多主题选择器，`/themes` + `~/.pi/agent/themes/`）
-- [ ] Windows 终端支持
+- [x] Windows 终端支持（conhost + Windows Terminal，`zpi.exe` 交叉编译）
 - [x] skills 校验诊断（`[Skill warnings]` 启动节）
+- [x] `/settings` 33 项全部接线 + 持久化（pi 1.7.0）
+- [ ] 会话分享（`/share` → Radius / GitHub Gist）
+- [ ] Mermaid → Unicode 图渲染、prompt cache 预热（设置项已就位）
 
 ## License
 

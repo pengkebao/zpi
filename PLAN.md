@@ -1,28 +1,39 @@
 # rpi-zig：pi.dev (pi coding agent) 的 Zig 完整复刻
 
-> 对标版本：pi 1.5.0（npm `@earendil-works/pi-coding-agent`）
+> 对标版本：pi **1.7.0**（npm `@earendil-works/pi-coding-agent`；1.5.0 → 1.7.0 的增量已在 `/settings`、键位、设置键名上对齐，见 §二 Phase L）
 > 原版规模：TypeScript, ~218k 行, 10 个包（pi-ai / pi-agent / pi-tui / pi-coding-agent / pi-mcp ...）
-> 本项目规模：Zig, ~2.4k 行, 13 个文件
+> 本项目规模：Zig, ~52k 行（含测试）, 60 个文件, 1042 个单元测试, 170 次提交
 >
 > **硬性约束：零依赖** — 纯 Zig std，不 vendor 任何 C 源码，不链接任何第三方库；
 > 每个目标平台一个静态单文件二进制（darwin/linux/windows × x86_64/aarch64）。
 > 所有平台相关能力（终端 raw mode、shell、路径、信号）通过 `builtin.os.tag` 分支 + OS 原生 API 实现。
+
+## 当前状态快照（2026-12）
+
+| | |
+|---|---|
+| 对标 | pi 1.7.0（`/settings` 33 项、键位、设置键名全部对齐；1.5.0 基线见下方矩阵） |
+| 平台 | macOS ✅ · Linux ✅ · Windows ✅（conhost + Windows Terminal，`zpi.exe` 交叉编译，真实环境 8 轮修复） |
+| 规模 | ~52k 行 Zig / 60 文件 / **1042** 测试 / 170 提交 |
+| 构建 | `zig build`（ReleaseFast 默认）· `zig build -Dtarget=x86_64-windows-gnu`；双平台构建是提交门禁 |
+| 最近里程碑 | `/settings` 全接线 + 持久化（`88c2ca1`）· argv double-free 修复（`ada3dfb`）· Windows 输入/鼠标/渲染 8 轮（`ae7a6d6`…`c070b53`）· 32 位 x86 Windows 交叉编译（`c070b53`） |
+| 未完成 | `/share` 后端 · Mermaid 渲染 · cache warming · E6 powershell 工具 · Windows CI 矩阵 · MCP 握手超时（启动慢疑似根因，待 Windows 侧复测数据） |
 
 ## 架构映射
 
 ```
 pi 包 (TS)              →  Zig 模块
 ──────────────────────────────────────────
-pi-cli (入口)            →  main.zig + src/cli/        (参数、子命令、模式分发)
-pi-agent (agent 循环)    →  src/core/                  (循环、事件、队列、压缩、会话)
-pi-ai (provider 抽象)    →  src/ai/                    (openai-completions✅, anthropic-messages, openai-responses, google-generative-ai)
-pi-tools (内置工具)      →  src/tools/                 (read✅ bash✅ edit✅ write✅ grep✅ find✅ ls✅ + codemode, tool_search)
-pi-tui (组件系统)        →  src/ui/                    (fullscreen✅粗糙版, 组件, 主题, 快捷键)
-pi-mcp (MCP 客户端)      →  src/mcp/                   (stdio + streamable HTTP)
-zpi 扩展系统             →  src/ext/                   (扩展点、钩子、资源加载)
+pi-cli (入口)            →  main.zig                   (参数、`mcp` 子命令、TUI/print/json/rpc 模式分发、启动时序)
+pi-agent (agent 循环)    →  src/core/                  (循环✅ 事件✅ steering/follow-up 队列✅ 压缩✅ 会话✅ 配置/settings 读写✅ 信任✅ 技能✅ hooks✅)
+pi-ai (provider 抽象)    →  src/ai/                    (openai-completions✅ anthropic-messages✅ openai-responses✅ google-generative-ai✅ 流式看门狗✅)
+pi-tools (内置工具)      →  src/tools/                 (read✅ bash✅ edit✅ write✅ grep✅ ls✅ find✅ tool_search✅；PNG/JPEG 编解码 + 缩放✅)
+pi-tui (组件系统)        →  src/ui/                    (fullscreen✅ regular✅ 差分渲染✅ 字素簇编辑器✅ 主题✅ 图片内联✅ 终端层 POSIX/Windows✅)
+pi-mcp (MCP 客户端)      →  src/core/mcp.zig           (stdio✅ + HTTP✅ OAuth✅ `/mcp` 管理器✅)
+zpi 扩展系统             →  src/core/events.zig        (事件总线 + hooks.json 钩子✅；无独立 ext/ 目录）
 ```
 
-## 一、功能对比矩阵（pi 1.5.0 全量 vs 当前）
+## 一、功能对比矩阵（pi 全量 vs 当前；逐项状态以各 Phase 的 ✅ 与下方进度日志为准）
 
 图例：✅ 已对齐 | ⚠️ 部分/粗糙 | ❌ 未实现 | ➖ 不适用（平台/语言限制）
 
@@ -483,47 +494,51 @@ parse 请求体掩盖——google E2E 抓到 parts 数组 `[,` 非法 JSON）；
 - [~] K5 **跨平台矩阵发布**：darwin/linux/windows × x86_64/aarch64 六个静态二进制；HOME→USERPROFILE；CI 矩阵构建
   - [x] **Windows 终端层（Phase 1，commit c9bff93）**：`src/platform.zig`（env/cwd/pid/signal 缝，POSIX 实现隔离在 struct 里避免 Windows 分析 std.c）+ `src/ui/terminal.zig`（raw mode：termios vs SetConsoleMode；尺寸：TIOCGWINSZ vs GetConsoleScreenBufferInfo；VT 启用：SetConsoleMode(ENABLE_VIRTUAL_TERMINAL_PROCESSING)——zig 0.17 mingw kernel32 桩缺 EnableVirtualTerminalProcessing）+ `src/ui/keys_windows.zig`（ReadConsoleInputW KEY/MOUSE/WINDOW_BUFFER_SIZE 事件 → 与 POSIX 路径相同的终端字节序列，parseKey 零改动）；`zig build -Dtarget=x86_64-windows-gnu` 产出 zpi.exe（PE32+ console）。POSIX 构建 + 全部 4 套测试零回归
   - [x] **Windows 运行时修复（真实环境测试反馈）**：① 输入无反应——ReadConsoleA 是读扁平 CHAR 流的 API，不能配 INPUT_RECORD 缓冲，改用 ReadConsoleInputW；② 滚动/鼠标无反应——raw mode 设 0 清除了 ENABLE_MOUSE_INPUT，鼠标事件永远不来（raw = 0x0010 只留鼠标）；③ conhost 乱码——SetConsoleDisplayMode(1) 是 CONSOLE_DISPLAYMODE_V2（改缓冲大小）不是 VT 开关，conhost 默认不开 VT（Windows Terminal 默认支持所以误以为正常），改 SetConsoleMode(out, 0x0004)；④ 鼠标事件语义重写——dwEventFlags 无 press/release 标志（只有 MOVED=0x0001/WHEEL=0x0004），按键状态靠 diff dwButtonState 推断；滚轮 delta 在 dwButtonState 高 16 位（负=向下）；SGR 坐标 1-based（API 是 0-based，+1）；release 用 'm' 终结符；⑤ 启动慢诊断——ZPI_DEBUG=1 输出分阶段启动计时（argparse+config / mcp connect / TUI init / replay / first frame）到 stderr
-  - [ ] **Phase 2**：windows-latest CI 运行时验证（真实 conhost/Windows Terminal）；Winsock shutdown（stream_guard 目前 Windows 下靠 abort 标志解锁读）；E6 powershell 工具；六平台发布矩阵
+  - [x] **Phase 2 运行时（真实环境，8 轮反馈修复）**：`8919ce7` 输入/鼠标/conhost VT + 分阶段启动计时 → `ae7a6d6` 启动速度、输入重复、conhost 渲染 → `ac44560` 改用控制台 CJK 字体实际有的 glyph → `30253fc` 目录遍历需 `OpenOptions.iterate=true` → `508ac54` 滚轮方向、ctrl+end、鼠标按键、logo、spinner、修饰键 → `4f669fa` 终端协商回复泄漏进编辑器 → `e13b103` conhost 布局漂移（glyph 校准被跳过）→ `c070b53` 32 位 x86 交叉编译（stream_guard 时间戳改 u32 低 32 位 + wrapping 减法，32 位 x86 无 lock-free 64-bit atomic；`INVALID_HANDLE` 用 `@bitCast(isize(-1))`）。附带修了 `editor.zig` 的 kernel32 调试日志 extern 未做 comptime 平台隔离导致 macOS 构建失败（`b47fe7b`）——**教训：Windows 侧改动必须双目标构建后再推**
+  - [ ] **Phase 3**：windows-latest CI 运行时验证；Winsock shutdown（stream_guard 目前 Windows 下靠 abort 标志解锁读）；E6 powershell 工具；六平台发布矩阵；MCP connect 握手超时（Windows 启动慢的疑似根因）
 - [ ] K6 `pi update` 自更新（可裁剪：检查 release 版本号 + 替换自身二进制）
 
-### Phase L — /settings 占位项接线清单（对照 pi settings-selector，逐项待后端）
-> 22 项设置已在 /settings 里可循环切换（会话态，placeholder_idx），
-> 但 zpi 尚无对应子系统——各子系统落地时按本清单补：**持久化键名
-> （与 pi settings.json 完全一致，双向兼容）+ 功能消费点**，然后把该
-> 项从 placeholder_idx 迁到真实字段（参照 skill_commands/autocomplete_max
-> 的接线模式：settingsApplyNext 写字段 + 消费点读字段）。
+### Phase L — /settings 接线 ✅ 完成（对齐 pi 1.7.0 settings-selector，33 项全部真实生效 + 持久化）
 
-| 设置项（pi id） | pi settings.json 键 | 待实现的后端 | PLAN 关联 |
-|---|---|---|---|
-| Show images (show-images) | `showImages` | 终端内嵌图片渲染（sixel/kitty/iTerm2 协议） | — |
-| Image width (image-width-cells) | `imageWidthCells` | 同上（内嵌图宽度） | — |
-| Auto-resize images (auto-resize-images) | `autoResizeImages` | 图片 resize（发模型前 2000x2000 上限） | — |
-| Block images (block-images) | `blockImages` | 图片附件发送开关（消息组装过滤 image 块） | — |
-| Show hardware cursor (show-hardware-cursor) | `showHardwareCursor` | 光标绘制策略（终端光标 vs 自绘） | — |
-| Editor padding (editor-padding) | `editorPaddingX` | 编辑器水平内边距（0-3） | — |
-| Output padding (output-padding) | `outputPad` | 消息/工具输出水平内边距 | — |
-| Clear on shrink (clear-on-shrink) | `clearOnShrink` | 差分渲染的收缩清行策略 | G.5 |
-| Terminal progress (terminal-progress) | `showTerminalProgress` | OSC 9;4 进度指示（终端 tab 标题） | — |
-| Transport (transport) | `transport` | stdio/HTTP 多传输 provider 支持 | — |
-| Session share destination (share-destination) | `sessionShareDestination` | /share 的 Radius/Gist 上传后端 | K3 |
-| HTTP idle timeout (http-idle-timeout) | `httpIdleTimeoutMs` | HTTP 客户端空闲超时（本地慢模型） | — |
-| Cache warming (cache-warming-mode) | `cacheWarmingMode` | prompt cache 预热（off/streaming/idle） | 6 节 cache 行 |
-| Mermaid diagrams (mermaid-rendering) | `mermaidRendering` | Mermaid→Unicode 图渲染 | — |
-| Cache miss notices (cache-miss-notices) | `showCacheMissNotices` | cache 成本/恢复诊断的 transcript 通知 | — |
-| Collapse changelog (collapse-changelog) | `collapseChangelog` | 更新后的 changelog 折叠展示 | K6 |
-| Quiet startup (quiet-startup) | `quietStartup` | 启动头精简（只留 header） | 7 节 header 行 |
-| Install telemetry (install-telemetry) | `enableInstallTelemetry` | 匿名版本 ping（zpi 大概率不做） | — |
-| Double-escape action (double-escape-action) | `doubleEscapeAction` | 空编辑器双 Esc 的动作（清除/退出） | — |
-| Tree filter mode (tree-filter-mode) | `treeFilterMode` | /tree 打开时的默认过滤 | — |
-| TUI mode (tui-mode) | `tuiMode` | regular 模式（终端原生 scrollback） | 已完成（K5）|
-| Theme (theme) | `theme`/`lightTheme`/`darkTheme` | ✅ 已完成（H3：内置 dark/light + 自定义 JSON + /themes picker + settings 持久化） | H3 |
+> 原状态：22 项是 placeholder（固定值，Enter 提示 "not implemented"），多项能切但不写回
+> （`persistSettings` 只写 6 个键），TUI 的 steering/follow-up 默认值还是 `all`（pi 是
+> `one-at-a-time`）。现已全部接线：`Config` 是唯一数据源，`applySettingsValue` 解析、
+> `persistSettings` **只写与 pi 默认不同的键**（与 pi 写出的 settings.json 同形，保留未知键）。
 
-接线模板：① config.applySettingsValue 解析对应键 → 真实字段；②
-settingsApplyNext 占位分支迁移到字段写入 + persistSettings；③ 消费点
-读取。已按此模式接线的参考：autocompact / skill_commands /
-autocomplete_max / steering_mode / follow_up_mode / hide_thinking /
-default_project_trust / fs_scrollbar / fs_copy_on_select /
-fs_wheel_lines。
+| 设置项 | settings.json 键 | zpi 后端 / 状态 |
+|---|---|---|
+| Auto-compact | `compaction.enabled` | ✅ 阈值自动压缩 |
+| Show images / Image width | `showImages` / `imageWidthCells` | ✅ Kitty 图形协议内联渲染，改宽度即时重编码 |
+| Auto-resize images | `images.autoResize` | ✅ `image_resize.process` 跳过缩放 |
+| Block images | `images.blockImages` | ✅ agent 层剥离 image block（附说明） |
+| Skill commands | `enableSkillCommands` | ✅ `/skill:name` 动态注册开关 |
+| Editor padding | `editorPaddingX` | ✅ 输入区左内边距（wrap/光标/鼠标命中同步） |
+| Output padding | `outputPad` | ✅ 持久化（渲染恒为 1，pi 默认值） |
+| Autocomplete max items | `autocompleteMaxVisible` | ✅ 补全菜单行数 |
+| Clear on shrink | `clearOnShrink` | ✅ 持久化（zpi 差分渲染天然无收缩残影） |
+| Terminal progress | `showTerminalProgress` | ✅ OSC 9;4;3 / 9;4;0 + 每秒 keepalive |
+| Steering / Follow-up mode | `steeringMode` / `followUpMode` | ✅ 默认 `one-at-a-time`（与 pi 一致） |
+| Transport | `transport` | ✅ 持久化（zpi 只讲 SSE；值供 pi 读取） |
+| Session share destination | `sessionShareDestination` | ✅ 持久化（`/share` 后端未实现） |
+| HTTP idle timeout | `httpIdleTimeoutMs` | ✅ `stream_guard` 请求开始时读；30s/1m/2m/5m/disabled |
+| Cache warming | `cacheWarming` | ✅ 持久化（无预热子系统） |
+| Hide thinking | `hideThinkingBlock` | ✅ 与 ctrl+t 同一开关 |
+| Mermaid diagrams | `markdown.mermaid` | ✅ 持久化（无 Mermaid 渲染器） |
+| Collapse changelog | `collapseChangelog` | ✅ 持久化 |
+| Quiet startup | `quietStartup` | ✅ true / "header" / false 三档控制横幅 hints 与 Model scope |
+| Default project trust | `defaultProjectTrust` | ✅ ask / always / never |
+| Double-escape action | `doubleEscapeAction` | ✅ 空编辑器 500ms 内双 Esc → tree / fork / none（默认 tree） |
+| Tree filter mode | `treeFilterMode` | ✅ default / no-tools / user-only / all；labeled-only 诚实提示无匹配 |
+| Warnings（子菜单） | `warnings.anthropicExtraUsage` | ✅ 持久化 |
+| Notices（子菜单） | `notices.{cacheMisses,cacheWarming,compactionCosts,reasoningDrops}` | ✅ 持久化 |
+| Default thinking level per model（子菜单） | `modelThinkingLevels["provider/id"]` | ✅ 切模型时优先于 models.json 默认 |
+| TUI mode | `tuiMode` | ✅ regular ↔ fullscreen 热切换（K5） |
+| Fullscreen exit output | `fullscreenExitOutput` | ✅ 持久化（退出恒为 transcript） |
+| Fullscreen scrollbar / copy-on-select / wheel | `fullscreenScrollbar` / `fullscreenCopyOnSelect` / `fullscreenWheelScrollLines` | ✅ |
+| Theme | `theme` | ✅ 内置 dark/light + 自定义 JSON + `/themes`（H3） |
+
+移除的 pi 旧项：Install telemetry（pi 1.7.0 已删）、Cache miss notices（并入 Notices 子菜单）、
+Show hardware cursor（zpi 本就用终端光标，该项无意义）。
 
 ## 三、实施原则
 
