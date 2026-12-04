@@ -1,52 +1,16 @@
 //! Streaming-frame benchmark: liveBlockLocked (full markdown re-render) cost
 //! vs stream length, plus the full spinner-frame cost while working.
 const std = @import("std");
-const tui = @import("src/ui/tui.zig");
-const config = @import("src/core/config.zig");
-const agent = @import("src/core/agent.zig");
-const ai = @import("src/ai/openai.zig");
-const tools = @import("src/tools/registry.zig");
-
-fn silenceStdout() void {
-    const fd = std.Io.Dir.openFileAbsolute(std.Io.Threaded.global_single_threaded.io(), "/dev/null", .{ .mode = .write_only }) catch return;
-    _ = std.c.dup2(fd.handle, 1);
-}
-
-const Fixture = struct {
-    model: config.Config.Model,
-    provider: ai.OpenAiProvider,
-    registry: tools.Registry,
-    session: agent.Session,
-    t: tui.TUI,
-};
-
-fn buildTui(alloc: std.mem.Allocator, io: std.Io) !*Fixture {
-    const f = try alloc.create(Fixture);
-    f.model = .{
-        .provider = try alloc.dupe(u8, "test"),
-        .id = try alloc.dupe(u8, "test-id"),
-        .name = try alloc.dupe(u8, "test-model"),
-        .base_url = try alloc.dupe(u8, "http://localhost:8080/v1"),
-        .api_key = try alloc.dupe(u8, ""),
-    };
-    f.provider = try ai.OpenAiProvider.init(alloc, io, f.model.base_url, f.model.api_key);
-    f.registry = tools.Registry.init(alloc);
-    try tools.registerAll(&f.registry);
-    f.session = try agent.Session.init(alloc, io, &f.model, &f.registry, &f.provider, "test");
-    f.t = tui.TUI.init(io, alloc, &f.session, "test-model", "/tmp/sessions", "/tmp", null, null, .empty);
-    return f;
-}
+const bench = @import("bench_fixture.zig");
 
 fn nowNs(io: std.Io) i128 {
     return std.Io.Timestamp.now(io, .real).nanoseconds;
 }
 
 fn benchStream(alloc: std.mem.Allocator, io: std.Io, target_kb: usize) !void {
-    const fixture = try buildTui(alloc, io);
+    const fixture = try bench.buildTui(alloc, io);
+    defer fixture.deinit(alloc);
     const t = &fixture.t;
-    defer t.deinit();
-    t.width = 110;
-    t.height = 30;
 
     // 12 finished markdown turns in the scrollback (the "rendered markdown"
     // transcript), then simulate an in-flight markdown stream of target size.
@@ -114,7 +78,7 @@ fn benchStream(alloc: std.mem.Allocator, io: std.Io, target_kb: usize) !void {
 pub fn main() !void {
     const alloc = std.heap.page_allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    silenceStdout();
+    bench.silenceStdout();
     try benchStream(alloc, io, 4);
     try benchStream(alloc, io, 16);
     try benchStream(alloc, io, 48);

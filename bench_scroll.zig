@@ -1,50 +1,14 @@
 //! Scroll-frame benchmark: markdown-heavy vs plain transcript.
 //! Redirects stdout to /dev/null so redrawLocked can run silently.
 const std = @import("std");
-const tui = @import("src/ui/tui.zig");
-const config = @import("src/core/config.zig");
-const agent = @import("src/core/agent.zig");
-const ai = @import("src/ai/openai.zig");
-const tools = @import("src/tools/registry.zig");
+const bench = @import("bench_fixture.zig");
 
 const FRAMES = 60;
 
-fn silenceStdout() void {
-    const fd = std.Io.Dir.openFileAbsolute(std.Io.Threaded.global_single_threaded.io(), "/dev/null", .{ .mode = .write_only }) catch return;
-    _ = std.c.dup2(fd.handle, 1);
-}
-
-const Fixture = struct {
-    model: config.Config.Model,
-    provider: ai.OpenAiProvider,
-    registry: tools.Registry,
-    session: agent.Session,
-    t: tui.TUI,
-};
-
-fn buildTui(alloc: std.mem.Allocator, io: std.Io) !*Fixture {
-    const f = try alloc.create(Fixture);
-    f.model = .{
-        .provider = try alloc.dupe(u8, "test"),
-        .id = try alloc.dupe(u8, "test-id"),
-        .name = try alloc.dupe(u8, "test-model"),
-        .base_url = try alloc.dupe(u8, "http://localhost:8080/v1"),
-        .api_key = try alloc.dupe(u8, ""),
-    };
-    f.provider = try ai.OpenAiProvider.init(alloc, io, f.model.base_url, f.model.api_key);
-    f.registry = tools.Registry.init(alloc);
-    try tools.registerAll(&f.registry);
-    f.session = try agent.Session.init(alloc, io, &f.model, &f.registry, &f.provider, "test");
-    f.t = tui.TUI.init(io, alloc, &f.session, "test-model", "/tmp/sessions", "/tmp", null, null, .empty);
-    return f;
-}
-
 fn runCase(label: []const u8, markdown: bool, io: std.Io, alloc: std.mem.Allocator) !void {
-    const fixture = try buildTui(alloc, io);
+    const fixture = try bench.buildTui(alloc, io);
+    defer fixture.deinit(alloc);
     const t = &fixture.t;
-    defer t.deinit();
-    t.width = 110;
-    t.height = 30;
 
     var md_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer md_buf.deinit(alloc);
@@ -88,7 +52,7 @@ fn runCase(label: []const u8, markdown: bool, io: std.Io, alloc: std.mem.Allocat
 pub fn main() !void {
     const alloc = std.heap.page_allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    silenceStdout();
+    bench.silenceStdout();
     try runCase("markdown", true, io, alloc);
     try runCase("plain   ", false, io, alloc);
 }

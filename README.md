@@ -203,6 +203,14 @@ zig test src/ai/sse.zig               #   2  SSE 错误分类
 zig test src/ui/oklab.zig             #   2  okhsl/oklch → sRGB
 ```
 
+渲染性能基准（改渲染路径前后对比，数字应为：滚动帧 <1ms、流式整帧 <0.5ms 且不随流长度增长）：
+
+```bash
+zig run -lc bench_scroll.zig     # 滚动一帧：markdown 转写 vs 纯文本
+zig run -lc bench_stream.zig     # 流式每 chunk 重渲染 vs 流长度（4/16/48KB）+ spinner 整帧
+zig run -lc bench_markdown.zig   # markdown 渲染器微基准
+```
+
 开发流程还有两层验证：**pty 端到端**（Python `pty` 驱动真实二进制，解析屏幕字节流，断言 Elapsed 计时推进、设置写入、picker 打开等真实行为）和 **双平台构建门禁**（每个提交同时过 `zig build` 和 `zig build -Dtarget=x86_64-windows-gnu`）。
 
 ## 与 pi 的兼容性
