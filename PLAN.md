@@ -13,7 +13,9 @@
 | | |
 |---|---|
 | 对标 | pi 1.7.0（`/settings` 33 项、键位、设置键名全部对齐；1.5.0 基线见下方矩阵） |
-| 平台 | macOS ✅ · Linux ✅ · Windows ✅（conhost + Windows Terminal，`zpi.exe` 交叉编译，真实环境 8 轮修复） |
+| 平台 | macOS ✅（日常主开发机）· Linux ✅（aarch64 Alpine 容器实测：`-p` / bash 工具 / 会话持久化 / `-c` / pty TUI 流式回复）· Windows ✅（真实环境 8 轮修复，conhost + Windows Terminal，32/64 位交叉编译） |
+| 交叉编译矩阵 | 9 目标全绿：macOS arm64/x64 · Linux arm64/x64（glibc 静态 / musl 静态）· Windows x64/arm64/x86 |
+| Linux 二进制 | glibc 目标 ~25MB（静态链入 glibc + debug_info，可 strip）/ musl 目标 ~25MB 纯静态零依赖；容器实测 glibc 静态版在 Alpine（musl 系统）上直接可跑——不依赖系统 libc |
 | 规模 | ~52k 行 Zig / 60 文件 / **1042** 测试 / 170 提交 |
 | 构建 | `zig build`（ReleaseFast 默认）· `zig build -Dtarget=x86_64-windows-gnu`；双平台构建是提交门禁 |
 | 最近里程碑 | `/settings` 全接线 + 持久化（`88c2ca1`）· argv double-free 修复（`ada3dfb`）· Windows 输入/鼠标/渲染 8 轮（`ae7a6d6`…`c070b53`）· 32 位 x86 Windows 交叉编译（`c070b53`） |
