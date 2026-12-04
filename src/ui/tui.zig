@@ -8416,6 +8416,31 @@ pub const TUI = struct {
         self.addMessage(text);
     }
 
+    /// Post-turn error rendering shared by every runPrompt call site.
+    fn reportTurnError(self: *TUI, e: anyerror) void {
+        if (e == error.NoModelSelected) {
+            // pi formatNoModelSelectedMessage: plain text, not a red
+            // transport error — the user has to /login or /model.
+            self.addNoModelGuidance();
+        } else {
+            self.addErrorLine(e);
+        }
+    }
+
+    /// pi formatNoModelSelectedMessage + formatNoModelsAvailableMessage:
+    /// shown when a prompt is submitted before any provider is configured.
+    fn addNoModelGuidance(self: *TUI) void {
+        self.addMessage(
+            "No model selected.\n" ++
+                "\n" ++
+                "Use /login to log into a provider via API key, or add one to models.json. See:\n" ++
+                "  https://pi.dev/providers\n" ++
+                "  https://pi.dev/models\n" ++
+                "\n" ++
+                "Then use /model to select a model.",
+        );
+    }
+
     /// Render a turn failure into the transcript the way pi's
     /// AssistantMessageComponent does: a blank line, then the message in the
     /// error color (theme.fg("error")). The detail is the provider's last
@@ -10198,9 +10223,7 @@ pub const TUI = struct {
         self.redraw();
         const run_err: ?anyerror = if (self.session.runPrompt(text)) |_| null else |e| e;
         self.drainTurnEvents();
-        if (run_err) |e| {
-            self.addErrorLine(e);
-        }
+        if (run_err) |e| self.reportTurnError(e);
         // Same post-turn ceremony as the editor path.
         self.drainTurnEvents();
         self.stopWatch();
@@ -10785,9 +10808,7 @@ pub const TUI = struct {
             self.redraw();
             const run_err: ?anyerror = if (self.session.runPrompt(text)) |_| null else |e| e;
             self.drainTurnEvents();
-            if (run_err) |e| {
-                self.addErrorLine(e);
-            }
+            if (run_err) |e| self.reportTurnError(e);
             self.stopWatch();
             self.stopSpinner();
             self.alloc.free(text);
@@ -12910,19 +12931,23 @@ pub const TUI = struct {
                         }
                     }
                     if (run_err) |e| {
-                        self.addErrorLine(e);
+                        self.reportTurnError(e);
                         // Persist the failure so it survives restarts (pi keeps
                         // agent errors in the session and replays them inline).
-                        if (self.session.store) |st| {
-                            var detail_buf: [2048]u8 = undefined;
-                            const detail = std.fmt.bufPrint(&detail_buf, "{s}", .{self.session.provider.lastErrorText()}) catch "";
-                            const detail_trim = std.mem.trim(u8, detail, " \t\r\n");
-                            var eb: [2048 + 64]u8 = undefined;
-                            const etext = if (detail_trim.len > 0)
-                                (std.fmt.bufPrint(&eb, "Error: {s}", .{detail_trim}) catch "Error")
-                            else
-                                (std.fmt.bufPrint(&eb, "Error: {s}", .{@errorName(e)}) catch "Error");
-                            st.recordError(etext);
+                        // (Not for the no-model guidance: it is not a turn
+                        // failure and would be replayed as a red error.)
+                        if (e != error.NoModelSelected) {
+                            if (self.session.store) |st| {
+                                var detail_buf: [2048]u8 = undefined;
+                                const detail = std.fmt.bufPrint(&detail_buf, "{s}", .{self.session.provider.lastErrorText()}) catch "";
+                                const detail_trim = std.mem.trim(u8, detail, " \t\r\n");
+                                var eb: [2048 + 64]u8 = undefined;
+                                const etext = if (detail_trim.len > 0)
+                                    (std.fmt.bufPrint(&eb, "Error: {s}", .{detail_trim}) catch "Error")
+                                else
+                                    (std.fmt.bufPrint(&eb, "Error: {s}", .{@errorName(e)}) catch "Error");
+                                st.recordError(etext);
+                            }
                         }
                         // If the user is following the end, surface WHY the
                         // turn stopped: jump so the error line is visible

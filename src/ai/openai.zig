@@ -267,11 +267,12 @@ pub const OpenAiProvider = struct {
             // Read to EOF via fixed buffer: readAllocAll can error out on
             // short keep-alive responses (empty bodies break detection).
             var ebuf: [4096]u8 = undefined;
+            var sbuf: [4096]u8 = undefined;
             const elen: usize = reader.readSliceShort(&ebuf) catch 0;
-            const err_body: []const u8 = self.alloc.dupe(u8, ebuf[0..elen]) catch &[_]u8{};
-            defer if (err_body.len > 0) self.alloc.free(err_body);
-            // Keep "<status>: <body>" (pi-ai formatProviderError shape) for
-            // the agent's overflow detector and the TUI error line.
+            // "<status>: <body>" (pi-ai formatProviderError shape) for the
+            // agent's overflow detector and the TUI error line; the body is
+            // sanitized — gzip-encoded error pages must not reach the screen.
+            const err_body: []const u8 = sse.sanitizeErrorBody(ebuf[0..elen], &sbuf);
             const status = @as(u16, @intFromEnum(response.head.status));
             const head = if (err_body.len > 0) std.fmt.bufPrint(&self.last_error_buf, "{d}: ", .{status}) catch "" else
                 std.fmt.bufPrint(&self.last_error_buf, "HTTP {d}", .{status}) catch "";

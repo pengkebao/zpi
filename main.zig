@@ -584,6 +584,67 @@ const HooksListener = struct {
     }
 };
 
+/// `zpi --help` / `-h`. Mirrors pi's flag set; printed before any config
+/// load so it works on an unconfigured machine.
+fn printUsage() void {
+    std.debug.print(
+        \\zpi — pi coding agent, in Zig (https://pi.dev)
+        \\
+        \\Usage: zpi [options] [prompt] [@file...]
+        \\
+        \\Modes
+        \\  (default)              interactive TUI (starts even with no model configured)
+        \\  -p, --print             one prompt, print the answer, exit
+        \\  --mode text|json|rpc    text (default with -p) / JSONL events / JSONL rpc on stdin
+        \\  --no-tui                (accepted for pi compatibility)
+        \\
+        \\Model
+        \\  -m, --model <ref>       provider/id, id, or fuzzy name; ":level" suffix sets thinking
+        \\  --model-id <id>         exact model id
+        \\  --provider <name>       restrict --model to one provider
+        \\  --api-key <key>         override the provider API key
+        \\  --thinking <level>      off | low | medium | high | xhigh | max
+        \\  --models <a,b>          restrict the model list (supports provider/* globs)
+        \\  --list-models           print the available models and exit
+        \\
+        \\Session
+        \\  -c, --continue          continue the most recent session in this directory
+        \\  -r, --resume <id>       resume a session by id
+        \\  --session <id>          continue a session by id (pi: --session)
+        \\  --session-id <uuid>     use this id for a new session
+        \\  --session-dir <dir>     session storage directory
+        \\  --fork                  fork instead of resuming in place
+        \\  --name <name>           name the new session
+        \\  --no-session            do not persist this session
+        \\  --list-sessions         list sessions and exit
+        \\
+        \\Tools / context
+        \\  -t, --tools <list>      only these tools
+        \\  -xt, --exclude-tools <list>
+        \\  -nt, --no-tools         disable all tools
+        \\  -nbt, --no-builtin-tools
+        \\  -a, --approve           auto-approve tool calls (pi: yolo)
+        \\  -na, --no-approve       never auto-approve
+        \\  --append-system-prompt <text>
+        \\  --system-prompt <text>  replace the system prompt
+        \\  --no-context-files      skip AGENTS.md / CLAUDE.md injection
+        \\  --no-mcp                skip MCP servers
+        \\  --cwd <dir>             working directory
+        \\
+        \\Other
+        \\  mcp list|add|remove|login|logout   manage MCP servers
+        \\  --quiet                 suppress match notes
+        \\  --verbose               transport / retry diagnostics on stderr
+        \\  --version               print version and exit
+        \\  -h, --help              this text
+        \\
+        \\Config lives in $PI_CODING_AGENT_DIR (default ~/.pi/agent), shared with pi:
+        \\  models.json   custom providers     auth.json     keys saved by /login
+        \\  settings.json defaults and switches  sessions/     transcripts
+        \\
+    , .{});
+}
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const alloc = init.gpa;
@@ -763,6 +824,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--version")) {
             std.debug.print("zpi v0.1.0\n", .{});
             return;
+        } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            printUsage();
+            return;
         } else if (std.mem.eql(u8, arg, "--append-system-prompt")) {
             if (i + 1 < argv.items.len) append_system_prompt = argv.items[i + 1];
             i += 1;
@@ -856,6 +920,9 @@ pub fn main(init: std.process.Init) !void {
     // Load config
     var cfg = try config.load(io, alloc, init.minimal.environ);
     startup.mark(&st_t0, "argparse+config");
+    // First launch: create ~/.pi/agent so settings.json / auth.json /
+    // sessions/ can be written (pi does the same on its first run).
+    config.ensureAgentDir(io, cfg.base_dir);
 
     // ---- Project trust (H4, pi project-trust.js) ----
     // Non-interactive resolution happens here (CLI override -> saved
@@ -1031,11 +1098,39 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    // Zero models (fresh machine, no models.json / auth.json / env key):
+    // interactive mode still starts so /login and /model are reachable (pi
+    // does the same); every non-interactive mode needs a model up front and
+    // prints the guidance instead of crashing on models.items[0].
+    if (cfg.models.items.len == 0 and print_mode and !list_models) {
+        std.debug.print(
+            "No models available. Log in to a provider with `zpi` then /login <provider>,\n" ++
+                "or add a provider to {s}/models.json. See https://pi.dev/providers\\n",
+            .{cfg.base_dir},
+        );
+        return error.NoModels;
+    }
+
     // Select model: -m/--model-id > settings.json default > first
     // (pi resolveCliModel: provider/id > id (ambiguity-checked) > fuzzy
     // substring with alias-over-dated tie-break; custom-id fallback for an
     // unknown id on a known provider.)
     var model: config.Config.Model = blk: {
+        if (cfg.models.items.len == 0) {
+            // Interactive, unconfigured: a placeholder the TUI replaces on
+            // /login or /model. api_key is empty so any prompt attempt
+            // fails with the auth guidance rather than a request.
+            // Empty id/provider is the "no model" marker: Session.runPrompt
+            // checks it, the footer renders `unknown` like pi.
+            break :blk config.Config.Model{
+                .provider = try alloc.dupe(u8, ""),
+                .id = try alloc.dupe(u8, ""),
+                .name = try alloc.dupe(u8, "No model"),
+                .base_url = try alloc.dupe(u8, ""),
+                .api_key = try alloc.dupe(u8, ""),
+                .api = try alloc.dupe(u8, "openai-completions"),
+            };
+        }
         if (model_name) |name| {
             var pattern = name;
             var suffix_level: ?config.ThinkingLevel = null;
@@ -1351,6 +1446,16 @@ pub fn main(init: std.process.Init) !void {
     var stdin_content: ?[]u8 = null;
     {
         const stdin_file = std.Io.File.stdin();
+        // Unconfigured + piped stdin would flip into print mode against the
+        // placeholder model; print the guidance instead of a request to nowhere.
+        if (cfg.models.items.len == 0 and !(stdin_file.isTty(io) catch true) and !mode_rpc) {
+            std.debug.print(
+                "No models available. Log in to a provider with `zpi` then /login <provider>,\n" ++
+                    "or add a provider to {s}/models.json. See https://pi.dev/providers\n",
+                .{cfg.base_dir},
+            );
+            return error.NoModels;
+        }
         const is_tty = stdin_file.isTty(io) catch false;
         // RPC mode owns stdin (the JSONL command stream); never pre-read it.
         if (!is_tty and !mode_rpc) {

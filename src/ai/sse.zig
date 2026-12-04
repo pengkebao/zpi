@@ -56,6 +56,33 @@ pub fn isQuotaExhausted(detail: []const u8) bool {
 /// Collapse a stored error detail into a single truncated line for the
 /// retry notice: trim, newlines → spaces, cap at `max` chars. Server
 /// bodies can be multi-KB JSON with newlines; the notice is one line.
+/// Make an HTTP error body safe to show in the transcript and the retry
+/// notice. Servers sometimes answer 4xx/5xx with a gzip- or brotli-encoded
+/// body (Content-Encoding is applied before the status is known); copying
+/// that raw put binary garbage on screen and wrecked the diff renderer's
+/// width math. Text passes through untouched; a body that is mostly
+/// non-printable bytes becomes `<binary N bytes>` so the user still sees
+/// that *something* came back.
+pub fn sanitizeErrorBody(body: []const u8, buf: []u8) []const u8 {
+    if (body.len == 0) return buf[0..0];
+    var printable: usize = 0;
+    for (body) |c| {
+        if (c == '\t' or c == '\n' or c == '\r' or (c >= 0x20 and c < 0x7f) or c >= 0x80) printable += 1;
+    }
+    if (printable * 10 < body.len * 8) { // < 80 % printable → binary
+        return std.fmt.bufPrint(buf, "<binary {d} bytes>", .{body.len}) catch buf[0..0];
+    }
+    // Text: keep it, but drop stray C0 controls (except tab / newline).
+    var w: usize = 0;
+    for (body) |c| {
+        if (w >= buf.len) break;
+        if (c < 0x20 and c != '\t' and c != '\n' and c != '\r') continue;
+        buf[w] = c;
+        w += 1;
+    }
+    return buf[0..w];
+}
+
 pub fn formatDetail(detail: []const u8, buf: []u8, max: usize) []const u8 {
     var out: []u8 = buf;
     var w: usize = 0;
@@ -66,6 +93,9 @@ pub fn formatDetail(detail: []const u8, buf: []u8, max: usize) []const u8 {
                 out[w] = ' ';
                 w += 1;
             }
+        } else if (c < 0x20 and c != '\t') {
+            // Drop stray control characters (binary error body).
+            continue;
         } else {
             out[w] = c;
             w += 1;
@@ -162,15 +192,16 @@ pub fn postSse(
         var ebuf: [4096]u8 = undefined;
         const elen: usize = reader.readSliceShort(&ebuf) catch 0;
         const status = @as(u16, @intFromEnum(response.head.status));
+        const shown = sanitizeErrorBody(ebuf[0..elen], &ebuf);
         if (err_buf) |eb| {
-            const head = if (elen > 0) std.fmt.bufPrint(eb, "{d}: ", .{status}) catch "" else
+            const head = if (shown.len > 0) std.fmt.bufPrint(eb, "{d}: ", .{status}) catch "" else
                 std.fmt.bufPrint(eb, "HTTP {d}", .{status}) catch "";
-            const n = @min(elen, eb.len - head.len);
-            @memcpy(eb[head.len..head.len + n], ebuf[0..n]);
+            const n = @min(shown.len, eb.len - head.len);
+            @memcpy(eb[head.len..head.len + n], shown[0..n]);
             if (err_len) |len| len.* = head.len + n;
         }
         std.debug.print("error: HTTP {d}\n", .{status});
-        if (elen > 0) std.debug.print("{s}\n", .{ebuf[0..elen]});
+        if (shown.len > 0) std.debug.print("{s}\n", .{shown});
         return if (isRetryableStatus(status)) .retryable_status else .fatal_status;
     }
 
@@ -268,4 +299,31 @@ test "formatDetail: trims, flattens newlines, caps length" {
     try std.testing.expectEqual(@as(usize, 0), formatDetail("  \n \t ", &buf, 300).len);
     // Consecutive newlines collapse to a single space.
     try std.testing.expectEqualStrings("a b", formatDetail("a\n\n\nb", &buf, 300));
+}
+
+test "sanitizeErrorBody: text passes through, binary becomes a placeholder" {
+    var buf: [256]u8 = undefined;
+    // Plain JSON error: untouched.
+    try std.testing.expectEqualStrings(
+        "{\"error\":{\"message\":\"Invalid API key\"}}",
+        sanitizeErrorBody("{\"error\":{\"message\":\"Invalid API key\"}}", &buf),
+    );
+    // UTF-8 (Chinese error message from a CN provider) is printable.
+    try std.testing.expectEqualStrings("认证失败", sanitizeErrorBody("认证失败", &buf));
+    // Stray C0 controls inside otherwise-text bodies are dropped.
+    try std.testing.expectEqualStrings("error: ab", sanitizeErrorBody("error: a\x00\x01b", &buf));
+    // Mostly-control garbage is binary even without a gzip magic.
+    try std.testing.expect(std.mem.startsWith(u8, sanitizeErrorBody("\x00\x01\x02\x03", &buf), "<binary "));
+    // A gzip body (magic 1f 8b, mostly non-printable) is replaced.
+    const gz = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03" ++ "M" ++ "\x90" ++ "Nj" ++ "\x90" ++ "\x8e" ++ "Vm";
+    const out = sanitizeErrorBody(gz, &buf);
+    try std.testing.expect(std.mem.startsWith(u8, out, "<binary "));
+    try std.testing.expect(std.mem.endsWith(u8, out, " bytes>"));
+    // Empty stays empty (callers render the bare status then).
+    try std.testing.expectEqual(@as(usize, 0), sanitizeErrorBody("", &buf).len);
+}
+
+test "formatDetail drops control characters from binary error bodies" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("a b", formatDetail("a\x00\x1f b", &buf, 300));
 }

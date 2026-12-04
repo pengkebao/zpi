@@ -77,6 +77,17 @@ Windows：`zpi.exe` 在 conhost（需 VT 模式，程序自动开启）和 Windo
 
 首次在某个目录使用会提示信任确认（pi 同款 trust 机制）。
 
+### 第一次使用（没装过 pi）
+
+不需要任何初始化。zpi 启动时会自动创建 `~/.pi/agent/`，内置 23 个 provider / 693 个模型的目录，**只显示已配置凭据的 provider**（和 pi 一样）。
+
+- **已有 API key 环境变量**（`OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `DEEPSEEK_API_KEY` / `GEMINI_API_KEY` …）：直接可用，模型自动出现
+- **什么都没有**：TUI 照常启动，footer 显示 `unknown`；输入 `/login` 选 provider → 粘贴 key → 自动写入 `auth.json` 并切到该 provider 的默认模型，立刻可以对话
+- 自定义 / 兼容 OpenAI 的服务：写到 `~/.pi/agent/models.json`（格式见下文「配置」）
+- `-p` 等非交互模式在零模型时会给出上述指引并以 rc=1 退出，不会发出请求
+
+`--help` / `--version` 不依赖任何配置，在任何机器上都能运行。
+
 ### 命令行参数
 
 与 pi 同名同义：`-p/--print`、`-m/--model`、`--model-id`、`--provider`、`--api-key`、`--models`、`--mode text|json|rpc`、`--thinking`、`-c/--continue`、`-r/--resume`、`--session`、`--session-id`、`--session-dir`、`--fork`、`--name`、`--no-session`、`--list-sessions`、`--list-models`、`--cwd`、`--no-tui`、`-t/--tools`、`-xt/--exclude-tools`、`-nt/--no-tools`、`-nbt/--no-builtin-tools`、`-a/--approve`、`-na/--no-approve`、`--append-system-prompt`、`--system-prompt`、`@file` 附加文件、子命令 `zpi mcp …`。

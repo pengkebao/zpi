@@ -1211,6 +1211,17 @@ fn resolveValue(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, environ: 
 
 // ── Load ────────────────────────────────────────────────────────────
 
+/// Create the agent dir (`~/.pi/agent`) if it does not exist yet. pi does
+/// this on first launch (its first run also writes empty auth.json /
+/// models-store.json there); zpi only needs the directory so that
+/// settings.json, auth.json and sessions/ can be written later.
+/// Errors are swallowed: a read-only home still allows a running session,
+/// it just cannot persist anything.
+pub fn ensureAgentDir(io: std.Io, base_dir: []const u8) void {
+    if (base_dir.len == 0) return;
+    std.Io.Dir.cwd().createDirPath(io, base_dir) catch {};
+}
+
 /// Load config from the pi agent dir (PI_CODING_AGENT_DIR or ~/.pi/agent).
 /// Compute the base dir without loading models (for CLI subcommands like
 /// `mcp list` that don't need a model configured).
@@ -1546,10 +1557,10 @@ pub fn load(io: std.Io, alloc: std.mem.Allocator, environ: std.process.Environ) 
         }
     }
 
-    if (cfg.models.items.len == 0) {
-        std.debug.print("error: no models configured in {s} (models.json / auth.json)\n", .{cfg.base_dir});
-        return error.NoModels;
-    }
+    // Zero models is a valid state (pi: "No models available. Use /login …").
+    // The interactive TUI starts anyway so /login, /model and /settings are
+    // reachable; non-interactive modes check `models.items.len` and print
+    // the guidance themselves.
 
     // settings.json "modelThinkingLevels" keys are "provider/id" — they can
     // only be matched once the model list exists, so they are applied last.

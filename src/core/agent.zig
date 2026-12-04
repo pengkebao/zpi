@@ -994,6 +994,10 @@ pub const Session = struct {
     }
 
     pub fn runPrompt(self: *Session, prompt: []const u8) !void {
+        // pi agent-session.prompt(): `if (!this.model) throw
+        // formatNoModelSelectedMessage()`. An empty model id is zpi's
+        // "nothing selected" (fresh install, no provider configured yet).
+        if (self.model.id.len == 0) return error.NoModelSelected;
         clearAbort();
         // Events nobody took belong to an earlier turn.
         self.clearTurnEvents();

@@ -168,6 +168,12 @@ fn appendPart(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), label:
 fn rightSide(alloc: std.mem.Allocator, model: Model, with_provider: bool) ![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(alloc);
+    // No model selected (fresh install before /login): pi shows its
+    // UNKNOWN_PROVIDER constant here.
+    if (model.id.len == 0) {
+        try out.appendSlice(alloc, "unknown");
+        return out.toOwnedSlice(alloc);
+    }
     if (with_provider) {
         if (model.provider) |p| {
             try out.append(alloc, '(');
