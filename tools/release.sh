@@ -20,6 +20,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 
+# Capture the mode BEFORE the build loop: `set -- $entry` inside the loop
+# overwrites the positional parameters, so ${1} can't be consulted after it.
+MODE=${1:-}
 VERSION=${ZPI_VERSION:-0.1.0}
 VERSION=${VERSION#v}                       # tags carry the v, artifacts don't
 COMMIT=$(git rev-parse --short HEAD)
@@ -92,7 +95,7 @@ cat "$OUT/SHA256SUMS"
 
 echo
 echo "==> dist/latest → $VERSION"
-if [ "${1:-}" = "--github" ]; then
+publish_github() {
   [ -n "${GITHUB_TOKEN:-}" ] || { echo "!! GITHUB_TOKEN not set" >&2; exit 1; }
   REPO=${GITHUB_REPO:-pengkebao/zpi}
   TAG=v$VERSION
@@ -130,5 +133,17 @@ $notes")" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
       --data-binary @"$f" "$upload_url?name=$b" >/dev/null && echo "    uploaded $b"
   done
   echo "==> https://github.com/$REPO/releases/tag/$TAG"
-fi
+}
 echo "==> done: $OUT"
+
+if [ "$MODE" = "--publish-only" ]; then
+  [ -f "$OUT/SHA256SUMS" ] || { echo "!! dist/$VERSION missing — build first" >&2; exit 1; }
+  publish_github
+  exit 0
+fi
+if [ "$MODE" = "--github" ]; then
+  publish_github
+  exit 0
+fi
+exit 0
+
