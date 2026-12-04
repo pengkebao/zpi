@@ -22,6 +22,13 @@ pub const Size = struct {
     rows: u16 = 0,
 };
 
+/// Startup diagnostics: what enableVirtualTerminal actually did (a stats row
+/// wider than the terminal means the ambiguous widths were never measured).
+pub const VtState = enum { unknown, no_console, already_on, calibrated };
+pub var vt_state: VtState = .unknown;
+/// Calibration runs once per process (re-entries keep the measurements).
+var vt_calibrated: bool = false;
+
 const Windows = struct {
     const windows = std.os.windows;
 
@@ -132,10 +139,32 @@ const Windows = struct {
         _ = SetConsoleCP(CP_UTF8);
         const h = GetStdHandle(STD_OUTPUT_HANDLE);
         var mode: u32 = 0;
-        if (GetConsoleMode(h, &mode) == 0) return;
-        if (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0) return;
-        _ = SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
-        calibrateAmbiguous(h);
+        if (GetConsoleMode(h, &mode) == 0) {
+            vt_state = .no_console;
+            return;
+        }
+        if (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING == 0) {
+            _ = SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        }
+        // ALWAYS calibrate on the first pass — the old "VT already on →
+        // return" shortcut skipped it whenever something else had enabled
+        // VT first, and something DOES: the MCP background connect spawns
+        // child processes before the TUI sets up, and they turn VT on for
+        // the shared console. Calibration then never ran, the ambiguous
+        // glyphs (↑ ↓ · ■ …) stayed at the Unicode default of 1 cell while
+        // conhost's CJK font draws them 2 cells wide, and every row carrying
+        // them (the stats line's ↑↓, the scrolled border's "↑ N more")
+        // overflowed the width, autowrapped and shifted the frame — the
+        // "stats line becomes two rows / input box squeezed / spinner
+        // jitters" reports on classic conhost. Re-entries (Ctrl+G external
+        // editor, mode switches) keep the first measurement.
+        if (!vt_calibrated) {
+            calibrateAmbiguous(h);
+            vt_calibrated = true;
+            vt_state = .calibrated;
+        } else if (vt_state == .unknown) {
+            vt_state = .already_on;
+        }
     }
 
     /// Measure how THIS console's font renders the ambiguous-width glyph

@@ -611,6 +611,13 @@ pub const TUI = struct {
     /// The bytes of the most recent frame write (tests assert on the tail
     /// clears; production ignores it). Guarded by render_mutex.
     last_frame_bytes: []const u8 = &[_]u8{},
+    /// One-shot: the ZPI_DEBUG_DUMP size header has been written.
+    dump_size_done: bool = false,
+    /// ZPI_DEBUG_DUMP target (dupe'd once on the first frame; null = off).
+    /// envGet returns a scratch buffer that later reads overwrite, so the
+    /// path is copied before anything else touches envGet.
+    dump_path: ?[]u8 = null,
+    dump_checked: bool = false,
 
     /// Guards ONLY the streaming buffers (stream_text/stream_thinking): the
     /// network thread takes it per SSE delta, and must never queue behind a
@@ -8138,6 +8145,33 @@ pub const TUI = struct {
         if (self.last_frame_bytes.len > 0) self.alloc.free(self.last_frame_bytes);
         self.last_frame_bytes = self.alloc.dupe(u8, out.items) catch return;
         self.writeRaw(out.items);
+        self.debugDumpFrame(out.items);
+    }
+
+    /// ZPI_DEBUG_DUMP=<path>: append every frame's raw bytes with a
+    /// separator (diagnosing conhost layout drift — what the terminal
+    /// ACTUALLY received, verbatim).
+    fn debugDumpFrame(self: *TUI, bytes: []const u8) void {
+        if (!self.dump_checked) {
+            self.dump_checked = true;
+            if (self.envGet("ZPI_DEBUG_DUMP")) |p| self.dump_path = self.alloc.dupe(u8, p) catch null;
+        }
+        const path = self.dump_path orelse return;
+        var f = std.Io.Dir.openFileAbsolute(self.io, path, .{ .mode = .read_write }) catch
+            std.Io.Dir.createFileAbsolute(self.io, path, .{}) catch return;
+        defer f.close(self.io);
+        var hdr: [128]u8 = undefined;
+        var hlen: usize = 0;
+        if (!self.dump_size_done) {
+            self.dump_size_done = true;
+            const s = std.fmt.bufPrint(&hdr, "\n== tui {d}x{d} transcript_h={d} vt={s} ambig a{d} m{d} b{d} x{d} k{d} s{d} ==\n", .{ self.width, self.height, self.transcript_h, @tagName(terminal.vt_state), wmod.ambig_arrows, wmod.ambig_misc, wmod.ambig_bullet, wmod.ambig_box, wmod.ambig_block, wmod.ambig_shape }) catch "";
+            hlen = s.len;
+        }
+        const end: u64 = if (f.stat(self.io)) |st| st.size else |_| 0;
+        if (hlen > 0) _ = std.Io.File.writePositionalAll(f, self.io, hdr[0..hlen], end) catch {};
+        const after: u64 = end + hlen;
+        _ = std.Io.File.writePositionalAll(f, self.io, "\n--------\n", after) catch {};
+        _ = std.Io.File.writePositionalAll(f, self.io, bytes, after + 11) catch {};
     }
 
     /// Render the in-flight streaming content (thinking + partial text) as

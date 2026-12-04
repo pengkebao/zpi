@@ -106,12 +106,16 @@ fn windowsEnvGet(environ: std.process.Environ, name: []const u8) ?[]const u8 {
     // 0.17 has no thread_local; a single process-wide scratch buffer is fine
     // (env reads are sequential; a second envGet on the same thread
     // invalidates the first — call sites dup when the value outlives the
-    // current statement).
-    var buf: [2048]u8 = undefined;
-    if (val.len > buf.len) return null;
-    @memcpy(buf[0..val.len], val);
-    return buf[0..val.len];
+    // current statement). It MUST be module-scope: a function-local buffer
+    // returns a slice of dead stack (every caller that survives one call
+    // between envGet and use read garbage — the ZPI_DEBUG_DUMP path never
+    // fired because of exactly that).
+    if (val.len > env_scratch.len) return null;
+    @memcpy(env_scratch[0..val.len], val);
+    return env_scratch[0..val.len];
 }
+
+var env_scratch: [2048]u8 = undefined;
 
 // ---------------------------------------------------------------------------
 // Current working directory
