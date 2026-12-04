@@ -61,8 +61,22 @@ zpi 把 pi 的完整交互体验 —— 流式 Markdown、差分渲染 TUI、MCP
 
 ## 快速开始
 
+**安装（推荐）**——预编译二进制，校验 SHA256，装到 `~/.local/bin`：
+
 ```bash
-# 构建（Zig 0.17.0）
+curl -fsSL https://zpi.yumakeji.cn/install.sh | sh        # macOS / Linux
+```
+
+```powershell
+irm https://zpi.yumakeji.cn/install.ps1 | iex              # Windows PowerShell
+```
+
+主源 `zpi.yumakeji.cn`，不可达时自动切 GitHub Releases 镜像。手动下载与校验和见 [zpi.yumakeji.cn](https://zpi.yumakeji.cn/)。环境变量：`ZPI_VERSION=0.1.0` 指定版本、`ZPI_VARIANT=musl` 用 Linux musl 版、`ZPI_INSTALL_DIR=…` 改安装目录。
+
+**从源码构建**（Zig 0.17.0，无其它依赖）：
+
+```bash
+git clone https://github.com/pengkebao/zpi && cd zpi
 zig build                                        # macOS / Linux（默认 ReleaseFast）
 zig build -Dtarget=x86_64-windows-gnu            # 交叉编译 → zig-out/bin/zpi.exe
 
@@ -245,6 +259,10 @@ zig run -lc bench_markdown.zig   # markdown 渲染器微基准
 - [x] `/settings` 33 项全部接线 + 持久化（pi 1.7.0）
 - [ ] 会话分享（`/share` → Radius / GitHub Gist）
 - [ ] Mermaid → Unicode 图渲染、prompt cache 预热（设置项已就位）
+
+## 发布
+
+`tools/release.sh` 一键构建 9 个目标（macOS arm64/x64、Linux x64/arm64 各 glibc 静态 + musl、Windows x64/x86/arm64），`-Dstrip=true` 后每个 3–4 MB，产出 `dist/<version>/` + `SHA256SUMS` + `version.txt`；`--github` 同时发布到 GitHub Releases（需 `GITHUB_TOKEN`）。`deploy/deploy.sh --dl` rsync 到服务器并原子切换 `dl/latest`。版本号通过 `-Dversion=` 注入，`zpi --version` 输出 `zpi v0.1.0 (commit, date)`。
 
 ## License
 

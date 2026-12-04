@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zpi — pi coding agent 的 Zig 实现</title>
+<meta name="description" content="zpi 是 pi coding agent 的行为级重实现：单二进制、零依赖、和 pi 共用配置与会话。macOS / Linux / Windows。">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0f1113">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%230f1113'/%3E%3Ctext x='16' y='23' font-family='monospace' font-size='20' fill='%23a798d7' text-anchor='middle'%3Ez%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="top">
+  <a class="brand" href="#"><span class="brand-logo" aria-hidden="true">▀▀█</span><span>zpi</span></a>
+  <nav>
+    <a href="#install">安装</a>
+    <a href="#why">为什么</a>
+    <a href="#features">特性</a>
+    <a href="#pi">与 pi</a>
+    <a href="https://github.com/pengkebao/zpi">GitHub</a>
+  </nav>
+</header>
+
+<main>
+
+<section class="hero">
+  <h1>终端里的编码智能体，<br>一个文件，零依赖。</h1>
+  <p class="lede">zpi 是 <a href="https://pi.dev">pi coding agent</a> 的 Zig 重实现。和 pi 共用配置、会话、快捷键与扩展——换一个可执行文件，其余不变。</p>
+
+  <div class="install-cmd" x-data>
+    <code>curl -fsSL https://zpi.yumakeji.cn/install.sh | sh</code>
+    <button class="copy" data-copy="curl -fsSL https://zpi.yumakeji.cn/install.sh | sh" aria-label="复制安装命令">复制</button>
+  </div>
+  <p class="install-alt"><span>Windows PowerShell：</span><code>irm https://zpi.yumakeji.cn/install.ps1 | iex</code>
+    <button class="copy copy-inline" data-copy="irm https://zpi.yumakeji.cn/install.ps1 | iex">复制</button>
+    <span class="sep">·</span><a href="#download">手动下载</a></p>
+
+  <div class="term" id="demo" aria-label="zpi 会话演示">
+    <div class="term-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="term-title">zpi — ~/Projects/rpi-zig</span></div>
+    <pre class="term-body" id="demo-body"></pre>
+    <noscript><pre class="term-body">▀▀█  v0.1.0
+Press ctrl+o to show full startup help and loaded resources.
+
+  看看这个项目有几个 .zig 文件，一句话总结
+
+ $ find . -name '*.zig' -not -path './.zig-cache/*' | wc -l
+ 75
+ Took 0.0s
+ 这个仓库有 75 个 .zig 文件，是一个纯 Zig 实现的终端编程智能体……
+~/Projects/rpi-zig (main)
+(GLM) glm-5.3-flash • thinking off</pre></noscript>
+  </div>
+</section>
+
+<section id="why" class="section">
+  <h2>为什么是 Zig</h2>
+  <div class="why-grid">
+    <div>
+      <h3>单二进制</h3>
+      <p>3–4 MB，不链接运行时，不下载 node_modules。拷到服务器、容器、树莓派上都能直接跑——Linux 静态版在 Alpine 上验证过。</p>
+    </div>
+    <div>
+      <h3>启动即用</h3>
+      <p>没有 JIT 预热、没有插件加载。打开终端到出现输入框，是毫秒之间的事。</p>
+    </div>
+    <div>
+      <h3>和 pi 一模一样</h3>
+      <p>读同一个 <code>~/.pi/agent/</code>：模型配置、API key、会话记录、主题、skills、MCP 服务器全部共用。pi 和 zpi 可以在同一台机器上交替使用。</p>
+    </div>
+  </div>
+  <p class="why-note">不是为了替代 pi，是为了给你多一个选择：当你不想装 Node，或者想要一个能塞进 Docker 镜像的 agent，zpi 在那里。</p>
+</section>
+
+<section id="features" class="section">
+  <h2>能做什么</h2>
+  <div class="feat-grid">
+    <div class="feat">
+      <h3>读、写、改、搜</h3>
+      <p><code>read</code> <code>write</code> <code>edit</code>（diff 预览）<code>grep</code> <code>ls</code> <code>find</code> <code>bash</code>——原生命令不 shell 出去，进程树级 kill，中断不留孤儿。</p>
+    </div>
+    <div class="feat">
+      <h3>任意 provider</h3>
+      <p>OpenAI 兼容 / Anthropic / OpenAI Responses / Google 四种线路协议，内置 23 个 provider 目录。<code>/login</code> 粘贴 key 即可用。</p>
+    </div>
+    <div class="feat">
+      <h3>图片输入</h3>
+      <p>ctrl+v 粘贴截图、<code>@file</code> 附件。纯 Zig 实现 PNG/JPEG 解码与重编码，自动缩到 2000px 内，Kitty 终端还能内联显示。</p>
+    </div>
+    <div class="feat">
+      <h3>运行中可干预</h3>
+      <p>流式期间 Enter 排入 steering，alt+Enter 排入 follow-up，ESC 中断。编辑器、补全菜单、<code>/model</code> 切换在回合进行中都照常响应。</p>
+    </div>
+    <div class="feat">
+      <h3>会话与恢复</h3>
+      <p>jsonl 持久化（pi 同格式），<code>-c</code> 继续上次会话。上下文压缩、成本与缓存命中率实时显示，网络断开自动重试。</p>
+    </div>
+    <div class="feat">
+      <h3>扩展生态</h3>
+      <p>MCP 客户端（stdio + HTTP + OAuth）、pi 同款 Skills 与 SKILL.md、提示模板、hooks.json 事件钩子。</p>
+    </div>
+  </div>
+</section>
+
+<section id="pi" class="section">
+  <h2>与 pi 的兼容性</h2>
+  <p>zpi 以 pi 1.7.0 为基准做行为级对齐——不是“兼容”，是“一样”。下表是实测结果。</p>
+  <table class="compat">
+    <thead><tr><th>层面</th><th>状态</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>配置目录</td><td class="ok">共用</td><td><code>~/.pi/agent/</code>：models.json、auth.json、settings.json、skills、themes、sessions</td></tr>
+      <tr><td>命令行参数</td><td class="ok">一致</td><td><code>-p</code> <code>-c</code> <code>-r</code> <code>-m</code> <code>--thinking</code> <code>--mode json|rpc</code> <code>--no-tools</code> …</td></tr>
+      <tr><td>斜杠命令</td><td class="ok">一致</td><td><code>/login</code> <code>/model</code> <code>/compact</code> <code>/resume</code> <code>/fork</code> <code>/export</code> <code>/settings</code> <code>/themes</code> …</td></tr>
+      <tr><td>快捷键</td><td class="ok">一致</td><td>ctrl+c / ctrl+d / esc / alt+enter / ctrl+o / ctrl+v …</td></tr>
+      <tr><td>会话格式</td><td class="ok">共用</td><td>jsonl，pi 能读 zpi 的会话，zpi 能读 pi 的</td></tr>
+      <tr><td>主题 / Skills</td><td class="ok">共用</td><td>同一套 JSON 主题引擎、同一套 SKILL.md 发现机制</td></tr>
+      <tr><td>packages 扩展</td><td class="no">未实现</td><td>pi 的 <code>pi install</code> 包管理器；zpi 不加载第三方扩展包</td></tr>
+      <tr><td>/share</td><td class="no">未实现</td><td>分享链接后端未做，<code>/export</code> 可用</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="install" class="section">
+  <h2>安装</h2>
+  <div class="install-grid">
+    <div>
+      <h3>macOS / Linux</h3>
+      <div class="install-cmd"><code>curl -fsSL https://zpi.yumakeji.cn/install.sh | sh</code><button class="copy" data-copy="curl -fsSL https://zpi.yumakeji.cn/install.sh | sh">复制</button></div>
+      <p>装到 <code>~/.local/bin/zpi</code>，校验 SHA256，不改你的 shell 配置文件。</p>
+    </div>
+    <div>
+      <h3>Windows</h3>
+      <div class="install-cmd"><code>irm https://zpi.yumakeji.cn/install.ps1 | iex</code><button class="copy" data-copy="irm https://zpi.yumakeji.cn/install.ps1 | iex">复制</button></div>
+      <p>装到 <code>%LOCALAPPDATA%\zpi\</code>，加入用户 PATH。conhost 和 Windows Terminal 都能跑。</p>
+    </div>
+  </div>
+
+  <h3 id="download">手动下载</h3>
+  <table class="dl" id="dl-table">
+    <thead><tr><th>平台</th><th>文件</th><th class="num">大小</th><th></th></tr></thead>
+    <tbody>
+      <tr><td>macOS Apple Silicon</td><td><a href="dl/latest/zpi-macos-arm64">zpi-macos-arm64</a></td><td class="num">3.2 MB</td><td><a href="dl/latest/zpi-macos-arm64">下载</a></td></tr>
+      <tr><td>macOS Intel</td><td><a href="dl/latest/zpi-macos-x64">zpi-macos-x64</a></td><td class="num">3.5 MB</td><td><a href="dl/latest/zpi-macos-x64">下载</a></td></tr>
+      <tr><td>Linux x64</td><td><a href="dl/latest/zpi-linux-x64">zpi-linux-x64</a></td><td class="num">3.8 MB</td><td><a href="dl/latest/zpi-linux-x64">下载</a></td></tr>
+      <tr><td>Linux arm64</td><td><a href="dl/latest/zpi-linux-arm64">zpi-linux-arm64</a></td><td class="num">3.8 MB</td><td><a href="dl/latest/zpi-linux-arm64">下载</a></td></tr>
+      <tr><td>Linux x64 (musl)</td><td><a href="dl/latest/zpi-linux-x64-musl">zpi-linux-x64-musl</a></td><td class="num">3.7 MB</td><td><a href="dl/latest/zpi-linux-x64-musl">下载</a></td></tr>
+      <tr><td>Linux arm64 (musl)</td><td><a href="dl/latest/zpi-linux-arm64-musl">zpi-linux-arm64-musl</a></td><td class="num">3.8 MB</td><td><a href="dl/latest/zpi-linux-arm64-musl">下载</a></td></tr>
+      <tr><td>Windows x64</td><td><a href="dl/latest/zpi-windows-x64.exe">zpi-windows-x64.exe</a></td><td class="num">4.1 MB</td><td><a href="dl/latest/zpi-windows-x64.exe">下载</a></td></tr>
+      <tr><td>Windows arm64</td><td><a href="dl/latest/zpi-windows-arm64.exe">zpi-windows-arm64.exe</a></td><td class="num">4.0 MB</td><td><a href="dl/latest/zpi-windows-arm64.exe">下载</a></td></tr>
+      <tr><td>Windows x86</td><td><a href="dl/latest/zpi-windows-x86.exe">zpi-windows-x86.exe</a></td><td class="num">3.9 MB</td><td><a href="dl/latest/zpi-windows-x86.exe">下载</a></td></tr>
+    </tbody>
+  </table>
+  <p class="dl-note">校验和：<a href="dl/latest/SHA256SUMS">SHA256SUMS</a>　·　当前版本 <span id="ver">—</span>　·　镜像：<a href="https://github.com/pengkebao/zpi/releases">GitHub Releases</a></p>
+
+  <h3>从源码构建</h3>
+  <div class="install-cmd wide"><code>git clone https://github.com/pengkebao/zpi &amp;&amp; cd zpi &amp;&amp; zig build &amp;&amp; ./zig-out/bin/zpi</code><button class="copy" data-copy="git clone https://github.com/pengkebao/zpi &amp;&amp; cd zpi &amp;&amp; zig build &amp;&amp; ./zig-out/bin/zpi">复制</button></div>
+  <p>需要 <a href="https://ziglang.org/download/">Zig 0.17.0</a>。没有其它构建依赖。</p>
+</section>
+
+<section class="section" id="start">
+  <h2>第一次使用</h2>
+  <ol class="steps">
+    <li><code>zpi</code>——启动时自动创建 <code>~/.pi/agent/</code>，环境里已有 <code>OPENAI_API_KEY</code> / <code>ANTHROPIC_API_KEY</code> / <code>DEEPSEEK_API_KEY</code> 等的话，模型已经就位。</li>
+    <li>没有 key 也能进界面。输入 <code>/login</code>，选 provider，粘贴 key——自动保存并切到默认模型。</li>
+    <li>直接说话。<code>/help</code> 看全部命令，<code>/model</code> 换模型，<code>ctrl+o</code> 看启动详情。</li>
+  </ol>
+</section>
+
+<section class="section docs">
+  <h2>文档</h2>
+  <ul>
+    <li><a href="https://github.com/pengkebao/zpi/blob/main/README.md">README</a>——完整特性、配置、快捷键、斜杠命令、架构</li>
+    <li><a href="https://github.com/pengkebao/zpi/blob/main/PLAN.md">PLAN.md</a>——与 pi 逐项对齐的实现状态和设计决策</li>
+    <li><a href="https://pi.dev">pi 文档</a>——配置格式、skills、主题、扩展机制（zpi 共用同一套）</li>
+  </ul>
+</section>
+
+</main>
+
+<footer>
+  <p>zpi 以 <a href="https://github.com/pengkebao/zpi/blob/main/LICENSE">MIT</a> 发布。基于 <a href="https://pi.dev">pi</a> 的设计，与 pi 共用配置格式。</p>
+  <p><a href="https://github.com/pengkebao/zpi">GitHub</a> · <a href="http://git.yumakeji.cn/pengkebao/zpi">GitLab</a> · <a href="https://zpi.yumakeji.cn/dl/latest/SHA256SUMS">SHA256SUMS</a></p>
+</footer>
+
+<script src="main.js"></script>
+</body>
+</html>

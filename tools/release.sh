@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Build every shipped target, write the download tree, optionally publish.
+#
+#   tools/release.sh                 build → dist/ (no publish)
+#   tools/release.sh --github        build → dist/, then upload to a GitHub
+#                                   Release (needs GITHUB_TOKEN; tag = the
+#                                   version, created if missing)
+#
+# Output tree (what install.sh expects, mirrored 1:1 under zpi.yumakeji.cn/dl/):
+#
+#   dist/<version>/zpi-<platform>[.exe]
+#   dist/<version>/SHA256SUMS
+#   dist/<version>/version.txt          "<version> <commit> <date>"
+#   dist/latest -> <version>            (symlink; deploy.sh resolves it)
+#
+# Platform names are the install.sh contract — do not rename without
+# updating install.sh, install.ps1 and the website's download table.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+ROOT=$PWD
+
+VERSION=${ZPI_VERSION:-0.1.0}
+VERSION=${VERSION#v}                       # tags carry the v, artifacts don't
+COMMIT=$(git rev-parse --short HEAD)
+DATE=$(date +%F)
+JOBS=${JOBS:-4}
+
+# target zig-triple → artifact platform name
+# Linux: static glibc by default (runs on any distro incl. Alpine via its
+# glibc-compat, verified in Docker); musl variant for purists / tiny images.
+# Windows x86 is kept for 32-bit hosts; arm64 Windows is in the matrix
+# because the cross-compile is cheap and the result is identical code.
+TARGETS=(
+  "aarch64-macos            macos-arm64"
+  "x86_64-macos             macos-x64"
+  "x86_64-linux-gnu         linux-x64"
+  "aarch64-linux-gnu        linux-arm64"
+  "x86_64-linux-musl        linux-x64-musl"
+  "aarch64-linux-musl       linux-arm64-musl"
+  "x86_64-windows-gnu       windows-x64"
+  "x86-windows-gnu          windows-x86"
+  "aarch64-windows-gnu      windows-arm64"
+)
+# Extra zig build flags per target (libc choice for Linux).
+flags_for() {
+  case "$1" in
+    *-linux-gnu)   echo "-Dtarget=$1 -Dcpu=baseline" ;;
+    *-linux-musl)  echo "-Dtarget=$1 -Dcpu=baseline" ;;
+    *-macos)       echo "-Dtarget=$1" ;;
+    *-windows-*)   echo "-Dtarget=$1" ;;
+  esac
+}
+
+DIST=$ROOT/dist
+OUT=$DIST/$VERSION
+rm -rf "$OUT"; mkdir -p "$OUT"
+
+echo "==> zpi $VERSION  ($COMMIT, $DATE)"
+fail=0
+for entry in "${TARGETS[@]}"; do
+  set -- $entry
+  triple=$1; platform=$2
+  printf '    %-18s ' "$platform"
+  if ! zig build $(flags_for "$triple") -Dstrip=true \
+        -Dversion="$VERSION" -Dcommit="$COMMIT" -Dbuild-date="$DATE" \
+        --prefix "$DIST/.build/$platform" >/tmp/zpi_build_$platform.log 2>&1; then
+    echo "FAIL (see /tmp/zpi_build_$platform.log)"; tail -5 "/tmp/zpi_build_$platform.log" | sed 's/^/        /'
+    fail=1; continue
+  fi
+  bin=$DIST/.build/$platform/bin/zpi
+  name=zpi-$platform
+  case "$platform" in windows-*) bin=$bin.exe; name=$name.exe ;; esac
+  mv "$bin" "$OUT/$name"
+  printf '%s\n' "$(du -h "$OUT/$name" | cut -f1)"
+done
+rm -rf "$DIST/.build"
+[ $fail -eq 0 ] || { echo "!! some targets failed — dist/ is incomplete"; exit 1; }
+
+# macOS: ad-hoc codesign (Gatekeeper on arm64 refuses unsigned binaries).
+# Done here so the downloaded file is already signed; install.sh re-signs
+# after download anyway because the signature can be invalidated by the
+# download path's quarantine attribute — belt and braces.
+if command -v codesign >/dev/null; then
+  for f in "$OUT"/zpi-macos-*; do codesign -f -s - "$f" >/dev/null 2>&1 || true; done
+fi
+
+(cd "$OUT" && shasum -a 256 zpi-* > SHA256SUMS)
+printf '%s %s %s\n' "$VERSION" "$COMMIT" "$DATE" > "$OUT/version.txt"
+ln -sfn "$VERSION" "$DIST/latest"            # relative symlink → works after rsync
+cat "$OUT/SHA256SUMS"
+
+echo
+echo "==> dist/latest → $VERSION"
+if [ "${1:-}" = "--github" ]; then
+  [ -n "${GITHUB_TOKEN:-}" ] || { echo "!! GITHUB_TOKEN not set" >&2; exit 1; }
+  REPO=${GITHUB_REPO:-pengkebao/zpi}
+  TAG=v$VERSION
+  echo "==> publishing to github.com/$REPO release $TAG"
+  # Create the tag at HEAD (idempotent-ish: fail loudly if it exists elsewhere).
+  if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+    echo "    tag $TAG already exists at $(git rev-parse --short "$TAG")"
+  else
+    git tag -a "$TAG" -m "zpi $TAG" && git push origin "$TAG"
+  fi
+  # Release notes: subject lines since the previous tag, capped.
+  prev=$(git describe --tags --abbrev=0 "$TAG^" 2>/dev/null || true)
+  if [ -n "$prev" ]; then
+    notes=$(git log --no-merges --format='- %s' "$prev..$TAG")
+  else
+    notes=$(git log --no-merges --format='- %s' "$TAG" | head -40)
+  fi
+  api=https://api.github.com/repos/$REPO
+  auth="Authorization: Bearer $GITHUB_TOKEN"
+  # Release id (create if missing).
+  rid=$(curl -fsS -H "$auth" "$api/releases/tags/$TAG" 2>/dev/null | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])' 2>/dev/null || true)
+  if [ -z "$rid" ]; then
+    rid=$(curl -fsS -H "$auth" -X POST "$api/releases" \
+      -d "$(python3 -c 'import json,sys;print(json.dumps({"tag_name":sys.argv[1],"name":"zpi "+sys.argv[1],"body":sys.argv[2],"draft":False,"prerelease":False}))' "$TAG" "## Changes since ${prev:-initial}
+
+$notes")" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+  fi
+  # Upload every artifact; replace same-named assets on re-run.
+  for f in "$OUT"/zpi-* "$OUT"/SHA256SUMS "$OUT"/version.txt; do
+    b=$(basename "$f")
+    aid=$(curl -fsS -H "$auth" "$api/releases/$rid/assets" | python3 -c 'import sys,json;print(next((a["id"] for a in json.load(sys.stdin) if a["name"]==sys.argv[1]),""))' "$b")
+    [ -n "$aid" ] && curl -fsS -H "$auth" -X DELETE "$api/releases/assets/$aid" >/dev/null
+    upload_url=$(curl -fsS -H "$auth" "$api/releases/$rid" | python3 -c 'import sys,json;print(json.load(sys.stdin)["upload_url"].split("{")[0])')
+    curl -fsS -H "$auth" -H "Content-Type: application/octet-stream" \
+      --data-binary @"$f" "$upload_url?name=$b" >/dev/null && echo "    uploaded $b"
+  done
+  echo "==> https://github.com/$REPO/releases/tag/$TAG"
+fi
+echo "==> done: $OUT"

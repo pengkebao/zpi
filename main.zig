@@ -3,6 +3,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+/// version / commit / build_date, injected by build.zig (-Dversion=…).
+pub const build_info = @import("build_info");
 const platform = @import("src/platform.zig");
 const config = @import("src/core/config.zig");
 const agent = @import("src/core/agent.zig");
@@ -586,6 +588,18 @@ const HooksListener = struct {
 
 /// `zpi --help` / `-h`. Mirrors pi's flag set; printed before any config
 /// load so it works on an unconfigured machine.
+/// "zpi v0.1.0 (abc1234, 2026-12-04)". Dev builds say (dev).
+pub fn printVersion() void {
+    const bi = build_info;
+    if (bi.build_date.len > 0 and !std.mem.eql(u8, bi.commit, "dev")) {
+        std.debug.print("zpi v{s} ({s}, {s})\n", .{ bi.version, bi.commit, bi.build_date });
+    } else if (!std.mem.eql(u8, bi.commit, "dev")) {
+        std.debug.print("zpi v{s} ({s})\n", .{ bi.version, bi.commit });
+    } else {
+        std.debug.print("zpi v{s} (dev)\n", .{bi.version});
+    }
+}
+
 fn printUsage() void {
     std.debug.print(
         \\zpi — pi coding agent, in Zig (https://pi.dev)
@@ -822,7 +836,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--verbose")) {
             verbose_flag = true;
         } else if (std.mem.eql(u8, arg, "--version")) {
-            std.debug.print("zpi v0.1.0\n", .{});
+            printVersion();
             return;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             printUsage();
@@ -1105,10 +1119,11 @@ pub fn main(init: std.process.Init) !void {
     if (cfg.models.items.len == 0 and print_mode and !list_models) {
         std.debug.print(
             "No models available. Log in to a provider with `zpi` then /login <provider>,\n" ++
-                "or add a provider to {s}/models.json. See https://pi.dev/providers\\n",
+                "or add a provider to {s}/models.json. See https://pi.dev/providers\n",
             .{cfg.base_dir},
         );
-        return error.NoModels;
+        // Guidance already printed — exit 1 without a second "error:" line.
+        std.process.exit(1);
     }
 
     // Select model: -m/--model-id > settings.json default > first
@@ -1454,7 +1469,7 @@ pub fn main(init: std.process.Init) !void {
                     "or add a provider to {s}/models.json. See https://pi.dev/providers\n",
                 .{cfg.base_dir},
             );
-            return error.NoModels;
+            std.process.exit(1);
         }
         const is_tty = stdin_file.isTty(io) catch false;
         // RPC mode owns stdin (the JSONL command stream); never pre-read it.

@@ -16,3 +16,4 @@ main
 test_read
 test_repl
 t_esc_tmp
+dist/
