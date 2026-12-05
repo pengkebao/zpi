@@ -21,6 +21,7 @@ const tui = @import("src/ui/tui.zig");
 const rpcmod = @import("src/core/rpc.zig");
 const terminal_probe = @import("src/ui/terminal_probe.zig");
 const gui_server = @import("src/gui/server.zig");
+const gui_approval = @import("src/gui/approval.zig");
 const gui_browser = @import("src/gui/browser.zig");
 const terminal = @import("src/ui/terminal.zig");
 const ss = @import("src/core/session_store.zig");
@@ -641,6 +642,20 @@ fn runGui(
     session.json_sink = server.hubSink();
     rpc.out_sink = server.hubSink();
 
+    // Approval mode: a blocking pre_tool_call listener on the shared event
+    // bus (hooks.json is the other listener). Off by default; the browser
+    // turns it on with set_approval. Pending calls pause the tool's worker
+    // thread until /api/approve decides.
+    const gate = alloc.create(gui_approval.Gate) catch {
+        std.debug.print("zpi gui: out of memory\n", .{});
+        std.process.exit(1);
+    };
+    gate.* = gui_approval.Gate.init(alloc, io);
+    gate.notify = gui_server.notifyViaHub;
+    gate.notify_ctx = &server;
+    if (events.getGlobal()) |bus| bus.add(gate.listener()) catch {};
+    server.approval = gate;
+
     server.listen() catch |e| {
         if (opts.port != 0) {
             std.debug.print("zpi gui: cannot listen on {s}:{d} ({s}); try --port 0\n", .{ opts.host, opts.port, @errorName(e) });
@@ -885,12 +900,19 @@ pub fn main(init: std.process.Init) !void {
 
     var argv = std.array_list.Managed([]const u8).init(alloc);
     var prompt_from_argv: ?usize = null; // positional prompt owns this slot
+    // `zpi gui` may rewrite argv (see below); the original list is then
+    // freed through `gui_original` and the new list owns dup'd copies.
+    var gui_original: ?std.array_list.Managed([]const u8) = null;
     defer {
         for (argv.items, 0..) |arg, slot| {
             if (prompt_from_argv == slot) continue; // ownership moved to `prompt`
             alloc.free(arg);
         }
         argv.deinit();
+        if (gui_original) |*g| {
+            for (g.items) |arg| alloc.free(arg);
+            g.deinit();
+        }
     }
     var arg_it = try init.minimal.args.iterateAllocator(alloc);
     while (arg_it.next()) |arg| {
@@ -1089,6 +1111,11 @@ pub fn main(init: std.process.Init) !void {
     var gui_no_browser = false;
     if (argv.items.len >= 2 and std.mem.eql(u8, argv.items[1], "gui")) {
         mode_gui = true;
+        // Consume only the GUI's own flags; everything else (-m, --provider,
+        // --thinking, --no-mcp, …) stays in argv for the main parser, so
+        // `zpi gui -m GLM/x --thinking off` works exactly like the TUI.
+        var rest = std.array_list.Managed([]const u8).init(alloc);
+        try rest.append(alloc.dupe(u8, argv.items[0]) catch argv.items[0]);
         var gi: usize = 2;
         while (gi < argv.items.len) : (gi += 1) {
             const a = argv.items[gi];
@@ -1106,15 +1133,17 @@ pub fn main(init: std.process.Init) !void {
             } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
                 printUsage();
                 return;
+            } else if (std.mem.eql(u8, a, "gui")) {
+                // `zpi gui gui` is just a doubled subcommand; ignore.
             } else {
-                std.debug.print("zpi gui: unknown option \"{s}\"\n\n", .{a});
-                printUsage();
-                std.process.exit(2);
+                try rest.append(alloc.dupe(u8, a) catch a);
             }
         }
-        // Keep only argv[0]; free the rest is handled by the defer (slots
-        // are all owned), so just truncate the list.
-        argv.shrinkRetainingCapacity(1);
+        // Swap: argv now holds [prog, …rest] with its own copies; the
+        // original list (including the consumed --port/--host values) is
+        // freed by the defer.
+        gui_original = argv;
+        argv = rest;
     }
     // `zpi doctor [--json]`: terminal capability report (issue #1). Runs
     // before any config/model work so it is useful on a broken setup.

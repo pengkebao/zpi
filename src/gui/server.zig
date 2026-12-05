@@ -25,6 +25,7 @@ const agent = @import("../core/agent.zig");
 const config = @import("../core/config.zig");
 const browser = @import("browser.zig");
 const auth = @import("auth.zig");
+const approval = @import("approval.zig");
 
 /// Build identity for /api/health. main.zig copies these from the
 /// build_info options module at startup (tests leave the defaults).
@@ -62,6 +63,13 @@ pub fn assets_body(i: usize) []const u8 {
     return assets[i].body;
 }
 
+/// Gate → hub adapter (matches `Gate.notify`'s signature): `ctx` is the
+/// `*GuiServer`; the line is broadcast to every SSE subscriber.
+pub fn notifyViaHub(ctx: ?*anyopaque, line: []const u8) void {
+    const self: *GuiServer = @alignCast(@ptrCast(ctx.?));
+    self.hub.publish(self.io, line);
+}
+
 const common_headers = [_]std.http.Header{
     .{ .name = "cache-control", .value = "no-store" },
     .{ .name = "x-content-type-options", .value = "nosniff" },
@@ -74,6 +82,9 @@ pub const GuiServer = struct {
     hub: sse.SseHub,
     /// Null in tests of the HTTP surface alone; `zpi gui` always sets it.
     rpc: ?*rpcmod.Rpc = null,
+    /// Approval gate; the server routes POST /api/approve to it. Null = no
+    /// approval mode (the endpoint answers 404).
+    approval: ?*approval.Gate = null,
     listener: std.Io.net.Server = undefined,
     bound_port: u16 = 0,
     token_buf: [32]u8 = undefined,
@@ -290,6 +301,14 @@ pub const GuiServer = struct {
             return false; // stream consumed
         }
 
+        if (std.mem.eql(u8, target, "/api/approve")) {
+            if (method != .POST) {
+                try req.respond("{\"error\":\"method_not_allowed\"}", .{ .status = .method_not_allowed, .extra_headers = &common_headers });
+                return true;
+            }
+            return self.serveApprove(req);
+        }
+
         if (std.mem.eql(u8, target, "/api/rpc")) {
             if (method != .POST) {
                 try req.respond("{\"error\":\"method_not_allowed\"}", .{ .status = .method_not_allowed, .extra_headers = &common_headers });
@@ -348,6 +367,46 @@ pub const GuiServer = struct {
 
     const MAX_BODY: usize = 1 << 20; // 1 MiB
 
+    /// POST /api/approve {"callId":"…","allow":true|false} → 200, or 404
+    /// when no such pending call (already decided / unknown id).
+    fn serveApprove(self: *GuiServer, req: *std.http.Server.Request) !bool {
+        const gate = self.approval orelse {
+            try req.respond("{\"error\":\"not_found\"}", .{ .status = .not_found, .extra_headers = &common_headers });
+            return true;
+        };
+        const body_reader = req.readerExpectNone(&.{});
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(self.alloc);
+        body_reader.appendRemaining(self.alloc, &body, .limited(MAX_BODY)) catch |e| switch (e) {
+            error.StreamTooLong => {
+                try req.respond("{\"error\":\"too_large\"}", .{ .status = .payload_too_large, .extra_headers = &common_headers });
+                return true;
+            },
+            else => return false,
+        };
+        const parsed = std.json.parseFromSlice(std.json.Value, self.alloc, body.items, .{}) catch {
+            try req.respond("{\"error\":\"bad_json\"}", .{ .status = .bad_request, .extra_headers = &common_headers });
+            return true;
+        };
+        defer parsed.deinit();
+        var call_id: []const u8 = "";
+        var allow = false;
+        if (parsed.value == .object) {
+            if (parsed.value.object.get("callId")) |v| {
+                if (v == .string) call_id = v.string;
+            }
+            if (parsed.value.object.get("allow")) |v| {
+                if (v == .bool) allow = v.bool;
+            }
+        }
+        if (call_id.len == 0 or !gate.decide(call_id, allow)) {
+            try req.respond("{\"error\":\"not_found\"}", .{ .status = .not_found, .extra_headers = &common_headers });
+            return true;
+        }
+        try req.respond("{}", .{ .extra_headers = &common_headers });
+        return true;
+    }
+
     fn serveRpc(self: *GuiServer, req: *std.http.Server.Request) !bool {
         // Read the body with a hard cap so a runaway client cannot exhaust
         // memory; over the cap is a 413, not a hang.
@@ -361,6 +420,16 @@ pub const GuiServer = struct {
             },
             else => return false,
         };
+        // `set_approval` is a server-level command (the gate belongs to the
+        // GUI, not to Rpc's stdio contract): handle it here and answer on
+        // the SSE stream like any other response.
+        if (self.handleServerCommand(body.items)) |id_owned| {
+            defer self.alloc.free(id_owned);
+            const resp = try std.fmt.allocPrint(self.alloc, "{{\"type\":\"queued\",\"id\":\"{s}\"}}", .{id_owned});
+            defer self.alloc.free(resp);
+            try req.respond(resp, .{ .status = .accepted, .extra_headers = &common_headers });
+            return true;
+        }
         const id = self.enqueue(body.items);
         defer if (id.len > 0) self.alloc.free(id);
         const esc = jsonEscape(self.alloc, id) catch "";
@@ -382,6 +451,36 @@ pub const GuiServer = struct {
         if (id != .string) return "";
         if (self.rpc) |r| r.submit(line);
         return self.alloc.dupe(u8, id.string) catch "";
+    }
+
+    /// Server-level RPC commands. Returns the (owned) command id when the
+    /// command was handled here, null when it should go to Rpc.
+    fn handleServerCommand(self: *GuiServer, line: []const u8) ?[]const u8 {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.alloc, line, .{}) catch return null;
+        defer parsed.deinit();
+        if (parsed.value != .object) return null;
+        const obj = parsed.value.object;
+        const t = obj.get("type") orelse return null;
+        if (t != .string) return null;
+        if (!std.mem.eql(u8, t.string, "set_approval")) return null;
+        const id_v = obj.get("id") orelse return null;
+        if (id_v != .string) return null;
+        const id = self.alloc.dupe(u8, id_v.string) catch return null;
+        const gate = self.approval orelse {
+            const out = std.fmt.allocPrint(self.alloc, "{{\"type\":\"response\",\"id\":\"{s}\",\"command\":\"set_approval\",\"success\":false,\"error\":\"approval not available\"}}", .{id}) catch return id;
+            defer self.alloc.free(out);
+            self.hub.publish(self.io, out);
+            return id;
+        };
+        var enabled = false;
+        if (obj.get("enabled")) |v| {
+            if (v == .bool) enabled = v.bool;
+        }
+        gate.setEnabled(enabled);
+        const out = std.fmt.allocPrint(self.alloc, "{{\"type\":\"response\",\"id\":\"{s}\",\"command\":\"set_approval\",\"success\":true,\"data\":{{\"approvalEnabled\":{}}}}}", .{ id, enabled }) catch return id;
+        defer self.alloc.free(out);
+        self.hub.publish(self.io, out);
+        return id;
     }
 
     fn jsonEscape(alloc: std.mem.Allocator, s: []const u8) ![]u8 {

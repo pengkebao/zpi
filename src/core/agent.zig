@@ -1570,7 +1570,7 @@ pub const Session = struct {
         // the call, `Math.round(now - startedAt)` after it.
         const start = ss.monoMs(self.io);
         if (events.getGlobal()) |bus| {
-            if (bus.emitBlocking(.{ .pre_tool_call = .{ .name = name, .args_json = args_json } })) |reason| {
+            if (bus.emitBlocking(.{ .pre_tool_call = .{ .name = name, .args_json = args_json, .call_id = id } })) |reason| {
                 // The hook's reason (hook stderr) is fed back to the model
                 // (Claude Code semantics: exit 2 stderr becomes the error).
                 const blocked = std.fmt.allocPrint(

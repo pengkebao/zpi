@@ -13,6 +13,10 @@ const std = @import("std");
 pub const PreToolPayload = struct {
     name: []const u8,
     args_json: []const u8,
+    /// The agent's tool-call id (pi toolCallId). Lets a blocking listener
+    /// (the GUI's approval gate) correlate its decision with this call.
+    /// Empty for callers that have none.
+    call_id: []const u8 = "",
 };
 
 pub const PostToolPayload = struct {
