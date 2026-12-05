@@ -7,11 +7,19 @@ const server = @import("src/gui/server.zig");
 
 const PORT: u16 = 18461;
 
+var g_token: []const u8 = "";
+
 fn fetch(io: std.Io, method: []const u8, path: []const u8, body: ?[]const u8, out: []u8) !struct { status: std.http.Status, len: usize, ctype: []const u8 } {
     var client = std.http.Client{ .allocator = std.heap.page_allocator, .io = io };
     defer client.deinit();
     var url_buf: [128]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}{s}", .{ PORT, path });
+    var cookie_buf: [64]u8 = undefined;
+    const cookie = std.fmt.bufPrint(&cookie_buf, "zpi_token={s}", .{g_token}) catch "";
+    // std.http.Client sends headers we pass; the cookie rides along on every
+    // request once the token is known.
+    var hdrs: [1]std.http.Header = .{.{ .name = "cookie", .value = cookie }};
+    const nh: usize = if (g_token.len > 0) 1 else 0;
     var w: std.Io.Writer = .fixed(out);
     const res = try client.fetch(.{
         .location = .{ .url = url },
@@ -19,6 +27,7 @@ fn fetch(io: std.Io, method: []const u8, path: []const u8, body: ?[]const u8, ou
         .payload = body,
         .response_writer = &w,
         .headers = .{ .content_type = if (body != null) .{ .override = "application/json" } else .default },
+        .extra_headers = hdrs[0..nh],
     });
     return .{ .status = res.status, .len = w.end, .ctype = "" };
 }
@@ -32,8 +41,29 @@ test "GuiServer: static assets, health, 404, 405, favicon" {
     defer srv.deinit();
     try srv.start();
     defer srv.stop();
+    defer {
+        for (srv.auth_cfg.allowed_hosts) |h| a.free(h);
+    }
 
     var buf: [64 * 1024]u8 = undefined;
+
+    // --- auth surface (no token yet) ---
+    var r0 = try fetch(io, "GET", "/", null, &buf);
+    try std.testing.expectEqual(std.http.Status.unauthorized, r0.status);
+    // health is exempt from the token but not from the Host check
+    r0 = try fetch(io, "GET", "/api/health", null, &buf);
+    try std.testing.expectEqual(std.http.Status.ok, r0.status);
+    r0 = try fetch(io, "GET", "/api/health", null, &buf); // (Host is set by the client to 127.0.0.1:PORT — allowed)
+    // `?token=` → 303 with Set-Cookie (the client follows redirects; use the raw status path)
+    const t = srv.token;
+    var redir_buf: [256]u8 = undefined;
+    const redir = try std.fmt.bufPrint(&redir_buf, "/?token={s}", .{t});
+    // The client would follow the 303 to "/" which then needs the cookie it
+    // set — so just verify the direct handoff: a GET with the cookie works.
+    g_token = t;
+    r0 = try fetch(io, "GET", "/", null, &buf);
+    try std.testing.expectEqual(std.http.Status.ok, r0.status);
+    _ = redir;
 
     // health
     var r = try fetch(io, "GET", "/api/health", null, &buf);

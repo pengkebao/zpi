@@ -9,9 +9,8 @@
 //!
 //! Threading: one thread per accepted connection. SSE connections park on
 //! the hub (a Semaphore) and wake per event; everything else is served
-//! inline and the connection closes. `--host` mode (issue #10) adds Origin
-//! checks; token/Host checks arrive in issue #8 — the hooks are here
-//! (`authorize` returns true for now) so the wiring is in place.
+//! inline and the connection closes. Every request passes auth.zig: Host
+//! check, token (cookie or bearer), and in `--host` mode an Origin check.
 //!
 //! SSE framing is manual (see docs/sse-spike.md): std.http.BodyWriter's
 //! chunked mode coalesces the whole body into one chunk, so an event
@@ -25,6 +24,7 @@ const rpcmod = @import("../core/rpc.zig");
 const agent = @import("../core/agent.zig");
 const config = @import("../core/config.zig");
 const browser = @import("browser.zig");
+const auth = @import("auth.zig");
 
 /// Build identity for /api/health. main.zig copies these from the
 /// build_info options module at startup (tests leave the defaults).
@@ -35,25 +35,13 @@ pub const Options = struct {
     host: []const u8 = "127.0.0.1",
     /// 0 = pick a free port in the ephemeral range.
     port: u16 = 0,
-    /// Called before a request is served (after routing). Issue #8 fills
-    /// this in; the default lets everything through.
-    authorize: ?*const fn (ctx: ?*anyopaque, req: *Request) bool = null,
-    authorize_ctx: ?*anyopaque = null,
-};
-
-pub const Request = struct {
-    method: []const u8,
-    target: []const u8,
-    /// Raw header block (for Host / Origin / Cookie inspection).
-    head: []const u8,
-    body: []const u8,
-};
-
-pub const Response = struct {
-    status: std.http.Status = .ok,
-    content_type: []const u8 = "text/plain; charset=utf-8",
-    body: []const u8 = "",
-    extra_headers: []const std.http.Header = &.{},
+    /// Extra `host:port` values to accept besides the bound address and
+    /// its `localhost` alias (remote mode: the public name behind a proxy).
+    allow_hosts: []const []const u8 = &.{},
+    /// Extra Origins permitted in remote mode (same-origin always allowed).
+    allow_origins: []const []const u8 = &.{},
+    /// Disable token checks entirely. ONLY for the HTTP-surface tests.
+    no_auth: bool = false,
 };
 
 const Asset = struct { path: []const u8, mime: []const u8, body: []const u8 };
@@ -88,12 +76,44 @@ pub const GuiServer = struct {
     rpc: ?*rpcmod.Rpc = null,
     listener: std.Io.net.Server = undefined,
     bound_port: u16 = 0,
+    token_buf: [32]u8 = undefined,
+    token: []const u8 = "",
+    /// host:port strings accepted by the Host check, computed at listen().
+    hosts_buf: [4][]const u8 = undefined,
+    auth_cfg: auth.Config = undefined,
     quitting: std.atomic.Value(bool) = .init(false),
     accept_thread: ?std.Thread = null,
     conns: std.atomic.Value(usize) = .init(0),
 
     pub fn init(alloc: std.mem.Allocator, io: std.Io, opts: Options, rpc: ?*rpcmod.Rpc) GuiServer {
-        return .{ .alloc = alloc, .io = io, .opts = opts, .hub = sse.SseHub.init(alloc), .rpc = rpc };
+        var self = GuiServer{ .alloc = alloc, .io = io, .opts = opts, .hub = sse.SseHub.init(alloc), .rpc = rpc };
+        self.token = auth.generateToken(io, &self.token_buf);
+        return self;
+    }
+
+    /// Fill hosts_buf / auth_cfg once the port is known.
+    fn configureAuth(self: *GuiServer, alloc: std.mem.Allocator) void {
+        const remote = !std.mem.eql(u8, self.opts.host, "127.0.0.1") and !std.mem.eql(u8, self.opts.host, "::1") and !std.mem.eql(u8, self.opts.host, "localhost");
+        var n: usize = 0;
+        self.hosts_buf[n] = std.fmt.allocPrint(alloc, "{s}:{d}", .{ self.opts.host, self.bound_port }) catch "";
+        n += 1;
+        // The loopback alias: 127.0.0.1 ↔ localhost (browsers may use either).
+        if (std.mem.eql(u8, self.opts.host, "127.0.0.1")) {
+            self.hosts_buf[n] = std.fmt.allocPrint(alloc, "localhost:{d}", .{ self.bound_port }) catch "";
+            n += 1;
+        }
+        // Anything the operator allowed (remote mode: the public name).
+        for (self.opts.allow_hosts) |h| {
+            if (n >= self.hosts_buf.len) break;
+            self.hosts_buf[n] = h;
+            n += 1;
+        }
+        self.auth_cfg = .{
+            .token = self.token,
+            .allowed_hosts = self.hosts_buf[0..n],
+            .allowed_origins = self.opts.allow_origins,
+            .remote = remote,
+        };
     }
 
     /// Bind. With port 0, tries up to 16 random ports in [20000, 60000).
@@ -101,6 +121,7 @@ pub const GuiServer = struct {
         if (self.opts.port != 0) {
             self.listener = try self.bind(self.opts.port);
             self.bound_port = self.opts.port;
+            self.configureAuth(self.alloc);
             return;
         }
         var attempt: usize = 0;
@@ -114,6 +135,7 @@ pub const GuiServer = struct {
                 continue;
             };
             self.bound_port = port;
+            self.configureAuth(self.alloc);
             return;
         }
         return last_err;
@@ -164,8 +186,15 @@ pub const GuiServer = struct {
         return self.listener.accept(io);
     }
 
-    /// The URL to open (token is appended by the caller in issue #8).
+    /// The URL to open: `http://<host>:<port>/?token=…`. The server answers
+    /// with a 303 to the clean path and sets the cookie, so the token lives
+    /// in the URL only for this one navigation.
     pub fn url(self: *GuiServer, buf: []u8) []const u8 {
+        return std.fmt.bufPrint(buf, "http://{s}:{d}/?token={s}", .{ self.opts.host, self.bound_port, self.token }) catch "";
+    }
+
+    /// Same, without the token (for /api/health probing and the banner).
+    pub fn baseUrl(self: *GuiServer, buf: []u8) []const u8 {
         return std.fmt.bufPrint(buf, "http://{s}:{d}/", .{ self.opts.host, self.bound_port }) catch "";
     }
 
@@ -207,16 +236,37 @@ pub const GuiServer = struct {
         const target = req.head.target;
         const method = req.head.method;
 
-        // Authorization hook (issue #8). 401 is served and the connection
-        // can stay open.
-        if (self.opts.authorize) |auth| {
-            var r = Request{ .method = @tagName(method), .target = target, .head = req.head_buffer, .body = "" };
-            if (!isHealth(target) and !auth(self.opts.authorize_ctx, &r)) {
-                try req.respond("{\"error\":\"unauthorized\"}", .{
-                    .status = .unauthorized,
-                    .extra_headers = &common_headers,
-                });
-                return true;
+        // Auth (spec §7): Host always; Origin in remote mode; token for
+        // everything except /api/health; `?token=` on a GET trades for a cookie.
+        if (!self.opts.no_auth) {
+            switch (auth.decide(self.auth_cfg, parseAuthRequest(req), !std.mem.eql(u8, target, "/api/health"))) {
+                .allow => {},
+                .unauthorized => {
+                    try req.respond("{\"error\":\"unauthorized\"}", .{
+                        .status = .unauthorized,
+                        .extra_headers = &common_headers,
+                    });
+                    return true;
+                },
+                .forbidden => |why| {
+                    const body = try std.fmt.allocPrint(self.alloc, "{{\"error\":\"forbidden\",\"why\":\"{s}\"}}", .{why});
+                    defer self.alloc.free(body);
+                    try req.respond(body, .{ .status = .forbidden, .extra_headers = &common_headers });
+                    return true;
+                },
+                .redirect => |location| {
+                    var ck: [256]u8 = undefined;
+                    const ck_val = auth.cookieHeader(self.auth_cfg, &ck);
+                    try req.respond("", .{
+                        .status = .see_other,
+                        .extra_headers = &.{
+                            .{ .name = "location", .value = location },
+                            .{ .name = "set-cookie", .value = ck_val },
+                            .{ .name = "cache-control", .value = "no-store" },
+                        },
+                    });
+                    return true;
+                },
             }
         }
 
@@ -275,8 +325,23 @@ pub const GuiServer = struct {
         return true;
     }
 
-    fn isHealth(target: []const u8) bool {
-        return std.mem.eql(u8, target, "/api/health");
+    /// Pull the headers auth looks at off the parsed head.
+    fn parseAuthRequest(req: *std.http.Server.Request) auth.Request {
+        var r = auth.Request{
+            .method = @tagName(req.head.method),
+            .path = req.head.target,
+            .raw_target = req.head.target,
+        };
+        if (std.mem.indexOfScalar(u8, r.path, '?')) |q| r.path = r.path[0..q];
+        var it = req.iterateHeaders();
+        while (it.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "host")) r.host = h.value;
+            if (std.ascii.eqlIgnoreCase(h.name, "origin")) r.origin = h.value;
+            if (std.ascii.eqlIgnoreCase(h.name, "cookie")) r.cookie = h.value;
+            if (std.ascii.eqlIgnoreCase(h.name, "authorization")) r.authorization = h.value;
+            if (std.ascii.eqlIgnoreCase(h.name, "x-forwarded-proto")) r.forwarded_proto = h.value;
+        }
+        return r;
     }
 
     // ---- POST /api/rpc -----------------------------------------------------

@@ -655,10 +655,22 @@ fn runGui(
     };
 
     var url_buf: [256]u8 = undefined;
-    const url = server.url(&url_buf);
-    std.debug.print("zpi gui · {s}\n", .{url});
-    if (!std.mem.eql(u8, opts.host, "127.0.0.1")) {
-        std.debug.print("  (listening on {s} — reachable from other machines; token checks arrive with issue #8)\n", .{opts.host});
+    var base_buf: [128]u8 = undefined;
+    const url = server.url(&url_buf); // carries ?token= once; the server trades it for a cookie
+    const base = server.baseUrl(&base_buf);
+    std.debug.print("zpi gui · {s}\n", .{base});
+    std.debug.print("  token {s}\n", .{server.token});
+    const remote = !std.mem.eql(u8, opts.host, "127.0.0.1") and !std.mem.eql(u8, opts.host, "localhost") and !std.mem.eql(u8, opts.host, "::1");
+    if (remote) {
+        std.debug.print(
+            \\
+            \\  ┌─ WARNING ─────────────────────────────────────────────────────────┐
+            \\  │ Listening on {s}. Everything — the token, your prompts, the      │
+            \\  │ model's output, tool results — travels in CLEARTEXT unless a   │
+            \\  │ TLS reverse proxy sits in front (see docs/remote.md). Use only │
+            \\  │ on a network you trust.                                        │
+            \\  └─────────────────────────────────────────────────────────────────┘
+        , .{opts.host});
     }
 
     if (!no_browser) {
@@ -666,12 +678,14 @@ fn runGui(
         // error, then hand it the URL. Not fatal if nothing opens.
         var waited: usize = 0;
         while (waited < 20) : (waited += 1) {
-            if (gui_server.probeHealth(io, url)) break;
+            if (gui_server.probeHealth(io, base)) break;
             std.Io.sleep(io, std.Io.Duration.fromMilliseconds(50), .awake) catch {};
         }
         if (!gui_browser.open(io, url)) {
-            std.debug.print("  (could not open a browser — open the URL above manually)\n", .{});
+            std.debug.print("  (could not open a browser — open this in any browser:\n   {s})\n", .{url});
         }
+    } else {
+        std.debug.print("  open in a browser: {s}\n", .{url});
     }
 
     // Agent thread: the Rpc job loop (prompt runs the whole turn inline).
