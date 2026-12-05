@@ -720,8 +720,15 @@ pub const Rpc = struct {
     }
 
     fn cmdAvailableThinking(self: *Rpc, job: *const Job) !void {
-        self.okData(job.id, "get_available_thinking_levels",
-            "{\"levels\":[\"off\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\"]}") catch {};
+        // Per-model: only reasoning models get the effort ladder. A
+        // non-reasoning model has exactly one level — off — so the UI can
+        // show (and disable) a single honest option instead of six that
+        // would silently do nothing.
+        const levels = if (self.session.model.reasoning)
+            "{\"levels\":[\"off\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\"]}"
+        else
+            "{\"levels\":[\"off\"]}";
+        self.okData(job.id, "get_available_thinking_levels", levels) catch {};
     }
 
     fn parseMode(v: []const u8) bool {

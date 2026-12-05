@@ -208,7 +208,7 @@ input.addEventListener('keydown', (e) => {
   if (paletteOpen()) {
     if (e.key === 'ArrowDown') { e.preventDefault(); movePalette(1); return; }
     if (e.key === 'ArrowUp') { e.preventDefault(); movePalette(-1); return; }
-    if (e.key === 'Escape') { e.preventDefault(); hidePalette(); return; }
+    if (e.key === 'Escape') { e.preventDefault(); hidePalette(); input.value = ''; autosize(); return; }
     if (e.key === 'Enter') { e.preventDefault(); pickPalette(); return; }
   }
   if (e.key === 'Enter' && !e.shiftKey) {

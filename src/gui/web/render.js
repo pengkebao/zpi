@@ -14,7 +14,7 @@ export class Renderer {
     this.doc = doc;
     this.nodes = new Map();      // item.id -> element
     this.renderedText = new Map(); // item.id -> last text rendered
-    this.expanded = new Set();   // tool item ids the user opened
+    this.expanded = new Set();   // tool callIds the user opened (stable across reloads)
     this.el = {
       transcript: doc.getElementById('transcript'),
       welcome: doc.getElementById('welcome'),
@@ -114,8 +114,8 @@ export class Renderer {
           '<div class="tool-body" hidden></div>';
         const head = el.querySelector('.tool-head');
         head.addEventListener('click', () => {
-          const open = !this.expanded.has(item.id);
-          if (open) this.expanded.add(item.id); else this.expanded.delete(item.id);
+          const open = !this.expanded.has(item.callId);
+          if (open) this.expanded.add(item.callId); else this.expanded.delete(item.callId);
           this.patchToolBody(item, el);
         });
         return el;
@@ -207,13 +207,13 @@ export class Renderer {
       node.querySelector('.dur').textContent = item.dur != null ? `${(item.dur / 1000).toFixed(1)}s` : '';
       this.renderedText.set(item.id, key);
     }
-    if (this.expanded.has(item.id)) this.patchToolBody(item, node);
+    if (this.expanded.has(item.callId)) this.patchToolBody(item, node);
   }
 
   patchToolBody(item, node) {
     const body = node.querySelector('.tool-body');
     const head = node.querySelector('.tool-head');
-    const open = this.expanded.has(item.id);
+    const open = this.expanded.has(item.callId);
     head.setAttribute('aria-expanded', String(open));
     body.hidden = !open;
     if (!open) return;
@@ -304,16 +304,20 @@ export class Renderer {
 
   thinkingLevels(levels, current) {
     const sel = this.el.thinking;
-    const key = levels.join('|') + '|' + current;
+    const list = levels.length ? levels : ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'];
+    const key = list.join('|') + '|' + current;
     if (sel.dataset.key === key) return;
     sel.dataset.key = key;
     sel.textContent = '';
-    for (const l of levels.length ? levels : ['off', 'minimal', 'low', 'medium', 'high', 'xhigh']) {
+    for (const l of list) {
       const o = this.doc.createElement('option');
       o.value = l; o.textContent = `thinking: ${l}`;
       if (l === current) o.selected = true;
       sel.appendChild(o);
     }
+    // A single level (non-reasoning model) is not a choice: disable it.
+    sel.disabled = list.length <= 1;
+    sel.title = list.length <= 1 ? '当前模型不支持思考' : '';
   }
 
   sessions() {
