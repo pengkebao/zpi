@@ -23,3 +23,4 @@ dist/
 graph.html
 .graph-worktrees/
 .codegraph/
+.playwright-mcp/

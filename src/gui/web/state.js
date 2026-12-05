@@ -217,14 +217,18 @@ export function reduce(state, ev) {
 
     case 'agent_settled': {
       state.streaming = false;
+      // Mark the CURRENT assistant slot as aborted before endAssistant
+      // finalizes (and the trailing-empty drop below may remove it).
+      if (ev.aborted) {
+        const cur = currentAssistant(state);
+        if (cur && cur.text) cur.aborted = true;
+      }
       endAssistant(state);
       // Drop a trailing empty assistant slot (toolResult reopens one).
       const last = state.messages[state.messages.length - 1];
-      if (last && last.kind === 'assistant' && !last.text) state.messages.pop();
-      if (ev.aborted) {
-        const m = [...state.messages].reverse().find((x) => x.kind === 'assistant');
-        if (m && m.text) m.aborted = true;
-        else appendSystem(state, '已中断');
+      if (last && last.kind === 'assistant' && !last.text && !last.aborted) state.messages.pop();
+      if (ev.aborted && !state.messages.some((x) => x.kind === 'assistant' && x.aborted)) {
+        appendSystem(state, '已中断');
       }
       return;
     }
@@ -262,9 +266,9 @@ function applyResponse(state, ev) {
       state.lock = { holder: ev.data?.holder || null, state: 'locked' };
       return;
     }
-    // Surface other failures as a system line (not an error block — the
-    // user did not type a prompt that failed).
-    appendSystem(state, `${command}: ${ev.error || 'failed'}`);
+    // prompt failures are handled by send() (red error block + 重试);
+    // other failures become a quiet system line.
+    if (command !== 'prompt') appendSystem(state, `${command}: ${ev.error || 'failed'}`);
     return;
   }
   switch (command) {

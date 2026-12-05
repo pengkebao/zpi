@@ -5,7 +5,7 @@
 // by id. The reducer (state.js) is the only writer; Renderer (render.js)
 // is the only DOM writer.
 
-import { initialState, reduce, appendUser, appendSystem } from './state.js';
+import { initialState, reduce, appendUser, appendSystem, appendError } from './state.js';
 import { Renderer } from './render.js';
 
 const state = initialState();
@@ -127,11 +127,20 @@ async function refreshAll() {
 // ---- actions ------------------------------------------------------------
 
 async function send(text) {
-  if (!text.trim() || state.streaming || state.lock || state.zeroModel) return;
+  // Note: NOT guarded by state.streaming — a prompt that fails after its
+  // agent_start already ran must still surface its error. Double-sends are
+  // impossible anyway: the composer is disabled while streaming.
+  if (!text.trim() || state.lock || state.zeroModel) return;
   lastPrompt = text;
   appendUser(state, text);
   paint();
-  await rpc('prompt', { message: text });
+  const r = await rpc('prompt', { message: text });
+  // The agent's own errors surface here as an RPC failure (pi emits no
+  // `turn_error` event; agent_settled still closes the turn).
+  if (!r.success) {
+    appendError(state, r.error || '发送失败', text);
+    paint();
+  }
 }
 
 async function stop() {
