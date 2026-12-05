@@ -87,7 +87,10 @@ pub const ScrollbarMode = enum { auto, always, hidden };
 /// Which renderer the TUI uses (settings.json "tuiMode", pi default
 /// "fullscreen"). "fullscreen" = alt-screen; "regular" = the terminal's
 /// native main screen + scrollback (pi TuiMainScreen semantics).
-pub const TuiMode = enum { regular, fullscreen };
+/// "auto" (default) resolves at startup via the terminal probe: classic
+/// conhost without VT → regular (the transcript would otherwise vanish on
+/// exit and cannot be scrolled back), everything else → fullscreen.
+pub const TuiMode = enum { auto, regular, fullscreen };
 
 /// pi quietStartup: false (full startup text) | "header" (logo + key hints
 /// only, no Model scope / resource lists) | true (logo only).
@@ -133,7 +136,7 @@ pub const Config = struct {
     fullscreen_wheel_lines: ?u32 = null,
     /// settings.json "tuiMode" (pi): "fullscreen" (default, alt-screen) or
     /// "regular" (native main screen + terminal scrollback).
-    tui_mode: TuiMode = .fullscreen,
+    tui_mode: TuiMode = .auto,
     /// settings.json "defaultProjectTrust" (pi): "ask" (default) | "always" |
     /// "never" — what to do when a project has trust-gated resources and no
     /// saved decision.
@@ -505,6 +508,7 @@ pub const Config = struct {
         if (strIn(root, "tuiMode")) |m| {
             if (std.mem.eql(u8, m, "regular")) self.tui_mode = .regular;
             if (std.mem.eql(u8, m, "fullscreen")) self.tui_mode = .fullscreen;
+            if (std.mem.eql(u8, m, "auto")) self.tui_mode = .auto;
         }
         // defaultProjectTrust: "ask" (default) | "always" | "never".
         if (strIn(root, "defaultProjectTrust")) |t| {
@@ -812,6 +816,7 @@ pub fn loadProjectSettings(self: *Config, alloc: std.mem.Allocator, io: std.Io, 
             try root.object.put(arena, "enabledModels", .{ .array = arr });
         }
         try root.object.put(arena, "tuiMode", .{ .string = switch (self.tui_mode) {
+            .auto => "auto",
             .regular => "regular",
             .fullscreen => "fullscreen",
         } });
