@@ -35,6 +35,37 @@ pub fn isAbortedGlobal() bool {
     return g_abort.load(.acquire);
 }
 
+/// Where `--mode json` / `--mode rpc` structured events go. A sink so the
+/// same event stream can feed a file (stdio today) or an in-process fan-out
+/// (the GUI's SSE hub) without the agent knowing about transports. `line`
+/// carries no trailing newline; the sink adds framing if it needs one.
+pub const JsonSink = struct {
+    ctx: ?*anyopaque = null,
+    write: *const fn (ctx: ?*anyopaque, line: []const u8) void,
+
+    /// The original behaviour: write `line` + '\n' to a file, errors ignored
+    /// (broken pipe exits via SIGPIPE/EPIPE). `io` is copied into the ctx so
+    /// the sink owns everything it needs.
+    pub const FileCtx = struct { io: std.Io, file: std.Io.File };
+
+    pub fn toFile(alloc: std.mem.Allocator, io: std.Io, file: std.Io.File) !JsonSink {
+        const ctx = try alloc.create(FileCtx);
+        ctx.* = .{ .io = io, .file = file };
+        return .{ .ctx = ctx, .write = fileSinkWrite };
+    }
+
+    /// Free the ctx allocated by `toFile`. Call once the session is done.
+    pub fn deinit(self: JsonSink, alloc: std.mem.Allocator) void {
+        alloc.destroy(@as(*FileCtx, @alignCast(@ptrCast(self.ctx))));
+    }
+
+    fn fileSinkWrite(ctx: ?*anyopaque, line: []const u8) void {
+        const c: *FileCtx = @alignCast(@ptrCast(ctx.?));
+        c.file.writeStreamingAll(c.io, line) catch {};
+        c.file.writeStreamingAll(c.io, "\n") catch {};
+    }
+};
+
 /// Output channel kinds for session output. `turn_event` carries no text: it
 /// tells the callback that `Session.takeTurnEvents` has something new.
 pub const OutputKind = enum { text, thinking, tool_info, turn_event };
@@ -165,7 +196,7 @@ pub const Session = struct {
     last_error_message: ?[]u8 = null,
     /// --mode json: when set, structured session events are written here
     /// as one JSON object per line (pi json-event protocol shape).
-    json_out: ?std.Io.File = null,
+    json_sink: ?JsonSink = null,
     /// Cumulative usage over the whole session (A1).
     totals: msg.Usage = .{},
     /// pi getContextUsage: after a compaction the last assistant usage
@@ -638,7 +669,7 @@ pub const Session = struct {
         const ltc: *LiveToolCtx = @alignCast(@ptrCast(ctx));
         const s = ltc.session;
         // Plain print mode: nobody consumes live output; skip accumulation.
-        if (!s.record_turn_events and s.json_out == null) return;
+        if (!s.record_turn_events and s.json_sink == null) return;
         const i: usize = ltc.slot;
         s.live_tool_mutex.lock(s.io) catch return;
         defer s.live_tool_mutex.unlock(s.io);
@@ -652,7 +683,7 @@ pub const Session = struct {
         const id = s.live_tool_ids[i] orelse return;
         s.live_tool_last_ms[i] = now_ms;
         // --mode json: pi emits tool_execution_update with partialResult.
-        if (s.json_out != null) {
+        if (s.json_sink != null) {
             const esc_id = s.jsonEscaped(id) catch return;
             defer s.alloc.free(esc_id);
             const esc_out = s.jsonEscaped(s.live_tool_outputs[i].?.items) catch return;
@@ -693,11 +724,10 @@ pub const Session = struct {
     /// AgentSessionEvent / assistantMessageEvent shapes). Best-effort:
     /// output errors are ignored (broken pipe exits via SIGPIPE/EPIPE).
     fn jsonEvent(self: *Session, comptime fmt: []const u8, args: anytype) void {
-        if (self.json_out) |out| {
+        if (self.json_sink) |sink| {
             const line = std.fmt.allocPrint(self.alloc, fmt, args) catch return;
             defer self.alloc.free(line);
-            out.writeStreamingAll(self.io, line) catch {};
-            out.writeStreamingAll(self.io, "\n") catch {};
+            sink.write(sink.ctx, line);
         }
     }
 
@@ -1657,7 +1687,7 @@ pub const Session = struct {
 
     /// --mode json: full assistant message object (pi message_end shape).
     fn jsonAssistantEnd(self: *Session, m: *const msg.Message) void {
-        if (self.json_out == null) return;
+        if (self.json_sink == null) return;
         var content = std.array_list.Managed(u8).init(self.alloc);
         defer content.deinit();
         content.append('[') catch return;
@@ -1710,7 +1740,7 @@ pub const Session = struct {
 
     /// --mode json: toolResult message object.
     fn jsonToolResultEnd(self: *Session, m: *const msg.Message) void {
-        if (self.json_out == null) return;
+        if (self.json_sink == null) return;
         for (m.blocks.items) |b| switch (b) {
             .tool_result => |tr| {
                 const id_esc = self.jsonEscaped(tr.tool_call_id) catch return;
@@ -1729,7 +1759,7 @@ pub const Session = struct {
             .text_delta => |text| {
                 self.stream_text.appendSlice(text) catch return;
                 self.emit(.text, text);
-                if (self.json_out != null) {
+                if (self.json_sink != null) {
                     const esc = self.jsonEscaped(text) catch return;
                     defer self.alloc.free(esc);
                     // contentIndex: thinking (when present) occupies 0, text follows.
@@ -1740,7 +1770,7 @@ pub const Session = struct {
             .thinking_delta => |text| {
                 self.stream_thinking.appendSlice(text) catch return;
                 self.emit(.thinking, text);
-                if (self.json_out != null) {
+                if (self.json_sink != null) {
                     const esc = self.jsonEscaped(text) catch return;
                     defer self.alloc.free(esc);
                     self.jsonEvent("{{\"type\":\"message_update\",\"usage\":null,\"assistantMessageEvent\":{{\"type\":\"thinking_delta\",\"contentIndex\":0,\"delta\":\"{s}\"}}}}", .{esc});
@@ -1751,7 +1781,7 @@ pub const Session = struct {
                 while (d.index >= self.stream_tools.items.len) {
                     self.stream_tools.append(.{ .id = "", .name = "", .arguments = "" }) catch return;
                 }
-                if (is_new and self.json_out != null) {
+                if (is_new and self.json_sink != null) {
                     // toolcall_start: id/name arrive with the first event
                     // (openai) or content_block_start (anthropic).
                     const id_esc = self.jsonEscaped(d.id orelse "") catch return;
@@ -1773,7 +1803,7 @@ pub const Session = struct {
                     const merged: []u8 = std.mem.concat(self.alloc, u8, &.{ self.stream_tools.items[d.index].arguments, delta }) catch return;
                     self.alloc.free(self.stream_tools.items[d.index].arguments);
                     self.stream_tools.items[d.index].arguments = merged;
-                    if (self.json_out != null and !is_new and delta.len > 0) {
+                    if (self.json_sink != null and !is_new and delta.len > 0) {
                         const esc = self.jsonEscaped(delta) catch return;
                         defer self.alloc.free(esc);
                         const base = contentBaseIndex(self.stream_thinking.items.len > 0, self.stream_text.items.len > 0);

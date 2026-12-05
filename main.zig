@@ -1583,6 +1583,8 @@ pub fn main(init: std.process.Init) !void {
     agent.verbose = verbose_flag;
     var session = try agent.Session.init(alloc, io, model_ptr, &registry, provider, system_prompt);
     defer session.deinit();
+    // K1/K2 stdout event sink (JsonSink); released after every mode block.
+    var stdout_sink: ?agent.JsonSink = null;
     alloc.free(system_prompt);
     session.compaction = cfg.compaction;
 
@@ -1790,16 +1792,19 @@ pub fn main(init: std.process.Init) !void {
         // tools. The TUI path registers them via the tick hook instead.
         if (mcp_connect) |*mc| mc.finish();
         const stdout = std.Io.File.stdout();
+        // K1/K2 structured events go to stdout through a JsonSink (the
+        // agent no longer knows the transport; the GUI plugs an SSE hub here).
+        if (mode_rpc or mode_json) stdout_sink = agent.JsonSink.toFile(alloc, io, stdout) catch null;
         if (mode_rpc) {
             // K2: JSONL command stream on stdin, events + responses on stdout.
             // The K1 event stream is the same stdout, so both share the
-            // session's json_out writer.
+            // session's json sink.
             session.quiet = true;
-            session.json_out = stdout;
+            session.json_sink = stdout_sink;
             var rpc = rpcmod.Rpc.init(alloc, io, &session, &cfg, sessions_dir, cwd_abs, stdout);
             defer rpc.deinit();
             rpc.run();
-            session.json_out = null;
+            session.json_sink = null;
         } else {
             // Both modes suppress the streamed echo (print-mode semantics);
             // json mode's output is the event stream itself.
@@ -1810,7 +1815,7 @@ pub fn main(init: std.process.Init) !void {
                 if (session.store) |st| {
                     st.emitHeader(stdout, io) catch {};
                 }
-                session.json_out = stdout;
+                session.json_sink = stdout_sink;
             }
         }
 
@@ -1828,7 +1833,7 @@ pub fn main(init: std.process.Init) !void {
             };
         }
         if (mode_json) {
-            session.json_out = null;
+            session.json_sink = null;
         } else {
             // Final text from the last assistant message (pi print-mode).
             var last_text: ?[]u8 = null;
@@ -1895,6 +1900,9 @@ pub fn main(init: std.process.Init) !void {
         };
     }
 
+    // The stdout sink outlives every mode block above (rpc.run / the one-shot
+    // prompt both emit through it) — release it only here, with the session.
+    if (stdout_sink) |sk| sk.deinit(alloc);
     if (prompt) |pp| alloc.free(pp);
     // The session may have swapped stores (/clone, /fork, /resume, /import):
     // retire whatever store is current (the initial one moved into
