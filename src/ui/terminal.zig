@@ -26,6 +26,9 @@ pub const Size = struct {
 /// wider than the terminal means the ambiguous widths were never measured).
 pub const VtState = enum { unknown, no_console, already_on, calibrated };
 pub var vt_state: VtState = .unknown;
+/// Whether SetConsoleOutputCP(65001)/SetConsoleCP(65001) succeeded (Windows);
+/// always true on POSIX. Read by `zpi doctor` / the terminal probe.
+pub var console_utf8: bool = true;
 /// Calibration runs once per process (re-entries keep the measurements).
 var vt_calibrated: bool = false;
 
@@ -135,8 +138,7 @@ const Windows = struct {
         // UTF-8 bytes the TUI writes decode as the intended text, input so
         // the console driver and any ANSI read path stay consistent with the
         // UTF-8 the rest of the app assumes. Idempotent (no-op if already set).
-        _ = SetConsoleOutputCP(CP_UTF8);
-        _ = SetConsoleCP(CP_UTF8);
+        console_utf8 = SetConsoleOutputCP(CP_UTF8) != 0 and SetConsoleCP(CP_UTF8) != 0;
         const h = GetStdHandle(STD_OUTPUT_HANDLE);
         var mode: u32 = 0;
         if (GetConsoleMode(h, &mode) == 0) {
