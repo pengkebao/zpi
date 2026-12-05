@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>zpi</title>
+<style>
+:root{color-scheme:dark;--bg:#0f1113;--text:#dee0e1;--muted:#9da5a9;--accent:#a798d7;--ok:#68b78d}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.6 "JetBrains Mono",Menlo,"PingFang SC",monospace;display:grid;place-items:center;height:100vh}
+main{max-width:36rem;padding:2rem}h1{font-weight:400;color:var(--accent);margin:0 0 .6rem}
+p{color:var(--muted);margin:.3rem 0}code{color:var(--text)}#st{color:var(--ok)}
+</style></head><body><main>
+<h1>zpi</h1>
+<p>GUI 骨架已就绪 — 服务运行中。</p>
+<p>health: <code id="st">…</code></p>
+<p class="small">本页面是 issue #7 的占位；三栏界面在 issue #11。</p>
+</main>
+<script>
+fetch('/api/health').then(r=>r.json()).then(j=>{document.getElementById('st').textContent='ok · v'+j.version+' ('+j.commit+')'}).catch(()=>{document.getElementById('st').textContent='unreachable'});
+</script></body></html>

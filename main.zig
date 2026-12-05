@@ -20,6 +20,8 @@ const selection = @import("src/tools/selection.zig");
 const tui = @import("src/ui/tui.zig");
 const rpcmod = @import("src/core/rpc.zig");
 const terminal_probe = @import("src/ui/terminal_probe.zig");
+const gui_server = @import("src/gui/server.zig");
+const gui_browser = @import("src/gui/browser.zig");
 const terminal = @import("src/ui/terminal.zig");
 const ss = @import("src/core/session_store.zig");
 const sp = @import("src/core/system_prompt.zig");
@@ -298,8 +300,18 @@ fn detectImageMime(data: []const u8) ?[]const u8 {
 }
 
 /// SIGINT/SIGTERM: request a graceful agent abort instead of dying.
+/// Set by the signal handler when the GUI server is running: Ctrl+C in the
+/// terminal means "shut the server down", not "abort this turn".
+var gui_shutdown = std.atomic.Value(bool).init(false);
+
+var gui_running = std.atomic.Value(bool).init(false);
+
 fn handleSignal(sig: std.c.SIG) callconv(.c) void {
     _ = sig;
+    if (gui_running.load(.acquire)) {
+        gui_shutdown.store(true, .release);
+        return;
+    }
     agent.requestAbort();
 }
 
@@ -602,6 +614,88 @@ pub fn printVersion() void {
     }
 }
 
+/// `zpi gui`: serve the embedded UI on loopback, bridge browser ↔ Rpc,
+/// open the browser, block until Ctrl+C. Everything the TUI/RPC modes use
+/// (model, provider, MCP, tools, session) is already set up on `session`.
+fn runGui(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    session: *agent.Session,
+    cfg: *config.Config,
+    sessions_dir: []const u8,
+    cwd_abs: []const u8,
+    opts: gui_server.Options,
+    no_browser: bool,
+) void {
+    gui_server.build_version = @import("build_info").version;
+    gui_server.build_commit = @import("build_info").commit;
+    // Structured events go to the hub (both the agent's jsonEvent stream and
+    // Rpc's responses), never to stdout — the terminal only shows the URL.
+    const rpc = alloc.create(rpcmod.Rpc) catch {
+        std.debug.print("zpi gui: out of memory\n", .{});
+        std.process.exit(1);
+    };
+    rpc.* = rpcmod.Rpc.init(alloc, io, session, cfg, sessions_dir, cwd_abs, std.Io.File.stdout());
+    var server = gui_server.GuiServer.init(alloc, io, opts, rpc);
+    session.quiet = true;
+    session.json_sink = server.hubSink();
+    rpc.out_sink = server.hubSink();
+
+    server.listen() catch |e| {
+        if (opts.port != 0) {
+            std.debug.print("zpi gui: cannot listen on {s}:{d} ({s}); try --port 0\n", .{ opts.host, opts.port, @errorName(e) });
+        } else {
+            std.debug.print("zpi gui: cannot find a free port ({s})\n", .{@errorName(e)});
+        }
+        std.process.exit(1);
+    };
+    server.start() catch {
+        std.debug.print("zpi gui: cannot start accept loop\n", .{});
+        std.process.exit(1);
+    };
+
+    var url_buf: [256]u8 = undefined;
+    const url = server.url(&url_buf);
+    std.debug.print("zpi gui · {s}\n", .{url});
+    if (!std.mem.eql(u8, opts.host, "127.0.0.1")) {
+        std.debug.print("  (listening on {s} — reachable from other machines; token checks arrive with issue #8)\n", .{opts.host});
+    }
+
+    if (!no_browser) {
+        // Give /api/health a moment so the browser never shows a connection
+        // error, then hand it the URL. Not fatal if nothing opens.
+        var waited: usize = 0;
+        while (waited < 20) : (waited += 1) {
+            if (gui_server.probeHealth(io, url)) break;
+            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(50), .awake) catch {};
+        }
+        if (!gui_browser.open(io, url)) {
+            std.debug.print("  (could not open a browser — open the URL above manually)\n", .{});
+        }
+    }
+
+    // Agent thread: the Rpc job loop (prompt runs the whole turn inline).
+    const agent_thread = std.Thread.spawn(.{}, rpcThread, .{rpc}) catch {
+        std.debug.print("zpi gui: cannot start agent thread\n", .{});
+        std.process.exit(1);
+    };
+    // Main thread: wait for Ctrl+C. The signal handler only flips a flag
+    // (async-signal-safe); we poll it, then shut everything down in order.
+    gui_shutdown.store(false, .release);
+    gui_running.store(true, .release);
+    while (!gui_shutdown.load(.acquire)) {
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(100), .awake) catch {};
+    }
+    std.debug.print("\nzpi gui: shutting down\n", .{});
+    server.stop(); // wakes SSE waiters, sets rpc.quit, closes listener
+    agent_thread.join();
+    server.deinit();
+}
+
+fn rpcThread(rpc: *rpcmod.Rpc) void {
+    rpc.runJobs();
+}
+
 /// Console facts for the terminal probe. On Windows these come from the
 /// kernel32 calls `terminal.enableVirtualTerminal()` already makes; on
 /// POSIX every pty does VT + UTF-8 so the defaults hold.
@@ -750,6 +844,8 @@ fn printUsage() void {
         \\  mcp list|add|remove|login|logout   manage MCP servers
         \\  --quiet                 suppress match notes
         \\  --verbose               transport / retry diagnostics on stderr
+        \\  gui [--port N] [--host ADDR] [--no-browser]
+        \\                          browser UI on a local server (see docs)
         \\  doctor [--json]         report terminal capabilities and exit
         \\  --version               print version and exit
         \\  -h, --help              this text
@@ -969,6 +1065,43 @@ pub fn main(init: std.process.Init) !void {
 
     // `zpi mcp <subcommand>` (pi `pi mcp …`). Handled before config load —
     // it only needs the base dir, not a model.
+    // `zpi gui [--port N] [--host ADDR] [--no-browser]`: the browser UI
+    // (issue #7). Shares everything below (config, model, provider, MCP,
+    // tools, session); only the front-end differs. The flags are consumed
+    // here and argv is reduced to the program name so the main parser does
+    // not mistake them for a prompt.
+    var mode_gui = false;
+    var gui_opts = gui_server.Options{};
+    var gui_no_browser = false;
+    if (argv.items.len >= 2 and std.mem.eql(u8, argv.items[1], "gui")) {
+        mode_gui = true;
+        var gi: usize = 2;
+        while (gi < argv.items.len) : (gi += 1) {
+            const a = argv.items[gi];
+            if (std.mem.eql(u8, a, "--port") and gi + 1 < argv.items.len) {
+                gi += 1;
+                gui_opts.port = std.fmt.parseInt(u16, argv.items[gi], 10) catch {
+                    std.debug.print("zpi gui: --port wants a number, got \"{s}\"\n", .{argv.items[gi]});
+                    std.process.exit(2);
+                };
+            } else if (std.mem.eql(u8, a, "--host") and gi + 1 < argv.items.len) {
+                gi += 1;
+                gui_opts.host = argv.items[gi];
+            } else if (std.mem.eql(u8, a, "--no-browser")) {
+                gui_no_browser = true;
+            } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
+                printUsage();
+                return;
+            } else {
+                std.debug.print("zpi gui: unknown option \"{s}\"\n\n", .{a});
+                printUsage();
+                std.process.exit(2);
+            }
+        }
+        // Keep only argv[0]; free the rest is handled by the defer (slots
+        // are all owned), so just truncate the list.
+        argv.shrinkRetainingCapacity(1);
+    }
     // `zpi doctor [--json]`: terminal capability report (issue #1). Runs
     // before any config/model work so it is useful on a broken setup.
     if (argv.items.len >= 2 and std.mem.eql(u8, argv.items[1], "doctor")) {
@@ -1607,7 +1740,7 @@ pub fn main(init: std.process.Init) !void {
         const stdin_file = std.Io.File.stdin();
         // Unconfigured + piped stdin would flip into print mode against the
         // placeholder model; print the guidance instead of a request to nowhere.
-        if (cfg.models.items.len == 0 and !(stdin_file.isTty(io) catch true) and !mode_rpc) {
+        if (cfg.models.items.len == 0 and !(stdin_file.isTty(io) catch true) and !mode_rpc and !mode_gui) {
             std.debug.print(
                 "No models available. Log in to a provider with `zpi` then /login <provider>,\n" ++
                     "or add a provider to {s}/models.json. See https://pi.dev/providers\n",
@@ -1617,7 +1750,8 @@ pub fn main(init: std.process.Init) !void {
         }
         const is_tty = stdin_file.isTty(io) catch false;
         // RPC mode owns stdin (the JSONL command stream); never pre-read it.
-        if (!is_tty and !mode_rpc) {
+        // GUI mode does not read stdin either (the browser is the front-end).
+        if (!is_tty and !mode_rpc and !mode_gui) {
             var buf = std.array_list.Managed(u8).init(alloc);
             var rbuf: [4096]u8 = undefined;
             var fr = stdin_file.reader(io, &rbuf);
@@ -1930,6 +2064,13 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Run
+    if (mode_gui) {
+        // The GUI is non-interactive on this terminal and needs the MCP
+        // handshake finished before the first prompt (same as print mode).
+        if (mcp_connect) |*mc| mc.finish();
+        runGui(alloc, io, &session, &cfg, sessions_dir, cwd_abs, gui_opts, gui_no_browser);
+        return;
+    }
     if (print_mode) {
         // Print mode is non-interactive: wait for the background MCP
         // handshake so the prompt (and the JSONL event stream) see the MCP

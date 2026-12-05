@@ -780,14 +780,13 @@ pub const Store = struct {
 
     /// --mode json: write the session header entry (the store file's first
     /// line) to `out`. pi json mode starts its stream with the header.
-    pub fn emitHeader(self: *Store, out: std.Io.File, io: std.Io) !void {
+    /// The session header as one JSON line (no trailing newline). Caller
+    /// frees. Either the persisted header entry or a synthesized one.
+    pub fn headerLine(self: *Store) ![]u8 {
         for (self.entries.items) |e| {
             if (e.kind != .header) continue;
-            try out.writeStreamingAll(io, e.line);
-            try out.writeStreamingAll(io, "\n");
-            return;
+            return self.alloc.dupe(u8, e.line);
         }
-        // No persisted header (fresh session, --no-session): synthesize one.
         var cwd_esc = std.array_list.Managed(u8).init(self.alloc);
         defer cwd_esc.deinit();
         for (self.cwd) |c| {
@@ -796,9 +795,13 @@ pub const Store = struct {
             }
             try cwd_esc.append(c);
         }
-        const line = try std.fmt.allocPrint(self.alloc,
+        return std.fmt.allocPrint(self.alloc,
             "{{\"type\":\"session\",\"id\":\"{s}\",\"cwd\":\"{s}\"}}",
             .{ self.id, cwd_esc.items });
+    }
+
+    pub fn emitHeader(self: *Store, out: std.Io.File, io: std.Io) !void {
+        const line = try self.headerLine();
         defer self.alloc.free(line);
         try out.writeStreamingAll(io, line);
         try out.writeStreamingAll(io, "\n");

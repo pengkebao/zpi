@@ -42,6 +42,10 @@ pub const Rpc = struct {
     sessions_dir: []const u8,
     cwd_abs: []const u8,
     stdout: std.Io.File,
+    /// Where responses (and session headers) go. When null, `stdout` is
+    /// written directly — the stdio RPC contract, byte for byte. The GUI
+    /// sets a sink that broadcasts to its SSE hub instead.
+    out_sink: ?agent.JsonSink = null,
     /// Owned by the Rpc until the session outlives it (the TUI-free path):
     /// set_model builds a fresh provider the way TUI.switchModel does.
     owned_provider: ?aiprovider.AnyProvider = null,
@@ -95,8 +99,24 @@ pub const Rpc = struct {
     fn emit(self: *Rpc, line: []const u8) void {
         self.out_mutex.lock(self.io) catch return;
         defer self.out_mutex.unlock(self.io);
+        if (self.out_sink) |sk| {
+            sk.write(sk.ctx, line); // sink adds the newline (JsonSink contract)
+            return;
+        }
         self.stdout.writeStreamingAll(self.io, line) catch {};
         self.stdout.writeStreamingAll(self.io, "\n") catch {};
+    }
+
+    /// Session header line (the store's first line) — same outlet as
+    /// responses. Used by new_session / switch_session / clone too.
+    fn emitHeader(self: *Rpc, st: *ss.Store) void {
+        if (self.out_sink) |sk| {
+            const line = st.headerLine() catch return;
+            defer self.alloc.free(line);
+            sk.write(sk.ctx, line);
+            return;
+        }
+        self.emitHeader(st);
     }
 
     /// JSON-escape a string into `out`.
@@ -169,9 +189,7 @@ pub const Rpc = struct {
     /// Main entry: emit the session header, serve commands until stdin EOF.
     /// Returns when stdin closes; the caller retires the session.
     pub fn run(self: *Rpc) void {
-        if (self.session.store) |st| {
-            st.emitHeader(self.stdout, self.io) catch {};
-        }
+        if (self.session.store) |st| self.emitHeader(st);
         self.stdin_thread = std.Thread.spawn(.{}, stdinMain, .{self}) catch {
             self.fail(null, "init", "failed to spawn stdin reader") catch {};
             return;
@@ -192,6 +210,34 @@ pub const Rpc = struct {
             std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(10), .real) catch {};
         }
         if (self.stdin_thread) |t| t.join();
+    }
+
+    /// GUI entry: run the job loop without a stdin reader. Returns when
+    /// `quit` is set (the server calls `requestStop` on shutdown).
+    pub fn runJobs(self: *Rpc) void {
+        if (self.session.store) |st| self.emitHeader(st);
+        while (true) {
+            self.job_mutex.lock(self.io) catch break;
+            const have = self.jobs.items.len > 0;
+            self.job_mutex.unlock(self.io);
+            if (have) {
+                self.execJob();
+                continue;
+            }
+            if (self.quit.load(.acquire)) break;
+            std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(10), .real) catch {};
+        }
+    }
+
+    /// GUI entry: hand one JSONL command line to the job queue. Same
+    /// parser as the stdio path.
+    pub fn submit(self: *Rpc, line: []const u8) void {
+        self.handleLine(line);
+    }
+
+    /// Ask the job loop (and the stdin reader, if any) to stop.
+    pub fn requestStop(self: *Rpc) void {
+        self.quit.store(true, .release);
     }
 
     fn stdinMain(rpc: *Rpc) void {
@@ -521,7 +567,7 @@ pub const Rpc = struct {
             return;
         };
         if (old) |o| o.deinit();
-        st.emitHeader(self.stdout, self.io) catch {};
+        self.emitHeader(st);
         self.ok(job.id, "new_session") catch {};
     }
 
@@ -843,7 +889,7 @@ pub const Rpc = struct {
             return;
         };
         if (old) |o| o.deinit();
-        new_st.emitHeader(self.stdout, self.io) catch {};
+        self.emitHeader(new_st);
         self.ok(job.id, "switch_session") catch {};
     }
 
@@ -862,7 +908,7 @@ pub const Rpc = struct {
             return;
         };
         if (old) |o| o.deinit();
-        cloned.emitHeader(self.stdout, self.io) catch {};
+        self.emitHeader(cloned);
         self.ok(job.id, "clone") catch {};
     }
 
