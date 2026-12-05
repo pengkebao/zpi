@@ -17,3 +17,9 @@ test_read
 test_repl
 t_esc_tmp
 dist/
+
+# Graph runner state
+.graph_state
+graph.html
+.graph-worktrees/
+.codegraph/
