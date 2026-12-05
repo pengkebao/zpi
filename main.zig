@@ -19,6 +19,8 @@ const command_tools = @import("src/tools/command_tools.zig");
 const selection = @import("src/tools/selection.zig");
 const tui = @import("src/ui/tui.zig");
 const rpcmod = @import("src/core/rpc.zig");
+const terminal_probe = @import("src/ui/terminal_probe.zig");
+const terminal = @import("src/ui/terminal.zig");
 const ss = @import("src/core/session_store.zig");
 const sp = @import("src/core/system_prompt.zig");
 const msgmod = @import("src/core/message.zig");
@@ -600,6 +602,75 @@ pub fn printVersion() void {
     }
 }
 
+/// Console facts for the terminal probe. On Windows these come from the
+/// kernel32 calls `terminal.enableVirtualTerminal()` already makes; on
+/// POSIX every pty does VT + UTF-8 so the defaults hold.
+fn consoleSetupNow(io: std.Io) terminal_probe.ConsoleSetup {
+    _ = io;
+    if (builtin.os.tag != .windows) return .{};
+    // Runs the same calls the TUI would; the result is cached in terminal.zig
+    // (vt_state) and the code-page outcome is reflected by the return.
+    terminal.enableVirtualTerminal();
+    return .{
+        .utf8_out = terminal.console_utf8,
+        .utf8_in = terminal.console_utf8,
+        .vt = terminal.vt_state == .calibrated or terminal.vt_state == .already_on,
+        .cjk_calibrated = terminal.vt_state == .calibrated,
+    };
+}
+
+/// Human-readable terminal report. Always exit 0: a diagnosis is not an
+/// error, even when every degradation is active.
+fn printDoctor(io: std.Io, r: *const terminal_probe.Report) void {
+    _ = io;
+    std.debug.print(
+        \\zpi doctor — terminal capability report
+        \\
+        \\  terminal      : {s}
+        \\  color         : {s}
+        \\  utf-8         : {s}
+        \\  vt sequences  : {s}
+        \\  alt screen    : {s}
+        \\  cjk width     : {s}
+        \\
+    , .{
+        r.terminal.displayName(),
+        switch (r.color) {
+            .truecolor => "truecolor (24-bit)",
+            .@"256" => "256",
+            .@"16" => "16",
+        },
+        if (r.utf8) "yes" else "NO",
+        if (r.vt) "yes" else "NO",
+        if (r.alt_screen) "yes" else "no (inline mode)",
+        if (r.cjk_width_calibrated) "calibrated" else "default (unmeasured)",
+    });
+    if (r.degraded()) {
+        std.debug.print("  degradations : ", .{});
+        for (r.degradations(), 0..) |d, i| {
+            if (i > 0) std.debug.print(", ", .{});
+            std.debug.print("{s}", .{d.name()});
+        }
+        std.debug.print("\n", .{});
+        if (r.inline_forced) {
+            // The user asked for inline; it is not a limitation.
+            std.debug.print("  note          : ZPI_ALT_SCREEN=0 — inline mode requested, transcript stays in the scrollback\n", .{});
+        } else if (!r.alt_screen) {
+            std.debug.print(
+                \\
+                \\  This terminal cannot drive the full-screen TUI reliably, so zpi
+                \\  will use inline mode (transcript stays in the scrollback).
+                \\  For the full experience run `zpi gui` in any browser.
+                \\
+            , .{});
+        } else if (r.degradations().len > 0) {
+            std.debug.print("  note          : reduced fidelity (see above); `zpi gui` renders in a browser and is unaffected\n", .{});
+        }
+    } else {
+        std.debug.print("  degradations : none\n", .{});
+    }
+}
+
 fn printUsage() void {
     std.debug.print(
         \\zpi — pi coding agent, in Zig (https://pi.dev)
@@ -649,6 +720,7 @@ fn printUsage() void {
         \\  mcp list|add|remove|login|logout   manage MCP servers
         \\  --quiet                 suppress match notes
         \\  --verbose               transport / retry diagnostics on stderr
+        \\  doctor [--json]         report terminal capabilities and exit
         \\  --version               print version and exit
         \\  -h, --help              this text
         \\
@@ -867,6 +939,23 @@ pub fn main(init: std.process.Init) !void {
 
     // `zpi mcp <subcommand>` (pi `pi mcp …`). Handled before config load —
     // it only needs the base dir, not a model.
+    // `zpi doctor [--json]`: terminal capability report (issue #1). Runs
+    // before any config/model work so it is useful on a broken setup.
+    if (argv.items.len >= 2 and std.mem.eql(u8, argv.items[1], "doctor")) {
+        var json = false;
+        for (argv.items[2..]) |a| {
+            if (std.mem.eql(u8, a, "--json")) json = true;
+        }
+        const report = terminal_probe.probe(init.minimal.environ, platform.envGet, consoleSetupNow(io));
+        if (json) {
+            const out = try report.toJson(alloc);
+            defer alloc.free(out);
+            std.debug.print("{s}\n", .{out});
+        } else {
+            printDoctor(io, &report);
+        }
+        return;
+    }
     if (argv.items.len >= 2 and std.mem.eql(u8, argv.items[1], "mcp")) {
         const sub = if (argv.items.len >= 3) argv.items[2] else "";
         if (std.mem.eql(u8, sub, "list")) {
