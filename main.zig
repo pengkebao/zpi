@@ -627,6 +627,7 @@ fn runGui(
     cwd_abs: []const u8,
     opts: gui_server.Options,
     no_browser: bool,
+    init_environ: std.process.Environ,
 ) void {
     gui_server.build_version = @import("build_info").version;
     gui_server.build_commit = @import("build_info").commit;
@@ -638,6 +639,13 @@ fn runGui(
     };
     rpc.* = rpcmod.Rpc.init(alloc, io, session, cfg, sessions_dir, cwd_abs, std.Io.File.stdout());
     var server = gui_server.GuiServer.init(alloc, io, opts, rpc);
+    // ZPI_GUI_TOKEN pins the token for long-running services (docs/remote.md).
+    // Malformed values are ignored with a warning — never a weaker token.
+    if (platform.envGet(init_environ, "ZPI_GUI_TOKEN")) |fixed| {
+        if (!server.setFixedToken(std.mem.sliceTo(fixed, 0))) {
+            std.debug.print("zpi gui: ZPI_GUI_TOKEN must be 32 lowercase hex chars; using a random token\n", .{});
+        }
+    }
     session.quiet = true;
     session.json_sink = server.hubSink();
     rpc.out_sink = server.hubSink();
@@ -669,23 +677,34 @@ fn runGui(
         std.process.exit(1);
     };
 
+    // `0.0.0.0` / `::` mean "every interface": fine to bind, useless to
+    // open. Show (and open) the loopback form and hint at the LAN address.
+    const display_host = if (std.mem.eql(u8, opts.host, "0.0.0.0") or std.mem.eql(u8, opts.host, "::") or std.mem.eql(u8, opts.host, "::0"))
+        "127.0.0.1"
+    else
+        opts.host;
     var url_buf: [256]u8 = undefined;
     var base_buf: [128]u8 = undefined;
-    const url = server.url(&url_buf); // carries ?token= once; the server trades it for a cookie
-    const base = server.baseUrl(&base_buf);
+    const url = server.urlWith(display_host, &url_buf); // carries ?token= once; the server trades it for a cookie
+    const base = server.baseUrlWith(display_host, &base_buf);
     std.debug.print("zpi gui · {s}\n", .{base});
+    if (!std.mem.eql(u8, display_host, opts.host)) {
+        std.debug.print("  (bound to {s}; from another device use this machine's LAN IP with port {d})\n", .{ opts.host, server.bound_port });
+    }
     std.debug.print("  token {s}\n", .{server.token});
     const remote = !std.mem.eql(u8, opts.host, "127.0.0.1") and !std.mem.eql(u8, opts.host, "localhost") and !std.mem.eql(u8, opts.host, "::1");
     if (remote) {
+        // Fixed-width lines so the box lines up in any font.
         std.debug.print(
-            \\
-            \\  ┌─ WARNING ─────────────────────────────────────────────────────────┐
-            \\  │ Listening on {s}. Everything — the token, your prompts, the      │
-            \\  │ model's output, tool results — travels in CLEARTEXT unless a   │
-            \\  │ TLS reverse proxy sits in front (see docs/remote.md). Use only │
-            \\  │ on a network you trust.                                        │
-            \\  └─────────────────────────────────────────────────────────────────┘
-        , .{opts.host});
+            "\n"
+            ++ "  ┌─ WARNING ────────────────────────────────────────────────────────────┐\n"
+            ++ "  │ Listening on {s: <55} │\n"
+            ++ "  │ Without a TLS reverse proxy in front, EVERYTHING travels in          │\n"
+            ++ "  │ cleartext: the token, your prompts, the model's output, tool         │\n"
+            ++ "  │ results. Use only on a network you trust. See docs/remote.md.        │\n"
+            ++ "  └──────────────────────────────────────────────────────────────────────┘\n\n",
+            .{opts.host},
+        );
     }
 
     if (!no_browser) {
@@ -1109,6 +1128,10 @@ pub fn main(init: std.process.Init) !void {
     var mode_gui = false;
     var gui_opts = gui_server.Options{};
     var gui_no_browser = false;
+    var gui_allow_origins = std.array_list.Managed([]const u8).init(alloc);
+    defer gui_allow_origins.deinit();
+    var gui_allow_hosts = std.array_list.Managed([]const u8).init(alloc);
+    defer gui_allow_hosts.deinit();
     if (argv.items.len >= 2 and std.mem.eql(u8, argv.items[1], "gui")) {
         mode_gui = true;
         // Consume only the GUI's own flags; everything else (-m, --provider,
@@ -1130,6 +1153,25 @@ pub fn main(init: std.process.Init) !void {
                 gui_opts.host = argv.items[gi];
             } else if (std.mem.eql(u8, a, "--no-browser")) {
                 gui_no_browser = true;
+            } else if (std.mem.eql(u8, a, "--allow-hosts") and gi + 1 < argv.items.len) {
+                // Comma-separated host:port names to accept behind a proxy.
+                gi += 1;
+                var it = std.mem.splitScalar(u8, argv.items[gi], ',');
+                while (it.next()) |h| {
+                    const trimmed = std.mem.trim(u8, h, " ");
+                    if (trimmed.len == 0) continue;
+                    try gui_allow_hosts.append(trimmed);
+                }
+            } else if (std.mem.eql(u8, a, "--allow-origin") and gi + 1 < argv.items.len) {
+                // Comma-separated list; split into borrowed slices (they
+                // point into argv memory, which outlives the server).
+                gi += 1;
+                var it = std.mem.splitScalar(u8, argv.items[gi], ',');
+                while (it.next()) |o| {
+                    const trimmed = std.mem.trim(u8, o, " ");
+                    if (trimmed.len == 0) continue;
+                    try gui_allow_origins.append(trimmed);
+                }
             } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
                 printUsage();
                 return;
@@ -1142,6 +1184,8 @@ pub fn main(init: std.process.Init) !void {
         // Swap: argv now holds [prog, …rest] with its own copies; the
         // original list (including the consumed --port/--host values) is
         // freed by the defer.
+        gui_opts.allow_origins = gui_allow_origins.items;
+        gui_opts.allow_hosts = gui_allow_hosts.items;
         gui_original = argv;
         argv = rest;
     }
@@ -2111,7 +2155,7 @@ pub fn main(init: std.process.Init) !void {
         // The GUI is non-interactive on this terminal and needs the MCP
         // handshake finished before the first prompt (same as print mode).
         if (mcp_connect) |*mc| mc.finish();
-        runGui(alloc, io, &session, &cfg, sessions_dir, cwd_abs, gui_opts, gui_no_browser);
+        runGui(alloc, io, &session, &cfg, sessions_dir, cwd_abs, gui_opts, gui_no_browser, init.minimal.environ);
         return;
     }
     if (print_mode) {

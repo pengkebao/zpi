@@ -25,10 +25,17 @@ pub const Config = struct {
     /// Extra origins permitted to call the API (remote mode). Same-origin is
     /// always allowed.
     allowed_origins: []const []const u8 = &.{},
+    /// Bound to a wildcard (0.0.0.0 / ::): the server is reachable under
+    /// any IP or proxy name, so Host cannot be pinned. The token is still
+    /// required on every request; Origin is still checked in remote mode.
+    /// (DNS rebinding is defeated by the token — an attacker's page cannot
+    /// read it — rather than by Host.)
+    any_host: bool = false,
     /// Set when listening on a non-loopback address: Origin checks apply.
     remote: bool = false,
-    /// Connection is HTTPS (direct TLS or X-Forwarded-Proto: https) → cookie
-    /// gets `Secure`.
+    /// Fallback for the cookie's `Secure` attribute when a request carries
+    /// no X-Forwarded-Proto (direct TLS is not supported by the server, so
+    /// in practice this is only set behind a proxy that strips the header).
     tls: bool = false,
 };
 
@@ -55,6 +62,16 @@ pub const Request = struct {
     forwarded_proto: ?[]const u8 = null,
 };
 
+/// Exactly 32 lowercase hex characters — the only shape `setFixedToken`
+/// accepts.
+pub fn isTokenFormat(s: []const u8) bool {
+    if (s.len != 32) return false;
+    for (s) |c| {
+        if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return false;
+    }
+    return true;
+}
+
 pub fn generateToken(io: std.Io, buf: *[32]u8) []const u8 {
     var raw: [16]u8 = undefined;
     io.random(&raw);
@@ -66,13 +83,21 @@ pub fn generateToken(io: std.Io, buf: *[32]u8) []const u8 {
     return buf[0..32];
 }
 
-/// Cookie header value for `?token=` handoff.
-pub fn cookieHeader(cfg: Config, buf: []u8) []const u8 {
+/// Cookie header value for the `?token=` handoff. `tls` = the request
+/// arrived over HTTPS (per X-Forwarded-Proto or the config fallback) → the
+/// cookie carries `Secure` so the browser never sends it over plain HTTP.
+pub fn cookieHeader(cfg: Config, tls: bool, buf: []u8) []const u8 {
     return std.fmt.bufPrint(buf, "{s}={s}; Path=/; HttpOnly; SameSite=Strict{s}", .{
         COOKIE_NAME,
         cfg.token,
-        if (cfg.tls) "; Secure" else "",
+        if (tls or cfg.tls) "; Secure" else "",
     }) catch "";
+}
+
+/// True when THIS request is HTTPS: the proxy said so, or the config
+/// forces it.
+pub fn requestIsTls(cfg: Config, req: Request) bool {
+    return isTls(req.forwarded_proto) or cfg.tls;
 }
 
 /// Decide what to do with one request. `path_needs_auth` lets the caller
@@ -107,6 +132,7 @@ pub fn decide(cfg: Config, req: Request, path_needs_auth: bool) Decision {
 }
 
 fn hostAllowed(cfg: Config, host: ?[]const u8) bool {
+    if (cfg.any_host) return true;
     const h = host orelse return false;
     for (cfg.allowed_hosts) |a| {
         if (std.ascii.eqlIgnoreCase(h, a)) return true;
@@ -231,6 +257,16 @@ test "?token= on a GET → redirect to the clean path; wrong token → unauthori
     try std.testing.expect(decide(T.cfg, r, true) == .unauthorized);
 }
 
+test "wildcard bind: any Host passes, token still required" {
+    const wild = Config{ .token = T.cfg.token, .allowed_hosts = &.{}, .any_host = true, .remote = true };
+    var r = T.req("GET", "/", "192.168.1.189:4000");
+    try std.testing.expect(decide(wild, r, true) == .unauthorized); // Host ok, no token
+    r.cookie = "zpi_token=" ++ T.cfg.token;
+    try std.testing.expect(decide(wild, r, true) == .allow);
+    r.host = "my-proxy.example:443";
+    try std.testing.expect(decide(wild, r, true) == .allow);
+}
+
 test "remote mode: foreign Origin → forbidden; same-origin / allowed → ok" {
     const remote = Config{
         .token = T.cfg.token,
@@ -259,12 +295,19 @@ test "local mode ignores Origin" {
 
 test "cookie header: HttpOnly + SameSite=Strict; Secure only on TLS" {
     var buf: [256]u8 = undefined;
-    const local = cookieHeader(T.cfg, &buf);
+    const local = cookieHeader(T.cfg, false, &buf);
     try std.testing.expectEqualStrings("zpi_token=0123456789abcdef0123456789abcdef; Path=/; HttpOnly; SameSite=Strict", local);
     var tls_cfg = T.cfg;
     tls_cfg.tls = true;
-    const secure = cookieHeader(tls_cfg, &buf);
+    const secure = cookieHeader(tls_cfg, false, &buf);
     try std.testing.expect(std.mem.endsWith(u8, secure, "; Secure"));
+    // Per-request X-Forwarded-Proto: https → Secure even with cfg.tls = false
+    var r = T.req("GET", "/", "127.0.0.1:4000");
+    r.forwarded_proto = "https";
+    try std.testing.expect(requestIsTls(T.cfg, r));
+    try std.testing.expect(std.mem.endsWith(u8, cookieHeader(T.cfg, requestIsTls(T.cfg, r), &buf), "; Secure"));
+    r.forwarded_proto = "http";
+    try std.testing.expect(!requestIsTls(T.cfg, r));
 }
 
 test "generateToken: 32 hex chars, two calls differ" {
@@ -275,6 +318,15 @@ test "generateToken: 32 hex chars, two calls differ" {
     try std.testing.expectEqual(@as(usize, 32), ta.len);
     for (ta) |c| try std.testing.expect(std.ascii.isHex(c));
     try std.testing.expect(!std.mem.eql(u8, ta, tb));
+}
+
+test "isTokenFormat: 32 lowercase hex only" {
+    try std.testing.expect(isTokenFormat("0123456789abcdef0123456789abcdef"));
+    try std.testing.expect(!isTokenFormat("0123456789ABCDEF0123456789ABCDEF")); // uppercase
+    try std.testing.expect(!isTokenFormat("0123456789abcdef0123456789abcde")); // 31
+    try std.testing.expect(!isTokenFormat("0123456789abcdef0123456789abcdef00")); // 34
+    try std.testing.expect(!isTokenFormat(""));
+    try std.testing.expect(!isTokenFormat("z123456789abcdef0123456789abcdef"));
 }
 
 test "helpers: cookieValue / queryToken / isTls" {

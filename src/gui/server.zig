@@ -90,7 +90,7 @@ pub const GuiServer = struct {
     token_buf: [32]u8 = undefined,
     token: []const u8 = "",
     /// host:port strings accepted by the Host check, computed at listen().
-    hosts_buf: [4][]const u8 = undefined,
+    hosts_buf: [12][]const u8 = undefined,
     auth_cfg: auth.Config = undefined,
     quitting: std.atomic.Value(bool) = .init(false),
     accept_thread: ?std.Thread = null,
@@ -100,6 +100,16 @@ pub const GuiServer = struct {
         var self = GuiServer{ .alloc = alloc, .io = io, .opts = opts, .hub = sse.SseHub.init(alloc), .rpc = rpc };
         self.token = auth.generateToken(io, &self.token_buf);
         return self;
+    }
+
+    /// Pin the token (e.g. from `ZPI_GUI_TOKEN` for a long-running service
+    /// whose URL must survive restarts). Must be 32 hex chars; anything
+    /// else is ignored so a typo cannot weaken the token.
+    pub fn setFixedToken(self: *GuiServer, candidate: []const u8) bool {
+        if (!auth.isTokenFormat(candidate)) return false;
+        @memcpy(&self.token_buf, candidate);
+        self.token = self.token_buf[0..32];
+        return true;
     }
 
     /// Fill hosts_buf / auth_cfg once the port is known.
@@ -119,11 +129,13 @@ pub const GuiServer = struct {
             self.hosts_buf[n] = h;
             n += 1;
         }
+        const wildcard = std.mem.eql(u8, self.opts.host, "0.0.0.0") or std.mem.eql(u8, self.opts.host, "::") or std.mem.eql(u8, self.opts.host, "::0");
         self.auth_cfg = .{
             .token = self.token,
             .allowed_hosts = self.hosts_buf[0..n],
             .allowed_origins = self.opts.allow_origins,
             .remote = remote,
+            .any_host = wildcard,
         };
     }
 
@@ -201,12 +213,21 @@ pub const GuiServer = struct {
     /// with a 303 to the clean path and sets the cookie, so the token lives
     /// in the URL only for this one navigation.
     pub fn url(self: *GuiServer, buf: []u8) []const u8 {
-        return std.fmt.bufPrint(buf, "http://{s}:{d}/?token={s}", .{ self.opts.host, self.bound_port, self.token }) catch "";
+        return self.urlWith(self.opts.host, buf);
     }
 
     /// Same, without the token (for /api/health probing and the banner).
     pub fn baseUrl(self: *GuiServer, buf: []u8) []const u8 {
-        return std.fmt.bufPrint(buf, "http://{s}:{d}/", .{ self.opts.host, self.bound_port }) catch "";
+        return self.baseUrlWith(self.opts.host, buf);
+    }
+
+    /// `host` may differ from the bound address (0.0.0.0 → 127.0.0.1).
+    pub fn urlWith(self: *GuiServer, host: []const u8, buf: []u8) []const u8 {
+        return std.fmt.bufPrint(buf, "http://{s}:{d}/?token={s}", .{ host, self.bound_port, self.token }) catch "";
+    }
+
+    pub fn baseUrlWith(self: *GuiServer, host: []const u8, buf: []u8) []const u8 {
+        return std.fmt.bufPrint(buf, "http://{s}:{d}/", .{ host, self.bound_port }) catch "";
     }
 
     /// A JsonSink that broadcasts every line to the SSE hub. Plug it into
@@ -267,7 +288,7 @@ pub const GuiServer = struct {
                 },
                 .redirect => |location| {
                     var ck: [256]u8 = undefined;
-                    const ck_val = auth.cookieHeader(self.auth_cfg, &ck);
+                    const ck_val = auth.cookieHeader(self.auth_cfg, auth.requestIsTls(self.auth_cfg, parseAuthRequest(req)), &ck);
                     try req.respond("", .{
                         .status = .see_other,
                         .extra_headers = &.{
@@ -286,7 +307,10 @@ pub const GuiServer = struct {
                 try req.respond("{\"error\":\"method_not_allowed\"}", .{ .status = .method_not_allowed, .extra_headers = &common_headers });
                 return true;
             }
-            const body = try std.fmt.allocPrint(self.alloc, "{{\"ok\":true,\"version\":\"{s}\",\"commit\":\"{s}\"}}", .{ build_version, build_commit });
+            const areq = parseAuthRequest(req);
+            const body = try std.fmt.allocPrint(self.alloc, "{{\"ok\":true,\"version\":\"{s}\",\"commit\":\"{s}\",\"remote\":{},\"tls\":{}}}", .{
+                build_version, build_commit, self.auth_cfg.remote, auth.requestIsTls(self.auth_cfg, areq),
+            });
             defer self.alloc.free(body);
             try req.respond(body, .{ .extra_headers = &common_headers });
             return true;
