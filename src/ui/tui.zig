@@ -5263,12 +5263,25 @@ pub const TUI = struct {
         return .{
             .utf8_out = terminal.console_utf8,
             .utf8_in = terminal.console_utf8,
-            .vt = if (builtin.os.tag == .windows)
-                (terminal.vt_state == .calibrated or terminal.vt_state == .already_on)
-            else
-                true,
+            .vt = terminal.vtAvailable(),
             .cjk_calibrated = terminal.vt_state == .calibrated,
         };
+    }
+
+    /// Match the theme's colour output to what the terminal can show.
+    /// Probe → ColorDepth → theme re-bakes its SGR strings once. Runs before
+    /// the first frame; regular mode on a 256-colour TERM gets 256-colour
+    /// SGR instead of truecolour sequences the terminal would ignore or
+    /// print raw.
+    pub fn applyColorDepth(environ: std.process.Environ) void {
+        terminal.enableVirtualTerminal();
+        const report = terminal_probe.probe(environ, platform.envGet, consoleSetupFromTerminal());
+        theme.color_depth = switch (report.color) {
+            .truecolor => .truecolor,
+            .@"256" => .@"256",
+            .@"16" => .@"16",
+        };
+        theme.refreshDepth();
     }
 
     /// Enter raw mode + alt-screen, hide the cursor.
