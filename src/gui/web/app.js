@@ -1,0 +1,340 @@
+// zpi GUI entry — connection, commands, and the wiring between them.
+//
+// One EventSource carries everything: agent events and RPC responses.
+// Commands go over POST /api/rpc and come back on that stream, matched
+// by id. The reducer (state.js) is the only writer; Renderer (render.js)
+// is the only DOM writer.
+
+import { initialState, reduce, appendUser, appendSystem } from './state.js';
+import { Renderer } from './render.js';
+
+const state = initialState();
+const r = new Renderer(state, document);
+let es = null;
+let pending = new Map();   // id -> resolve
+let rpcSeq = 0;
+let lastPrompt = null;
+let booted = false;
+
+// ---- RPC ----------------------------------------------------------------
+
+function rpc(type, params = {}) {
+  return new Promise((resolve) => {
+    const id = `c${++rpcSeq}`;
+    pending.set(id, resolve);
+    fetch('/api/rpc', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ type, id, ...params }),
+    }).catch(() => {
+      pending.delete(id);
+      resolve({ type: 'response', id, command: type, success: false, error: 'network' });
+    });
+  });
+}
+
+function resolvePending(ev) {
+  const fn = pending.get(ev.id);
+  if (fn) {
+    pending.delete(ev.id);
+    fn(ev);
+  }
+}
+
+// ---- SSE ----------------------------------------------------------------
+
+function connect() {
+  es = new EventSource('/api/events');
+  es.onopen = () => {
+    const was = state.connected;
+    state.connected = true;
+    paint();
+    // First connect: now that this stream is subscribed, the RPC responses
+    // to boot() are guaranteed to arrive on it. A reconnect after a drop
+    // re-syncs instead (events may have been missed).
+    if (!was) {
+      if (booted) resync(); else { booted = true; refreshAll(); }
+    }
+  };
+  es.onerror = () => { state.connected = false; paint(); };
+  es.onmessage = (e) => {
+    let ev;
+    try { ev = JSON.parse(e.data); } catch { return; }
+    const inner = ev.event || ev;
+    reduce(state, inner);
+    if (inner.type === 'response') resolvePending(inner);
+    if (state.needsResync) { state.needsResync = false; resync(); }
+    paint();
+  };
+}
+
+// After a gap (or a reconnect with a lost Last-Event-ID) rebuild the
+// transcript from the server's own history.
+async function resync() {
+  const r1 = await rpc('get_state');
+  if (r1.success) reduce(state, r1);
+  const r2 = await rpc('get_messages');
+  if (r2.success) reduce(state, r2);
+  paint();
+}
+
+// ---- boot ---------------------------------------------------------------
+
+async function boot() {
+  paint();
+  try {
+    const h = await (await fetch('/api/health')).json();
+    state.health = h;
+    if (h.remote && !h.tls) state.banner = '未加密连接 — 仅在可信网络中使用';
+    state.zeroModel = false; // until get_state says otherwise
+  } catch { /* offline */ }
+  paint();
+  connect();
+}
+
+async function refreshAll() {
+  const [s, sess, models, levels, cmds] = await Promise.all([
+    rpc('get_state'),
+    rpc('list_sessions'),
+    rpc('get_available_models'),
+    rpc('get_available_thinking_levels'),
+    rpc('get_commands'),
+  ]);
+  if (s.success) reduce(state, s);
+  if (sess.success) reduce(state, sess);
+  if (models.success) reduce(state, models);
+  if (levels.success) reduce(state, levels);
+  if (cmds.success) reduce(state, cmds);
+  // Restore the last session. The server remembers which session it was
+  // on (get_state.sessionId), but its history is not in the stream — fetch
+  // it. If the server has none yet, switch to the last-used one.
+  const last = localStorage.getItem('zpi.session');
+  if (!state.session?.id && state.sessions.length) {
+    const pick = state.sessions.find((x) => x.id === last) || state.sessions[0];
+    if (pick) await selectSession(pick, true);
+  } else if (state.session?.id) {
+    const cur = state.sessions.find((x) => x.id === state.session.id);
+    if (cur && cur.messageCount > 0) {
+      const r2 = await rpc('get_messages');
+      if (r2.success) reduce(state, r2);
+    }
+    // Keep the sidebar's active state in sync with the server's session.
+    if (cur) localStorage.setItem('zpi.session', cur.id);
+  }
+  paint();
+}
+
+// ---- actions ------------------------------------------------------------
+
+async function send(text) {
+  if (!text.trim() || state.streaming || state.lock || state.zeroModel) return;
+  lastPrompt = text;
+  appendUser(state, text);
+  paint();
+  await rpc('prompt', { message: text });
+}
+
+async function stop() {
+  await rpc('abort');
+}
+
+async function selectSession(x, quiet) {
+  const r1 = await rpc('switch_session', { name: x.path }); // pi rpc: `name` carries the path
+  if (!r1.success) { paint(); return; }
+  localStorage.setItem('zpi.session', x.id);
+  const r2 = await rpc('get_messages');
+  if (r2.success) reduce(state, r2);
+  const r3 = await rpc('get_state');
+  if (r3.success) reduce(state, r3);
+  if (!quiet) appendSystem(state, `已切换到会话 ${x.name || x.id.slice(0, 8)}`);
+  paint();
+}
+
+async function newSession() {
+  const r1 = await rpc('new_session');
+  if (r1.success) localStorage.removeItem('zpi.session');
+  const r2 = await rpc('list_sessions');
+  if (r2.success) reduce(state, r2);
+  paint();
+}
+
+async function setModel(ref) {
+  const r1 = await rpc('set_model', { modelId: ref });
+  const r2 = await rpc('get_available_thinking_levels');
+  if (r2.success) reduce(state, r2);
+  paint();
+}
+
+// ---- paint ---------------------------------------------------------------
+
+let scheduled = false;
+function paint() {
+  if (scheduled) return;
+  scheduled = true;
+  requestAnimationFrame(() => {
+    scheduled = false;
+    r.transcript();
+    r.chrome();
+    r.models(state.models, state.model);
+    r.thinkingLevels(state.thinkingLevels, state.thinking);
+    r.sessions();
+  });
+}
+
+// ---- input ---------------------------------------------------------------
+
+const input = document.getElementById('input');
+const sendBtn = document.getElementById('send');
+let composing = false;
+let paletteIdx = 0;
+
+input.addEventListener('compositionstart', () => { composing = true; });
+input.addEventListener('compositionend', () => { composing = false; });
+input.addEventListener('input', () => {
+  autosize();
+  if (input.value.startsWith('/')) showPalette(input.value.slice(1)); else hidePalette();
+});
+input.addEventListener('keydown', (e) => {
+  if (composing || e.isComposing) return; // IME: Enter confirms the candidate
+  if (paletteOpen()) {
+    if (e.key === 'ArrowDown') { e.preventDefault(); movePalette(1); return; }
+    if (e.key === 'ArrowUp') { e.preventDefault(); movePalette(-1); return; }
+    if (e.key === 'Escape') { e.preventDefault(); hidePalette(); return; }
+    if (e.key === 'Enter') { e.preventDefault(); pickPalette(); return; }
+  }
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    const v = input.value;
+    input.value = '';
+    autosize();
+    hidePalette();
+    send(v);
+  }
+});
+sendBtn.addEventListener('click', () => { if (state.streaming) stop(); else { const v = input.value; input.value = ''; autosize(); send(v); } });
+
+function autosize() {
+  input.style.height = 'auto';
+  input.style.height = Math.min(input.scrollHeight, window.innerHeight * 0.4) + 'px';
+}
+
+// ---- command palette ------------------------------------------------------
+
+const palette = document.getElementById('cmd-palette');
+function paletteOpen() { return !palette.hidden; }
+function showPalette(q) {
+  const all = state.commands.length ? state.commands : [
+    { name: 'new', desc: '新会话' }, { name: 'help', desc: '帮助' },
+  ];
+  const items = all.filter((c) => !q || c.name.startsWith(q)).slice(0, 12);
+  if (!items.length) { hidePalette(); return; }
+  paletteIdx = 0;
+  palette.textContent = '';
+  items.forEach((c, i) => {
+    const d = document.createElement('div');
+    d.className = 'cmd' + (i === 0 ? ' sel' : '');
+    d.innerHTML = `<span class="n"></span><span class="d"></span>`;
+    d.querySelector('.n').textContent = '/' + c.name;
+    d.querySelector('.d').textContent = c.description || c.desc || '';
+    d.addEventListener('mousedown', (e) => { e.preventDefault(); paletteIdx = i; pickPalette(); });
+    palette.appendChild(d);
+  });
+  palette.hidden = false;
+}
+function hidePalette() { palette.hidden = true; palette.textContent = ''; }
+function movePalette(d) {
+  const items = [...palette.children];
+  if (!items.length) return;
+  paletteIdx = (paletteIdx + d + items.length) % items.length;
+  items.forEach((el, i) => el.classList.toggle('sel', i === paletteIdx));
+}
+function pickPalette() {
+  const el = palette.children[paletteIdx];
+  if (!el) return;
+  const name = el.querySelector('.n').textContent.slice(1);
+  input.value = '';
+  hidePalette();
+  runCommand(name);
+}
+async function runCommand(name) {
+  switch (name) {
+    case 'new': await newSession(); return;
+    case 'help':
+      appendSystem(state, '命令：/new 新会话 · /model 切换模型（工具条）· /compact 压缩上下文 · /clear 清空显示');
+      paint(); return;
+    case 'clear': state.messages = []; paint(); return;
+    case 'compact': { const r1 = await rpc('compact'); if (!r1.success) appendSystem(state, `compact: ${r1.error || 'failed'}`); paint(); return; }
+    default: {
+      // Pass through to the agent's own slash commands (if any).
+      const r1 = await rpc('prompt', { message: '/' + name });
+      if (!r1.success) appendSystem(state, `/${name}: ${r1.error || 'unknown command'}`);
+      paint();
+    }
+  }
+}
+
+// ---- chrome wiring ---------------------------------------------------------
+
+r.onSelectSession = (x) => selectSession(x);
+r.onApprove = async (callId, allow) => {
+  await fetch('/api/approve', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ callId, allow }),
+  });
+};
+r.onRetry = (text) => send(text);
+
+document.getElementById('new-session').addEventListener('click', newSession);
+document.getElementById('model').addEventListener('change', (e) => setModel(e.target.value));
+document.getElementById('thinking').addEventListener('change', (e) => rpc('set_thinking_level', { level: e.target.value }));
+document.getElementById('approval').addEventListener('change', (e) => rpc('set_approval', { enabled: e.target.checked }));
+document.getElementById('toggle-right').addEventListener('click', () => {
+  const right = document.getElementById('side-right');
+  right.hidden = !right.hidden;
+  document.querySelector('.shell').classList.toggle('no-right', right.hidden);
+});
+document.querySelector('.shell').classList.add('no-right');
+document.getElementById('side-right').hidden = true;
+// Narrow screens: the sidebar is a drawer; the ☰ affordance toggles it.
+document.querySelector('.chat-head').addEventListener('click', (e) => {
+  if (e.target.closest('button')) return;
+  const left = document.getElementById('side-left');
+  if (window.innerWidth <= 900) left.classList.toggle('open');
+});
+document.getElementById('transcript').addEventListener('click', () => {
+  document.getElementById('side-left').classList.remove('open');
+});
+
+// copy buttons on code blocks (delegated: blocks are re-rendered)
+document.getElementById('transcript').addEventListener('click', (e) => {
+  const b = e.target.closest('.copy-code');
+  if (!b) return;
+  const code = b.parentElement.querySelector('code')?.textContent || '';
+  navigator.clipboard?.writeText(code);
+  b.textContent = '已复制';
+  setTimeout(() => { b.textContent = '复制'; }, 1200);
+});
+
+// ---- zero-model onboarding ---------------------------------------------------
+
+const origTranscript = r.transcript.bind(r);
+r.transcript = function () {
+  origTranscript();
+  const w = this.el.welcome;
+  if (state.zeroModel) {
+    w.hidden = false;
+    w.innerHTML = `
+      <div class="onboarding">
+        <h1>还没有配置模型</h1>
+        <p>zpi 和 pi 共用配置。在终端里运行 <code>zpi</code> 然后 <code>/login &lt;provider&gt;</code>，或在
+        <code>~/.pi/agent/models.json</code> 里添加一个供应商。</p>
+        <p>配置好后刷新这个页面。文档：<a href="https://pi.dev/providers" target="_blank" rel="noopener">pi.dev/providers</a></p>
+      </div>`;
+    w.classList.add('onboard');
+  } else if (w.classList.contains('onboard')) {
+    w.classList.remove('onboard');
+    w.innerHTML = `<div class="welcome-logo" aria-hidden="true">▀▀█</div><h1>zpi</h1><p>pi coding agent 的 Zig 实现。在下面输入，或用 <kbd>/</kbd> 查看命令。</p>`;
+  }
+};
+
+boot();
