@@ -726,6 +726,18 @@ pub const SessionInfo = struct {
     modified_ms: i64 = 0,
 };
 
+/// Free a list returned by `listForCwd`.
+pub fn freeSessionInfos(alloc: std.mem.Allocator, list: []SessionInfo) void {
+    for (list) |info| {
+        alloc.free(info.path);
+        alloc.free(info.id);
+        if (info.name) |n| alloc.free(n);
+        if (info.first_message) |fm| alloc.free(fm);
+        alloc.free(info.timestamp);
+    }
+    alloc.free(list);
+}
+
 /// Aggregated /session info (pi session stats shape).
 pub const SessionStats = struct {
     messages_total: usize = 0,

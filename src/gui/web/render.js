@@ -1,0 +1,362 @@
+// zpi GUI render — block-granular DOM updates over `state`.
+//
+// Each transcript item owns one element (keyed by item.id). Streaming
+// only touches the last element's text; everything else is appended or
+// patched in place, so a 1000-message transcript never relayouts as a
+// whole. Items are rendered as plain text while streaming and markdown
+// once final.
+
+import { renderMarkdown } from './markdown.js';
+
+export class Renderer {
+  constructor(state, doc) {
+    this.state = state;
+    this.doc = doc;
+    this.nodes = new Map();      // item.id -> element
+    this.renderedText = new Map(); // item.id -> last text rendered
+    this.expanded = new Set();   // tool item ids the user opened
+    this.el = {
+      transcript: doc.getElementById('transcript'),
+      welcome: doc.getElementById('welcome'),
+      sessions: doc.getElementById('sessions'),
+      sessionsEmpty: doc.getElementById('sessions-empty'),
+      sessionTitle: doc.getElementById('session-title'),
+      cwd: doc.getElementById('cwd'),
+      conn: doc.getElementById('conn'),
+      model: doc.getElementById('model'),
+      thinking: doc.getElementById('thinking'),
+      approval: doc.getElementById('approval'),
+      input: doc.getElementById('input'),
+      send: doc.getElementById('send'),
+      composer: doc.getElementById('composer'),
+      banner: doc.getElementById('banner'),
+      sideLeft: doc.getElementById('side-left'),
+      sideRight: doc.getElementById('side-right'),
+    };
+    this.onApprove = null;       // (callId, allow) => void
+    this.onRetry = null;         // (text) => void
+  }
+
+  // ---- full pass (cheap: diff by id) ----------------------------------
+
+  transcript() {
+    const { transcript, welcome } = this.el;
+    const items = this.state.messages;
+    welcome.hidden = items.length > 0 && !this.state.zeroModel;
+
+    // Remove nodes for items that vanished (new session / switch).
+    const live = new Set(items.map((i) => i.id));
+    for (const [id, node] of this.nodes) {
+      if (!live.has(id)) {
+        node.remove();
+        this.nodes.delete(id);
+        this.renderedText.delete(id);
+      }
+    }
+
+    // Append / patch in order.
+    let prev = null;
+    let appended = false;
+    for (const item of items) {
+      let node = this.nodes.get(item.id);
+      if (!node) {
+        node = this.build(item);
+        this.nodes.set(item.id, node);
+        appended = true;
+      }
+      // Keep DOM order in sync (history load may insert before existing).
+      const expected = prev ? prev.nextSibling : transcript.firstElementChild === welcome ? welcome.nextSibling : transcript.firstElementChild;
+      if (node !== expected) transcript.insertBefore(node, expected);
+      this.patch(item, node);
+      prev = node;
+    }
+    if (appended || this.state.streaming) this.scroll();
+  }
+
+  build(item) {
+    const d = this.doc;
+    switch (item.kind) {
+      case 'user': {
+        const el = d.createElement('div');
+        el.className = 'msg user';
+        return el;
+      }
+      case 'assistant': {
+        const el = d.createElement('div');
+        el.className = 'msg assistant';
+        el.innerHTML = '<div class="body"></div><span class="flag-aborted" hidden>已中断</span>';
+        return el;
+      }
+      case 'system': {
+        const el = d.createElement('div');
+        el.className = 'msg system';
+        return el;
+      }
+      case 'error': {
+        const el = d.createElement('div');
+        el.className = 'msg error';
+        el.innerHTML = '<div class="box"><span class="lbl">错误</span><span class="t"></span></div>';
+        return el;
+      }
+      case 'thinking': {
+        const el = d.createElement('details');
+        el.className = 'thinking';
+        el.innerHTML = '<summary>思考</summary><div class="body"></div>';
+        return el;
+      }
+      case 'tool': {
+        const el = d.createElement('div');
+        el.className = 'tool running';
+        el.innerHTML =
+          '<button class="tool-head" aria-expanded="false">' +
+          '<span class="mark">▸</span><span class="name"></span><span class="args"></span>' +
+          '<span class="st"></span><span class="dur"></span></button>' +
+          '<div class="tool-body" hidden></div>';
+        const head = el.querySelector('.tool-head');
+        head.addEventListener('click', () => {
+          const open = !this.expanded.has(item.id);
+          if (open) this.expanded.add(item.id); else this.expanded.delete(item.id);
+          this.patchToolBody(item, el);
+        });
+        return el;
+      }
+      default: {
+        const el = d.createElement('div');
+        el.className = 'msg system';
+        return el;
+      }
+    }
+  }
+
+  patch(item, node) {
+    const last = this.renderedText.get(item.id);
+    switch (item.kind) {
+      case 'user':
+      case 'system':
+        if (last !== item.text) {
+          node.textContent = item.text;
+          this.renderedText.set(item.id, item.text);
+        }
+        return;
+      case 'assistant': {
+        node.hidden = item.quiet && !item.text;
+        const body = node.querySelector('.body');
+        if (item.open) {
+          // streaming: plain text + cursor, no markdown re-parse per token
+          const t = item.text + '\u200b';
+          if (last !== t) {
+            body.textContent = item.text;
+            if (!body.querySelector('.cursor')) {
+              const c = this.doc.createElement('span');
+              c.className = 'cursor';
+              body.appendChild(c);
+            }
+            this.renderedText.set(item.id, t);
+          }
+        } else if (last !== item.text) {
+          body.innerHTML = renderMarkdown(item.text);
+          this.renderedText.set(item.id, item.text);
+        }
+        node.querySelector('.flag-aborted').hidden = !item.aborted;
+        return;
+      }
+      case 'error': {
+        const t = item.text;
+        if (last !== t) {
+          node.querySelector('.t').textContent = t;
+          if (item.retryOf && !node.querySelector('button')) {
+            const b = this.doc.createElement('button');
+            b.className = 'btn';
+            b.textContent = '重试';
+            b.addEventListener('click', () => this.onRetry && this.onRetry(item.retryOf));
+            node.querySelector('.box').appendChild(b);
+          }
+          this.renderedText.set(item.id, t);
+        }
+        return;
+      }
+      case 'thinking': {
+        const body = node.querySelector('.body');
+        if (last !== item.text) {
+          body.textContent = item.text;
+          node.open = item.open && item.text.length < 4000;
+          this.renderedText.set(item.id, item.text);
+        }
+        return;
+      }
+      case 'tool':
+        this.patchTool(item, node);
+        return;
+      default:
+        return;
+    }
+  }
+
+  patchTool(item, node) {
+    const key = `${item.status}|${item.dur}|${item.args}|${item.name}`;
+    if (this.renderedText.get(item.id) !== key) {
+      node.className = `tool ${item.status}`;
+      node.querySelector('.name').textContent = item.name;
+      node.querySelector('.args').textContent = summarize(item.name, item.args);
+      const st = node.querySelector('.st');
+      st.textContent =
+        item.status === 'running' ? '⟳' :
+        item.status === 'pending' ? '等待审批' :
+        item.status === 'failed' ? '✗ 失败' : '✓';
+      st.classList.toggle('spin', item.status === 'running');
+      node.querySelector('.dur').textContent = item.dur != null ? `${(item.dur / 1000).toFixed(1)}s` : '';
+      this.renderedText.set(item.id, key);
+    }
+    if (this.expanded.has(item.id)) this.patchToolBody(item, node);
+  }
+
+  patchToolBody(item, node) {
+    const body = node.querySelector('.tool-body');
+    const head = node.querySelector('.tool-head');
+    const open = this.expanded.has(item.id);
+    head.setAttribute('aria-expanded', String(open));
+    body.hidden = !open;
+    if (!open) return;
+    const d = this.doc;
+    body.textContent = '';
+    const pre = (label, text) => {
+      const k = d.createElement('div'); k.className = 'k'; k.textContent = label;
+      const p = d.createElement('pre'); p.textContent = text;
+      body.appendChild(k); body.appendChild(p);
+    };
+    pre('参数', prettyArgs(item.args));
+    if (item.output) pre('输出', item.output);
+    if (item.status === 'pending') {
+      const row = d.createElement('div'); row.className = 'tool-approve';
+      const ok = d.createElement('button'); ok.className = 'btn primary'; ok.textContent = '允许';
+      const no = d.createElement('button'); no.className = 'btn danger'; no.textContent = '拒绝';
+      ok.addEventListener('click', () => this.onApprove && this.onApprove(item.callId, true));
+      no.addEventListener('click', () => this.onApprove && this.onApprove(item.callId, false));
+      row.appendChild(ok); row.appendChild(no);
+      body.appendChild(row);
+    }
+  }
+
+  scroll() {
+    const t = this.el.transcript;
+    // Only follow the stream when the user is near the bottom.
+    const near = t.scrollHeight - t.scrollTop - t.clientHeight < 160;
+    if (near) t.scrollTop = t.scrollHeight;
+  }
+
+  // ---- chrome --------------------------------------------------------
+
+  chrome() {
+    const s = this.state;
+    this.el.conn.textContent = s.connected ? '已连接' : '连接中…';
+    this.el.conn.dataset.state = s.connected ? 'ok' : 'connecting';
+    this.el.sessionTitle.textContent = s.session?.name || (s.messages.find((m) => m.kind === 'user')?.text || '').slice(0, 30) || '新会话';
+    this.el.cwd.textContent = s.session?.path ? s.session.path.replace(/^.*sessions\//, '') : location.hostname;
+    const ver = this.doc.getElementById('ver');
+    if (ver) ver.textContent = s.health ? `v${s.health.version}` : '';
+    this.el.approval.checked = s.approvalEnabled;
+    this.el.send.textContent = s.streaming ? '■' : '➤';
+    this.el.send.className = s.streaming ? 'send stop' : 'send';
+    this.el.send.title = s.streaming ? '停止' : '发送';
+    const locked = !!s.lock;
+    this.el.composer.classList.toggle('disabled', locked || s.zeroModel);
+    this.el.input.disabled = locked || s.zeroModel;
+    this.el.input.placeholder = locked ? '此会话正在其它窗口中使用' : (s.zeroModel ? '还没有配置模型' : '输入消息…  Shift+Enter 换行');
+
+    if (s.banner && !this.el.banner.textContent) {
+      this.el.banner.textContent = s.banner;
+      this.el.banner.hidden = false;
+    } else if (!s.banner) {
+      this.el.banner.hidden = true;
+    }
+  }
+
+  models(list, current) {
+    const sel = this.el.model;
+    const key = list.map((m) => `${m.provider}/${m.id}`).join('|') + '|' + current;
+    if (sel.dataset.key === key) return;
+    sel.dataset.key = key;
+    sel.textContent = '';
+    const byProv = new Map();
+    for (const m of list) {
+      const p = m.provider || 'model';
+      if (!byProv.has(p)) byProv.set(p, []);
+      byProv.get(p).push(m);
+    }
+    for (const [p, ms] of byProv) {
+      const g = this.doc.createElement('optgroup');
+      g.label = p;
+      for (const m of ms) {
+        const o = this.doc.createElement('option');
+        const ref = `${m.provider}/${m.id}`;
+        o.value = ref; o.textContent = m.id;
+        if (ref === current || m.id === current) o.selected = true;
+        g.appendChild(o);
+      }
+      sel.appendChild(g);
+    }
+    if (!list.length) {
+      const o = this.doc.createElement('option');
+      o.textContent = current || '(无模型)';
+      sel.appendChild(o);
+    }
+  }
+
+  thinkingLevels(levels, current) {
+    const sel = this.el.thinking;
+    const key = levels.join('|') + '|' + current;
+    if (sel.dataset.key === key) return;
+    sel.dataset.key = key;
+    sel.textContent = '';
+    for (const l of levels.length ? levels : ['off', 'minimal', 'low', 'medium', 'high', 'xhigh']) {
+      const o = this.doc.createElement('option');
+      o.value = l; o.textContent = `thinking: ${l}`;
+      if (l === current) o.selected = true;
+      sel.appendChild(o);
+    }
+  }
+
+  sessions() {
+    const nav = this.el.sessions;
+    const s = this.state;
+    const key = s.sessions.map((x) => x.id).join('|') + '|' + (s.session?.id || '');
+    if (nav.dataset.key === key) return;
+    nav.dataset.key = key;
+    nav.textContent = '';
+    const empty = this.doc.createElement('div');
+    empty.className = 'empty'; empty.textContent = '还没有会话';
+    if (!s.sessions.length) { nav.appendChild(empty); return; }
+    for (const x of s.sessions) {
+      const b = this.doc.createElement('button');
+      b.className = 'sess' + (x.id === s.session?.id ? ' active' : '');
+      const title = x.name || x.firstMessage || x.id.slice(0, 8);
+      b.innerHTML = `<span class="t"></span><span class="m"></span>`;
+      b.querySelector('.t').textContent = title;
+      b.querySelector('.m').textContent = `${x.messageCount} 条 · ${x.timestamp?.slice(5, 16).replace('T', ' ')}`;
+      b.addEventListener('click', () => this.onSelectSession && this.onSelectSession(x));
+      nav.appendChild(b);
+    }
+  }
+}
+
+// ---- helpers -------------------------------------------------------------
+
+function summarize(name, argsJson) {
+  let a = argsJson;
+  try { a = JSON.parse(argsJson || '{}'); } catch { return (argsJson || '').slice(0, 80); }
+  switch (name) {
+    case 'read': return a.path || a.file_path || '';
+    case 'write': case 'edit': return a.path || a.file_path || '';
+    case 'bash': return (a.command || '').split('\n')[0].slice(0, 100);
+    case 'grep': return a.pattern ? `${a.pattern}${a.path ? '  ' + a.path : ''}` : '';
+    case 'ls': case 'find': return a.path || a.pattern || '';
+    default: {
+      const s = JSON.stringify(a);
+      return s.length > 80 ? s.slice(0, 77) + '…' : s;
+    }
+  }
+}
+
+function prettyArgs(argsJson) {
+  try { return JSON.stringify(JSON.parse(argsJson || '{}'), null, 2); } catch { return argsJson || ''; }
+}

@@ -304,6 +304,12 @@ pub const Rpc = struct {
         job.text = self.strField(v.value, "message") orelse self.strField(v.value, "command") orelse self.strField(v.value, "customInstructions") orelse self.strField(v.value, "name") orelse self.strField(v.value, "outputPath");
         job.provider = self.strField(v.value, "provider");
         job.name = self.strField(v.value, "modelId") orelse job.name;
+        // switch_session takes a path (pi: `sessionPath`); it must not be
+        // swallowed into `text` by the generic "name" rule above.
+        if (std.mem.eql(u8, type_raw, "switch_session")) {
+            job.name = self.strField(v.value, "sessionPath") orelse self.strField(v.value, "name");
+            job.text = null;
+        }
         job.mode = self.strField(v.value, "mode");
         job.level = self.strField(v.value, "level");
         if (obj.get("enabled")) |e| job.enabled = switch (e) {
@@ -329,6 +335,7 @@ pub const Rpc = struct {
         set_follow_up_mode, compact, set_auto_compaction, bash,
         get_session_stats, export_html, switch_session, clone, get_entries,
         get_tree, get_last_assistant_text, set_session_name, get_messages,
+        list_sessions,
         get_commands, unknown,
     } {
         return if (std.mem.eql(u8, t, "prompt")) .prompt
@@ -359,6 +366,7 @@ pub const Rpc = struct {
         else if (std.mem.eql(u8, t, "set_session_name")) .set_session_name
         else if (std.mem.eql(u8, t, "get_messages")) .get_messages
         else if (std.mem.eql(u8, t, "get_commands")) .get_commands
+        else if (std.mem.eql(u8, t, "list_sessions")) .list_sessions
         else .unknown;
     }
 
@@ -514,6 +522,11 @@ pub const Rpc = struct {
             .get_commands => {
 
                 self.cmdGetCommands(&job) catch {};
+
+            },
+            .list_sessions => {
+
+                self.cmdListSessions(&job) catch {};
 
             },
             .unknown => {
@@ -1010,6 +1023,40 @@ pub const Rpc = struct {
         self.ok(job.id, "set_session_name") catch {};
     }
 
+    /// Sessions for this cwd, newest first (pi --list-sessions shape plus
+    /// the fields the GUI's sidebar needs: id, path, name/first message,
+    /// timestamp, message count).
+    fn cmdListSessions(self: *Rpc, job: *const Job) !void {
+        const list = ss.listForCwd(self.alloc, self.io, self.sessions_dir, self.cwd_abs) catch {
+            self.fail(job.id, "list_sessions", "cannot list sessions") catch {};
+            return;
+        };
+        defer ss.freeSessionInfos(self.alloc, list);
+        var o = std.array_list.Managed(u8).init(self.alloc);
+        defer o.deinit();
+        try o.appendSlice("{\"sessions\":[");
+        for (list, 0..) |info, i| {
+            if (i > 0) try o.append(',');
+            try o.appendSlice("{\"id\":");
+            try escape(&o, info.id);
+            try o.appendSlice(",\"path\":");
+            try escape(&o, info.path);
+            try o.appendSlice(",\"timestamp\":");
+            try escape(&o, info.timestamp);
+            try o.print(",\"messageCount\":{d}", .{info.msg_count});
+            if (info.name) |n| {
+                try o.appendSlice(",\"name\":");
+                try escape(&o, n);
+            } else if (info.first_message) |fm| {
+                try o.appendSlice(",\"firstMessage\":");
+                try escape(&o, fm);
+            }
+            try o.appendSlice("}");
+        }
+        try o.appendSlice("]}");
+        self.okData(job.id, "list_sessions", o.items) catch {};
+    }
+
     fn cmdGetMessages(self: *Rpc, job: *const Job) !void {
         var o = std.array_list.Managed(u8).init(self.alloc);
         defer o.deinit();
@@ -1038,9 +1085,16 @@ pub const Rpc = struct {
                         try o.appendSlice(",\"name\":");
                         try escape(&o, tc.name);
                         try o.appendSlice(",\"arguments\":");
-                        // arguments is (nearly) always valid JSON; fall back
-                        // to escaping when a streaming prefix slipped in.
-                        if (std.json.parseFromSlice(std.json.Value, self.alloc, tc.arguments, .{})) |_| {} else |_| {
+                        // arguments is a JSON object string: emit it verbatim
+                        // so the client receives an object, not a string. If
+                        // it is not valid JSON (a streaming prefix slipped
+                        // in), fall back to a JSON string so the line stays
+                        // parseable. (The old code parsed and then wrote
+                        // NOTHING on success — `"arguments":}` broke every
+                        // get_messages response that carried a tool call.)
+                        if (std.json.parseFromSlice(std.json.Value, self.alloc, tc.arguments, .{})) |_| {
+                            try o.appendSlice(tc.arguments);
+                        } else |_| {
                             try escape(&o, tc.arguments);
                         }
                         try o.append('}');

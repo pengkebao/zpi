@@ -1,0 +1,346 @@
+// zpi GUI state — one reducer over the SSE event stream.
+//
+// The server sends the K1 event stream (agent_start / message_* / text /
+// tool_execution_* / turn_end / agent_settled) interleaved with RPC
+// responses. Everything the UI shows is derived from `state`; render.js
+// applies the diff. Streaming text is appended token by token to the
+// last assistant turn; markdown is rendered once when the message ends.
+
+export const initialState = () => ({
+  connected: false,
+  health: null,            // {version, commit, remote, tls}
+  model: '',
+  thinking: 'off',
+  approvalEnabled: false,
+  streaming: false,
+  session: null,           // {id, path, name}
+  sessions: [],            // [{id, path, timestamp, messageCount, name?, firstMessage?}]
+  messages: [],            // rendered transcript: {kind:'user'|'assistant'|'tool'|'system'|'error'|'thinking', ...}
+  models: [],              // [{provider, id}]
+  thinkingLevels: [],
+  commands: [],            // [{name, desc}]
+  lock: null,              // {holder:{frontend,pid}} when read-only
+  zeroModel: false,
+  banner: null,            // cleartext / remote notice text
+  pendingApprovals: {},    // callId -> {name, argsJson}
+});
+
+// ---- transcript item constructors --------------------------------------
+
+let seq = 0;
+export const nid = () => `n${++seq}`;
+
+export function appendUser(state, text) {
+  state.messages.push({ id: nid(), kind: 'user', text });
+}
+export function appendSystem(state, text) {
+  state.messages.push({ id: nid(), kind: 'system', text });
+}
+export function appendError(state, text, retryOf) {
+  state.messages.push({ id: nid(), kind: 'error', text, retryOf });
+}
+
+// The assistant turn being streamed. Created on message_start, text is
+// appended on `text` events, finalized on message_end.
+export function beginAssistant(state, quiet = false) {
+  const m = { id: nid(), kind: 'assistant', text: '', open: true, aborted: false, quiet };
+  state.messages.push(m);
+  return m;
+}
+export function currentAssistant(state) {
+  for (let i = state.messages.length - 1; i >= 0; i--) {
+    const m = state.messages[i];
+    if (m.kind === 'assistant' && m.open) return m;
+  }
+  return null;
+}
+export function appendText(state, delta) {
+  const m = currentAssistant(state) || beginAssistant(state);
+  m.quiet = false;
+  m.text += delta;
+  return m;
+}
+export function endAssistant(state) {
+  const m = currentAssistant(state);
+  if (m) {
+    m.open = false;
+    // An assistant slot that never received text (the model went straight
+    // to a tool call) stays hidden.
+    if (!m.text) m.quiet = true;
+  }
+  return m;
+}
+
+// Tool calls: one row per callId.
+export function beginTool(state, id, name, argsJson) {
+  let t = state.messages.find((x) => x.kind === 'tool' && x.callId === id);
+  if (!t) {
+    t = { id: nid(), kind: 'tool', callId: id, name, args: argsJson || '', output: '', status: 'running', dur: null };
+    state.messages.push(t);
+  } else {
+    t.status = 'running';
+  }
+  return t;
+}
+export function appendToolArgs(state, id, delta) {
+  const t = state.messages.find((x) => x.kind === 'tool' && x.callId === id);
+  if (t) t.args = (t.args || '') + delta;
+  return t;
+}
+export function updateTool(state, id, partial) {
+  const t = state.messages.find((x) => x.kind === 'tool' && x.callId === id);
+  if (t) t.output = partial;
+  return t;
+}
+export function endTool(state, id, result, isError, durMs) {
+  const t = state.messages.find((x) => x.kind === 'tool' && x.callId === id);
+  if (!t) return null;
+  t.output = result || t.output;
+  t.status = isError ? 'failed' : 'done';
+  t.dur = durMs;
+  return t;
+}
+export function setToolPending(state, callId, name, argsJson) {
+  state.pendingApprovals[callId] = { name, argsJson };
+  const t = state.messages.find((x) => x.kind === 'tool' && x.callId === callId);
+  if (t) t.status = 'pending';
+}
+
+// Thinking block: one collapsible per turn.
+export function appendThinking(state, delta) {
+  let last = state.messages[state.messages.length - 1];
+  if (!last || last.kind !== 'thinking' || !last.open) {
+    last = { id: nid(), kind: 'thinking', text: '', open: true };
+    state.messages.push(last);
+  }
+  last.text += delta;
+}
+export function endThinking(state) {
+  const last = state.messages[state.messages.length - 1];
+  if (last && last.kind === 'thinking') last.open = false;
+}
+
+// ---- the reducer --------------------------------------------------------
+
+export function reduce(state, ev) {
+  switch (ev.type) {
+    case 'session':
+      state.session = { id: ev.id, path: null, name: null };
+      return;
+
+    case 'agent_start':
+      state.streaming = true;
+      return;
+
+    case 'turn_start':
+      return;
+
+    case 'message_start':
+      if (ev.message?.role === 'assistant') beginAssistant(state);
+      return;
+
+    // pi AssistantMessageEvent: text / thinking / tool-call deltas all ride
+    // on message_update.assistantMessageEvent.
+    case 'message_update': {
+      const a = ev.assistantMessageEvent;
+      if (!a) return;
+      switch (a.type) {
+        case 'text_delta':
+          appendText(state, a.delta || '');
+          return;
+        case 'thinking_start':
+          appendThinking(state, '');
+          return;
+        case 'thinking_delta':
+          appendThinking(state, a.delta || '');
+          return;
+        case 'thinking_end':
+          endThinking(state);
+          return;
+        case 'toolcall_start':
+          endThinking(state);
+          // Flush any text before the tool so the block order is text → tool.
+          endAssistant(state);
+          beginTool(state, a.id, a.toolName || a.name || '', '');
+          return;
+        case 'toolcall_delta':
+          appendToolArgs(state, a.id, a.delta || '');
+          return;
+        case 'toolcall_end':
+          // Arguments complete; the tool is about to run. Keep it "running".
+          return;
+        default:
+          return;
+      }
+    }
+
+    case 'message_end': {
+      const m = ev.message || {};
+      if (m.role === 'toolResult') {
+        endTool(state, m.toolCallId, m.content || '', !!m.isError, null);
+        // Reopen an assistant slot: the model continues after the result.
+        beginAssistant(state, true);
+        return;
+      }
+      if (m.role === 'assistant') {
+        endThinking(state);
+        // The final message is authoritative: text (if any) and the complete
+        // tool-call arguments (the model may not stream toolcall_delta at all).
+        for (const c of m.content || []) {
+          if (c.type === 'text' && c.text) {
+            const cur = currentAssistant(state) || beginAssistant(state);
+            cur.quiet = false;
+            cur.text = c.text;
+          } else if (c.type === 'toolCall') {
+            const t = state.messages.find((x) => x.kind === 'tool' && x.callId === c.id);
+            if (t) t.args = typeof c.arguments === 'string' ? c.arguments : JSON.stringify(c.arguments || {});
+          }
+        }
+        endAssistant(state);
+        return;
+      }
+      return;
+    }
+
+    case 'tool_execution_update':
+      updateTool(state, ev.toolCallId, ev.partialResult || '');
+      return;
+
+    case 'turn_end':
+      endAssistant(state);
+      return;
+
+    case 'agent_end':
+      state.streaming = false;
+      endAssistant(state);
+      return;
+
+    case 'agent_settled': {
+      state.streaming = false;
+      endAssistant(state);
+      // Drop a trailing empty assistant slot (toolResult reopens one).
+      const last = state.messages[state.messages.length - 1];
+      if (last && last.kind === 'assistant' && !last.text) state.messages.pop();
+      if (ev.aborted) {
+        const m = [...state.messages].reverse().find((x) => x.kind === 'assistant');
+        if (m && m.text) m.aborted = true;
+        else appendSystem(state, '已中断');
+      }
+      return;
+    }
+
+    case 'turn_error':
+    case 'error':
+      state.streaming = false;
+      appendError(state, ev.error?.message || ev.message || JSON.stringify(ev), null);
+      return;
+
+    case 'approval_required':
+      setToolPending(state, ev.callId, ev.name, ev.argsJson);
+      return;
+
+    case 'lock_state':
+      state.lock = ev.state === 'acquired' ? null : { holder: ev.holder || null, state: ev.state };
+      return;
+
+    case 'response':
+      return applyResponse(state, ev);
+
+    case 'gap':
+      state.needsResync = true;
+      return;
+
+    default:
+      return;
+  }
+}
+
+function applyResponse(state, ev) {
+  const { command, success, data } = ev;
+  if (!success) {
+    if (ev.error === 'locked' || /locked/.test(ev.error || '')) {
+      state.lock = { holder: ev.data?.holder || null, state: 'locked' };
+      return;
+    }
+    // Surface other failures as a system line (not an error block — the
+    // user did not type a prompt that failed).
+    appendSystem(state, `${command}: ${ev.error || 'failed'}`);
+    return;
+  }
+  switch (command) {
+    case 'get_state':
+      state.model = data.model || '';
+      state.thinking = data.thinkingLevel || 'off';
+      state.approvalEnabled = !!data.approvalEnabled;
+      state.zeroModel = !data.model;
+      if (data.sessionId) state.session = { id: data.sessionId, path: data.sessionFile || null, name: data.sessionName || null };
+      return;
+    case 'set_approval':
+      state.approvalEnabled = !!data?.approvalEnabled;
+      return;
+    case 'set_model':
+      state.model = ev.modelId || state.model;
+      return;
+    case 'set_thinking_level':
+      state.thinking = data?.level || ev.level || state.thinking;
+      return;
+    case 'list_sessions':
+      state.sessions = data?.sessions || [];
+      return;
+    case 'get_available_models':
+      state.models = data?.models || data?.parsed || [];
+      return;
+    case 'get_available_thinking_levels':
+      state.thinkingLevels = data?.levels || [];
+      return;
+    case 'get_commands':
+      state.commands = data?.commands || [];
+      return;
+    case 'new_session':
+      state.messages = [];
+      state.session = { id: data?.sessionId, path: data?.sessionFile || null, name: null };
+      return;
+    case 'switch_session':
+      state.messages = [];
+      state.session = { id: data?.sessionId, path: data?.sessionFile || null, name: data?.sessionName || null };
+      return;
+    case 'get_messages':
+      state.messages = fromHistory(data?.messages || []);
+      return;
+    default:
+      return;
+  }
+}
+
+// History (from get_messages) → transcript items.
+function fromHistory(messages) {
+  const out = [];
+  for (const m of messages) {
+    if (m.role === 'user') {
+      const text = (m.blocks || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n');
+      out.push({ id: nid(), kind: 'user', text });
+    } else if (m.role === 'assistant') {
+      const thinking = (m.blocks || []).find((b) => b.type === 'thinking');
+      if (thinking) out.push({ id: nid(), kind: 'thinking', text: thinking.thinking || '', open: false });
+      const text = (m.blocks || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n');
+      if (text) out.push({ id: nid(), kind: 'assistant', text, open: false });
+      for (const b of m.blocks || []) {
+        if (b.type === 'toolCall') {
+          const args = typeof b.arguments === 'string' ? b.arguments : JSON.stringify(b.arguments || {});
+          out.push({ id: nid(), kind: 'tool', callId: b.id, name: b.name, args, output: '', status: 'running', dur: null });
+        }
+      }
+    } else if (m.role === 'tool' || m.role === 'toolResult') {
+      // History shape: {role:"tool", blocks:[{type:"toolResult", toolCallId, content, isError}]}
+      for (const b of m.blocks || []) {
+        if (b.type !== 'toolResult') continue;
+        const t = [...out].reverse().find((x) => x.kind === 'tool' && x.callId === b.toolCallId);
+        if (t) {
+          t.output = b.content || '';
+          t.status = b.isError ? 'failed' : 'done';
+        }
+      }
+    }
+  }
+  return out;
+}

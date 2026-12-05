@@ -1963,16 +1963,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (list_sessions) {
         const list = try ss.listForCwd(alloc, io, sessions_dir, cwd_abs);
-        defer {
-            for (list) |info| {
-                alloc.free(info.path);
-                alloc.free(info.id);
-                if (info.name) |n| alloc.free(n);
-                if (info.first_message) |fm| alloc.free(fm);
-                alloc.free(info.timestamp);
-            }
-            alloc.free(list);
-        }
+        defer ss.freeSessionInfos(alloc, list);
         std.debug.print("sessions for {s} ({d}):\n", .{ cwd_abs, list.len });
         for (list) |info| {
             const label = info.name orelse "(unnamed)";

@@ -46,8 +46,15 @@ pub const Options = struct {
 };
 
 const Asset = struct { path: []const u8, mime: []const u8, body: []const u8 };
+const JS = "text/javascript; charset=utf-8";
+const CSS = "text/css; charset=utf-8";
 const assets = [_]Asset{
     .{ .path = "/", .mime = "text/html; charset=utf-8", .body = @embedFile("web/index.html") },
+    .{ .path = "/app.css", .mime = CSS, .body = @embedFile("web/app.css") },
+    .{ .path = "/app.js", .mime = JS, .body = @embedFile("web/app.js") },
+    .{ .path = "/state.js", .mime = JS, .body = @embedFile("web/state.js") },
+    .{ .path = "/render.js", .mime = JS, .body = @embedFile("web/render.js") },
+    .{ .path = "/markdown.js", .mime = JS, .body = @embedFile("web/markdown.js") },
 };
 
 pub fn assets_count() usize {

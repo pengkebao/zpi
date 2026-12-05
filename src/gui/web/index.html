@@ -1,16 +1,71 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><title>zpi</title>
-<style>
-:root{color-scheme:dark;--bg:#0f1113;--text:#dee0e1;--muted:#9da5a9;--accent:#a798d7;--ok:#68b78d}
-body{margin:0;background:var(--bg);color:var(--text);font:15px/1.6 "JetBrains Mono",Menlo,"PingFang SC",monospace;display:grid;place-items:center;height:100vh}
-main{max-width:36rem;padding:2rem}h1{font-weight:400;color:var(--accent);margin:0 0 .6rem}
-p{color:var(--muted);margin:.3rem 0}code{color:var(--text)}#st{color:var(--ok)}
-</style></head><body><main>
-<h1>zpi</h1>
-<p>GUI 骨架已就绪 — 服务运行中。</p>
-<p>health: <code id="st">…</code></p>
-<p class="small">本页面是 issue #7 的占位；三栏界面在 issue #11。</p>
-</main>
-<script>
-fetch('/api/health').then(r=>r.json()).then(j=>{document.getElementById('st').textContent='ok · v'+j.version+' ('+j.commit+')'}).catch(()=>{document.getElementById('st').textContent='unreachable'});
-</script></body></html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>zpi</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div id="banner" class="banner" hidden></div>
+
+<div class="shell">
+  <!-- ── left: sessions ─────────────────────────────────────────── -->
+  <aside class="side left" id="side-left">
+    <header class="side-head">
+      <span class="brand"><span class="brand-logo" aria-hidden="true">▀▀█</span>zpi</span>
+      <button class="btn ghost" id="new-session" title="新会话">＋ 新会话</button>
+    </header>
+    <div class="cwd" id="cwd" title=""></div>
+    <nav class="sessions" id="sessions" aria-label="会话">
+      <div class="empty" id="sessions-empty">还没有会话</div>
+    </nav>
+    <footer class="side-foot">
+      <span class="ver" id="ver"></span><span id="conn" class="conn" data-state="connecting">连接中…</span>
+    </footer>
+  </aside>
+
+  <!-- ── middle: transcript + composer ─────────────────────────── -->
+  <main class="chat">
+    <div class="chat-head">
+      <span class="session-title" id="session-title">新会话</span>
+      <span class="spacer"></span>
+      <button class="btn ghost icon" id="toggle-right" title="变更审查" aria-label="切换右栏">▤</button>
+    </div>
+
+    <div class="transcript" id="transcript" aria-live="polite">
+      <div class="welcome" id="welcome">
+        <div class="welcome-logo" aria-hidden="true">▀▀█</div>
+        <h1>zpi</h1>
+        <p>pi coding agent 的 Zig 实现。在下面输入，或用 <kbd>/</kbd> 查看命令。</p>
+      </div>
+    </div>
+
+    <div class="composer-wrap">
+      <div class="toolbar">
+        <select id="model" class="select" title="模型"></select>
+        <select id="thinking" class="select" title="思考等级"></select>
+        <span class="spacer"></span>
+        <label class="switch" title="工具执行前需要确认">
+          <input type="checkbox" id="approval"> <span>审批</span>
+        </label>
+      </div>
+      <div class="composer" id="composer">
+        <textarea id="input" rows="1" placeholder="输入消息…  Shift+Enter 换行" autocomplete="off" spellcheck="false"></textarea>
+        <button class="send" id="send" title="发送" aria-label="发送">➤</button>
+      </div>
+      <div class="cmd-palette" id="cmd-palette" hidden></div>
+    </div>
+  </main>
+
+  <!-- ── right: review (issue #15) ─────────────────────────────── -->
+  <aside class="side right" id="side-right" hidden>
+    <header class="side-head"><span>变更审查</span></header>
+    <div class="empty">本会话还没有修改文件</div>
+  </aside>
+</div>
+
+<script type="module" src="/app.js"></script>
+</body>
+</html>
