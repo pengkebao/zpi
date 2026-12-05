@@ -45,6 +45,14 @@ button, select, textarea, input { font: inherit; color: inherit; }
 /* ---- shell ---- */
 .shell { display: grid; grid-template-columns: var(--side-w) 1fr var(--right-w); height: 100vh; }
 .banner:not([hidden]) ~ .shell { height: calc(100vh - 32px); }
+
+/* session lock — read-only banner over the transcript (spec §5.3) */
+.lock-banner {
+  display: flex; align-items: center; gap: 10px;
+  background: #2a1f0a; color: #f3d68a; border-bottom: 1px solid var(--warn);
+  padding: 7px 16px; font-family: var(--mono); font-size: 12.5px;
+}
+.lock-banner .btn { white-space: nowrap; }
 .shell.no-right { grid-template-columns: var(--side-w) 1fr 0; }
 .shell.no-right .side.right { display: none; }
 

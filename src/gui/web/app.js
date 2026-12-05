@@ -292,6 +292,13 @@ r.onApprove = async (callId, allow) => {
   });
 };
 r.onRetry = (text) => send(text);
+// Session-lock takeover (spec §5.3): rewrite the lock with generation+1.
+async function takeover() {
+  await rpc('takeover_session');
+  paint();
+}
+r.onTakeover = takeover;
+document.getElementById('lock-takeover').addEventListener('click', takeover);
 
 document.getElementById('new-session').addEventListener('click', newSession);
 document.getElementById('model').addEventListener('change', (e) => setModel(e.target.value));

@@ -244,6 +244,7 @@ export function reduce(state, ev) {
       return;
 
     case 'lock_state':
+      // acquired clears the banner; locked/lost go read-only (spec §5.3).
       state.lock = ev.state === 'acquired' ? null : { holder: ev.holder || null, state: ev.state };
       return;
 
@@ -263,7 +264,9 @@ function applyResponse(state, ev) {
   const { command, success, data } = ev;
   if (!success) {
     if (ev.error === 'locked' || /locked/.test(ev.error || '')) {
-      state.lock = { holder: ev.data?.holder || null, state: 'locked' };
+      // The holder JSON is `data` itself ({frontend,pid}); accept a nested
+      // {holder} too for forward compatibility.
+      state.lock = { holder: ev.data?.holder || (ev.data && ev.data.pid != null ? ev.data : null), state: 'locked' };
       return;
     }
     // prompt failures are handled by send() (red error block + 重试);
@@ -278,6 +281,9 @@ function applyResponse(state, ev) {
       state.approvalEnabled = !!data.approvalEnabled;
       state.zeroModel = !data.model;
       if (data.sessionId) state.session = { id: data.sessionId, path: data.sessionFile || null, name: data.sessionName || null };
+      // Lock state (spec §5.3): the server is authoritative on who writes.
+      if (data.lock === 'locked') state.lock = { holder: data.lockHolder || null, state: 'locked' };
+      else if (data.lock === 'acquired') state.lock = null;
       return;
     case 'set_approval':
       state.approvalEnabled = !!data?.approvalEnabled;

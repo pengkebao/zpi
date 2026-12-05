@@ -33,6 +33,7 @@ const ss = @import("session_store.zig");
 const config = @import("config.zig");
 const aiprovider = @import("../ai/provider.zig");
 const shell = @import("../tools/shell.zig");
+const sl = @import("session_lock.zig");
 
 pub const Rpc = struct {
     alloc: std.mem.Allocator,
@@ -49,6 +50,13 @@ pub const Rpc = struct {
     /// Owned by the Rpc until the session outlives it (the TUI-free path):
     /// set_model builds a fresh provider the way TUI.switchModel does.
     owned_provider: ?aiprovider.AnyProvider = null,
+
+    /// Session lock (spec §5.3): one writer per session. The GUI owns one
+    /// per connected process; `prompt` re-checks it before every write.
+    lock: ?*sl.Lock = null,
+    lock_holder: ?sl.Holder = null,
+    lock_frontend: sl.Frontend = .gui,
+    lock_pid: i64 = 0,
 
     out_mutex: std.Io.Mutex = std.Io.Mutex.init,
     jobs: std.ArrayListUnmanaged(Job) = .empty,
@@ -90,8 +98,149 @@ pub const Rpc = struct {
     }
 
     pub fn deinit(self: *Rpc) void {
+        self.releaseLock();
         if (self.owned_provider) |p| p.deinit();
         self.owned_provider = null;
+    }
+
+    /// Identity written into session lock files (spec §5.3). The GUI sets
+    /// `.gui`; stdio RPC and the TUI default to their own front-ends.
+    pub fn configureLock(self: *Rpc, frontend: sl.Frontend, pid: i64) void {
+        self.lock_frontend = frontend;
+        self.lock_pid = pid;
+    }
+
+    /// Take the lock for the session that is already active at startup
+    /// (main creates it before the UI runs). A lock held by another live
+    /// process is remembered + emitted as `lock_state:locked` and the UI
+    /// goes read-only; the GUI still starts so the user can see the banner
+    /// and take over. Returns `.locked` when read-only.
+    pub fn acquireInitialLock(self: *Rpc) sl.AcquireResult {
+        return self.ensureSessionLock();
+    }
+
+    fn releaseLock(self: *Rpc) void {
+        if (self.lock) |lk| {
+            lk.release();
+            self.alloc.destroy(lk);
+            self.lock = null;
+        }
+        if (self.lock_holder) |h| sl.freeHolder(self.alloc, h);
+        self.lock_holder = null;
+    }
+
+    /// Drop our lock handle WITHOUT deleting the file. Used when we switch
+    /// to a different session or are about to be overwritten: the file must
+    /// stay so the next writer's takeover advances the generation from the
+    /// true value (deleting it would reset the generation and let a rival
+    /// process keep a colliding one). Only `releaseLock` (shutdown) deletes.
+    fn dropLock(self: *Rpc) void {
+        if (self.lock) |lk| {
+            lk.held = false; // do not delete the file
+            lk.deinit();
+            self.lock = null;
+        }
+    }
+
+    /// Current session path (the jsonl file), or null when there is none.
+    fn currentSessionPath(self: *Rpc) ?[]const u8 {
+        return if (self.session.store) |st| st.path else null;
+    }
+
+    /// Emit a GUI `lock_state` event (spec §4.2).
+    fn emitLockState(self: *Rpc, state: []const u8, holder: ?sl.Holder) void {
+        const line = if (holder) |h| std.fmt.allocPrint(
+            self.alloc,
+            "{{\"type\":\"lock_state\",\"state\":\"{s}\",\"holder\":{s}}}",
+            .{ state, self.holderJson(h) orelse "{}" },
+        ) catch return else std.fmt.allocPrint(self.alloc, "{{\"type\":\"lock_state\",\"state\":\"{s}\"}}", .{state}) catch return;
+        defer self.alloc.free(line);
+        self.emit(line);
+    }
+
+    /// Remember a holder we do not own (so a later prompt can re-report it).
+    fn rememberHolder(self: *Rpc, h: sl.Holder) void {
+        if (self.lock_holder) |old| sl.freeHolder(self.alloc, old);
+        self.lock_holder = h;
+    }
+
+    /// Try to hold the lock for the current session. Returns the acquire
+    /// result; on `.locked` the holder is remembered + emitted.
+    fn ensureSessionLock(self: *Rpc) sl.AcquireResult {
+        const path = self.currentSessionPath() orelse return .no_lock_dir;
+        // Still holding a lock for a DIFFERENT session: drop it first
+        // (without deleting that session's lock file).
+        if (self.lock) |lk| {
+            if (!std.mem.eql(u8, lk.path, path)) {
+                self.dropLock();
+            } else return .no_lock_dir; // already holding this path
+        }
+        const res = sl.acquire(self.alloc, self.io, path, self.lock_frontend, "zpi", self.lock_pid);
+        switch (res) {
+            .acquired => |lkv| {
+                const node = self.alloc.create(sl.Lock) catch {
+                    var lk = lkv;
+                    lk.deinit();
+                    return .no_lock_dir;
+                };
+                node.* = lkv;
+                self.lock = node;
+                self.lock_holder = null;
+                self.emitLockState("acquired", null);
+            },
+            .locked => |h| {
+                self.rememberHolder(h);
+                self.emitLockState("locked", h);
+            },
+            else => {},
+        }
+        return res;
+    }
+
+    /// Re-check the lock before a write. Returns true when we still own it
+    /// (or never did — the caller then tries to acquire). On loss we drop
+    /// our handle and emit `lock_state:lost`.
+    fn lockStillOurs(self: *Rpc) bool {
+        if (self.lock) |lk| {
+            switch (lk.checkOwnGeneration()) {
+                .ok => return true,
+                .lost, .gone => {
+                    // The file is no longer ours (takeover / gone). Do NOT
+                    // release() — that would delete the OTHER writer's lock
+                    // file. Drop the handle without touching the file.
+                    lk.held = false;
+                    lk.deinit();
+                    self.lock = null;
+                    self.emitLockState("lost", null);
+                    return false;
+                },
+            }
+        }
+        return true;
+    }
+
+    /// Serialize a holder to a JSON object (for error data payloads).
+    fn holderJson(self: *Rpc, h: sl.Holder) ?[]u8 {
+        return std.fmt.allocPrint(self.alloc, "{{\"frontend\":\"{s}\",\"pid\":{d}}}", .{ h.frontend.name(), h.pid }) catch null;
+    }
+
+    /// Response with success:false + error + data (used for locked + holder).
+    fn failData(self: *Rpc, id: ?[]const u8, command: []const u8, message: []const u8, data: []const u8) !void {
+        var o = std.array_list.Managed(u8).init(self.alloc);
+        defer o.deinit();
+        try o.appendSlice("{\"type\":\"response\"");
+        if (id) |i| {
+            try o.appendSlice(",\"id\":");
+            try escape(&o, i);
+        }
+        try o.appendSlice(",\"command\":");
+        try escape(&o, command);
+        try o.appendSlice(",\"success\":false,\"error\":");
+        try escape(&o, message);
+        try o.appendSlice(",\"data\":");
+        try o.appendSlice(data);
+        try o.append('}');
+        self.emit(o.items);
     }
 
     // ---------------------------------------------------------------- output
@@ -110,13 +259,13 @@ pub const Rpc = struct {
     /// Session header line (the store's first line) — same outlet as
     /// responses. Used by new_session / switch_session / clone too.
     fn emitHeader(self: *Rpc, st: *ss.Store) void {
+        const line = st.headerLine() catch return;
+        defer self.alloc.free(line);
         if (self.out_sink) |sk| {
-            const line = st.headerLine() catch return;
-            defer self.alloc.free(line);
             sk.write(sk.ctx, line);
             return;
         }
-        self.emitHeader(st);
+        self.emit(line);
     }
 
     /// JSON-escape a string into `out`.
@@ -336,7 +485,7 @@ pub const Rpc = struct {
         get_session_stats, export_html, switch_session, clone, get_entries,
         get_tree, get_last_assistant_text, set_session_name, get_messages,
         list_sessions,
-        get_commands, unknown,
+        get_commands, takeover_session, unknown,
     } {
         return if (std.mem.eql(u8, t, "prompt")) .prompt
         else if (std.mem.eql(u8, t, "steer")) .steer
@@ -367,6 +516,7 @@ pub const Rpc = struct {
         else if (std.mem.eql(u8, t, "get_messages")) .get_messages
         else if (std.mem.eql(u8, t, "get_commands")) .get_commands
         else if (std.mem.eql(u8, t, "list_sessions")) .list_sessions
+        else if (std.mem.eql(u8, t, "takeover_session")) .takeover_session
         else .unknown;
     }
 
@@ -529,6 +679,11 @@ pub const Rpc = struct {
                 self.cmdListSessions(&job) catch {};
 
             },
+            .takeover_session => {
+
+                self.cmdTakeoverSession(&job) catch {};
+
+            },
             .unknown => {
                 self.fail(job.id, job.type, "unknown command") catch {};
             },
@@ -540,6 +695,25 @@ pub const Rpc = struct {
             self.fail(job.id, "prompt", "missing \"message\"") catch {};
             return;
         };
+        // One writer per session (spec §5.3): re-check the lock before
+        // every write. Lost → read-only; never owned → try to acquire.
+        if (!self.lockStillOurs()) {
+            const res = self.ensureSessionLock();
+            if (res == .locked) {
+                const h = self.lock_holder orelse sl.Holder{};
+                const hj = self.holderJson(h) orelse "{}";
+                self.failData(job.id, "prompt", "locked", hj) catch {};
+                return;
+            }
+        } else if (self.lock == null and self.currentSessionPath() != null) {
+            const res = self.ensureSessionLock();
+            if (res == .locked) {
+                const h = self.lock_holder orelse sl.Holder{};
+                const hj = self.holderJson(h) orelse "{}";
+                self.failData(job.id, "prompt", "locked", hj) catch {};
+                return;
+            }
+        }
         // Run the whole turn inline on the agent thread (TUI submitText
         // equivalent). The K1 event stream carries the round's progress;
         // agent_settled is the completion marker. The response comes AFTER
@@ -606,6 +780,17 @@ pub const Rpc = struct {
                 try o.appendSlice(",\"sessionName\":");
                 try escape(&o, n);
             }
+        }
+        // Lock state (spec §5.3): "acquired" (we own it), "locked" (another
+        // writer, holder in lockHolder), or "none" (no lock / no session).
+        if (self.lock != null) {
+            try o.appendSlice(",\"lock\":\"acquired\"");
+        } else if (self.lock_holder) |h| {
+            try o.appendSlice(",\"lock\":\"locked\",\"lockHolder\":");
+            const hj = self.holderJson(h) orelse "{}";
+            try o.appendSlice(hj);
+        } else {
+            try o.appendSlice(",\"lock\":\"none\"");
         }
         try o.appendSlice(",\"autoCompactionEnabled\":");
         try o.appendSlice(if (s.compaction.enabled) "true" else "false");
@@ -899,6 +1084,30 @@ pub const Rpc = struct {
             self.fail(job.id, "switch_session", "missing \"name\" (session path)") catch {};
             return;
         };
+        // Lock first: switching into a session another live process is
+        // writing to is refused — the UI goes read-only with a takeover
+        // button instead of corrupting the jsonl. Even when locked we still
+        // adopt the store so the UI shows that session (read-only) and a
+        // later takeover targets the right file.
+        var locked_holder: ?sl.Holder = null;
+        const res = sl.acquire(self.alloc, self.io, path, self.lock_frontend, "zpi", self.lock_pid);
+        switch (res) {
+            .locked => |h| {
+                locked_holder = h;
+            },
+            .acquired => |lkv| {
+                self.dropLock(); // keep the old session's lock file
+                const node = self.alloc.create(sl.Lock) catch {
+                    var lk = lkv;
+                    lk.deinit();
+                    self.fail(job.id, "switch_session", "out of memory") catch {};
+                    return;
+                };
+                node.* = lkv;
+                self.lock = node;
+            },
+            else => {},
+        }
         const new_st = ss.Store.open(self.alloc, self.io, path) catch {
             self.fail(job.id, "switch_session", "cannot open session") catch {};
             return;
@@ -910,7 +1119,46 @@ pub const Rpc = struct {
         };
         if (old) |o| o.deinit();
         self.emitHeader(new_st);
-        self.ok(job.id, "switch_session") catch {};
+        if (locked_holder) |h| {
+            self.rememberHolder(h);
+            self.emitLockState("locked", h);
+            const hj = self.holderJson(h) orelse "{}";
+            self.failData(job.id, "switch_session", "locked", hj) catch {};
+            sl.freeHolder(self.alloc, h);
+        } else {
+            self.lock_holder = null;
+            self.emitLockState("acquired", null);
+            self.ok(job.id, "switch_session") catch {};
+        }
+    }
+
+    fn cmdTakeoverSession(self: *Rpc, job: *const Job) !void {
+        const session = self.currentSessionPath() orelse {
+            self.fail(job.id, "takeover_session", "no session active") catch {};
+            return;
+        };
+        // takeoverWithPid takes the lock-file path (the <id>.lock sidecar),
+        // not the session path — derive it the way acquire() does.
+        const path = sl.lockPath(self.alloc, session) catch {
+            self.fail(job.id, "takeover_session", "cannot derive lock path") catch {};
+            return;
+        };
+        defer self.alloc.free(path);
+        var lk = sl.takeoverWithPid(self.alloc, self.io, path, self.lock_frontend, "zpi", self.lock_pid) catch {
+            self.fail(job.id, "takeover_session", "takeover failed") catch {};
+            return;
+        };
+        self.dropLock(); // takeover overwrites the file; don't delete it first
+        const node = self.alloc.create(sl.Lock) catch {
+            lk.deinit();
+            self.fail(job.id, "takeover_session", "out of memory") catch {};
+            return;
+        };
+        node.* = lk;
+        self.lock = node;
+        self.lock_holder = null;
+        self.emitLockState("acquired", null);
+        self.ok(job.id, "takeover_session") catch {};
     }
 
     fn cmdClone(self: *Rpc, job: *const Job) !void {

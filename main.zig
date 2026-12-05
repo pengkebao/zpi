@@ -638,6 +638,9 @@ fn runGui(
         std.process.exit(1);
     };
     rpc.* = rpcmod.Rpc.init(alloc, io, session, cfg, sessions_dir, cwd_abs, std.Io.File.stdout());
+    // One writer per session (spec §5.3): the GUI takes the session lock on
+    // new/switch and re-checks it before every prompt; takeover rewrites it.
+    rpc.configureLock(@import("src/core/session_lock.zig").Frontend.gui, @as(i64, platform.pid()));
     var server = gui_server.GuiServer.init(alloc, io, opts, rpc);
     // ZPI_GUI_TOKEN pins the token for long-running services (docs/remote.md).
     // Malformed values are ignored with a warning — never a weaker token.
@@ -649,6 +652,10 @@ fn runGui(
     session.quiet = true;
     session.json_sink = server.hubSink();
     rpc.out_sink = server.hubSink();
+    // Claim the session lock now (the store exists). If another live
+    // process holds it, the browser boots into read-only with a banner +
+    // takeover; otherwise the GUI is the writer for this session.
+    _ = rpc.acquireInitialLock();
 
     // Approval mode: a blocking pre_tool_call listener on the shared event
     // bus (hooks.json is the other listener). Off by default; the browser

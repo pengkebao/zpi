@@ -30,11 +30,15 @@ export class Renderer {
       send: doc.getElementById('send'),
       composer: doc.getElementById('composer'),
       banner: doc.getElementById('banner'),
+      lockBanner: doc.getElementById('lock-banner'),
+      lockText: doc.getElementById('lock-text'),
+      lockTakeover: doc.getElementById('lock-takeover'),
       sideLeft: doc.getElementById('side-left'),
       sideRight: doc.getElementById('side-right'),
     };
     this.onApprove = null;       // (callId, allow) => void
     this.onRetry = null;         // (text) => void
+    this.onTakeover = null;      // () => void — session-lock takeover
   }
 
   // ---- full pass (cheap: diff by id) ----------------------------------
@@ -262,6 +266,23 @@ export class Renderer {
     this.el.composer.classList.toggle('disabled', locked || s.zeroModel);
     this.el.input.disabled = locked || s.zeroModel;
     this.el.input.placeholder = locked ? '此会话正在其它窗口中使用' : (s.zeroModel ? '还没有配置模型' : '输入消息…  Shift+Enter 换行');
+    // Session lock banner (spec §5.3): read-only + a takeover button.
+    if (locked) {
+      const h = s.lock.holder;
+      const where = h?.frontend === 'tui' ? '终端' : (h?.frontend ? h.frontend : '其它窗口');
+      const pid = h?.pid ? `（pid ${h.pid}）` : '';
+      const lost = s.lock.state === 'lost';
+      this.el.lockText.textContent = lost
+        ? `此会话已被其它窗口接管${pid}，当前为只读`
+        : `此会话正在${where}中使用${pid}，当前为只读`;
+      // Takeover is only meaningful while the other holder is still there
+      // (locked). After a "lost", the previous owner is gone — re-acquiring
+      // would race; the user should switch sessions instead.
+      this.el.lockTakeover.hidden = lost;
+      this.el.lockBanner.hidden = false;
+    } else {
+      this.el.lockBanner.hidden = true;
+    }
 
     if (s.banner && !this.el.banner.textContent) {
       this.el.banner.textContent = s.banner;
