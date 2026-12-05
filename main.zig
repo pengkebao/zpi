@@ -614,9 +614,28 @@ fn consoleSetupNow(io: std.Io) terminal_probe.ConsoleSetup {
     return .{
         .utf8_out = terminal.console_utf8,
         .utf8_in = terminal.console_utf8,
-        .vt = terminal.vt_state == .calibrated or terminal.vt_state == .already_on,
+        .vt = terminal.vtAvailable(),
         .cjk_calibrated = terminal.vt_state == .calibrated,
     };
+}
+
+/// Windows pre-1903 conhost: the console refused VT processing, so every
+/// escape sequence would print literally — no cursor addressing, no alt
+/// screen, no colours. No full-screen TUI can run there (vim and pi are in
+/// the same boat); say so once and point at the browser UI instead of
+/// dumping garbage. Returns true when the caller must not start the TUI.
+fn consoleVtUnavailable() bool {
+    if (builtin.os.tag != .windows) return false;
+    if (terminal.vtAvailable()) return false;
+    std.debug.print(
+        \\zpi: this console does not support VT sequences (Windows 10 before
+        \\1903, or a legacy host). The terminal UI cannot run here.
+        \\
+        \\  zpi doctor     terminal capability report
+        \\  zpi gui        the full interface in a browser
+        \\
+    , .{});
+    return true;
 }
 
 /// Human-readable terminal report. Always exit 0: a diagnosis is not an
@@ -1949,7 +1968,11 @@ pub fn main(init: std.process.Init) !void {
         }
         }
     } else {
-        // TUI mode
+        // TUI mode. Refuse early on a console without VT rather than paint
+        // escape sequences literally (Windows before 10 1903).
+        terminal.enableVirtualTerminal();
+        if (consoleVtUnavailable()) std.process.exit(1);
+        tui.TUI.applyColorDepth(init.minimal.environ);
         var t = tui.TUI.init(io, alloc, &session, model.name, sessions_dir, cwd_abs, home_dir, &cfg, init.minimal.environ, append_system_prompt, system_prompt_override);
         // Gate project discovery BEFORE the first dynamic-slash refresh.
         t.project_trusted = project_trusted;

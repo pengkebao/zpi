@@ -44,6 +44,7 @@ const aiprovider = @import("../ai/provider.zig");
 const builtin = @import("builtin");
 const platform = @import("../platform.zig");
 const terminal = @import("terminal.zig");
+const terminal_probe = @import("terminal_probe.zig");
 const keys_windows = if (builtin.os.tag == .windows) @import("keys_windows.zig") else struct {
     pub fn dbgClose() void {}
 };
@@ -5218,6 +5219,27 @@ pub const TUI = struct {
         if (self.home_dir) |h| self.alloc.free(h);
         if (self.git_branch) |b| self.alloc.free(b);
         self.alloc.free(self.cwd_display);
+    }
+
+    /// Match the theme's colour output to what the terminal can show.
+    /// Probe → ColorDepth → theme re-bakes its SGR strings once. Runs before
+    /// the first frame; regular mode on a 256-colour TERM gets 256-colour
+    /// SGR instead of truecolour sequences the terminal would ignore or
+    /// print raw.
+    pub fn applyColorDepth(environ: std.process.Environ) void {
+        terminal.enableVirtualTerminal();
+        const report = terminal_probe.probe(environ, platform.envGet, .{
+            .utf8_out = terminal.console_utf8,
+            .utf8_in = terminal.console_utf8,
+            .vt = terminal.vtAvailable(),
+            .cjk_calibrated = terminal.vt_state == .calibrated,
+        });
+        theme.color_depth = switch (report.color) {
+            .truecolor => .truecolor,
+            .@"256" => .@"256",
+            .@"16" => .@"16",
+        };
+        theme.refreshDepth();
     }
 
     /// Enter raw mode + alt-screen, hide the cursor.

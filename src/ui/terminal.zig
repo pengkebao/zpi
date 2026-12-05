@@ -24,11 +24,29 @@ pub const Size = struct {
 
 /// Startup diagnostics: what enableVirtualTerminal actually did (a stats row
 /// wider than the terminal means the ambiguous widths were never measured).
-pub const VtState = enum { unknown, no_console, already_on, calibrated };
+pub const VtState = enum {
+    unknown,
+    no_console,
+    /// VT was already on when we looked (something else enabled it).
+    already_on,
+    /// We turned VT on (or it was on) and measured the ambiguous widths.
+    calibrated,
+    /// SetConsoleMode(ENABLE_VIRTUAL_TERMINAL_PROCESSING) failed — pre-1903
+    /// conhost. Escape sequences print literally; the TUI must not use them.
+    unavailable,
+};
 pub var vt_state: VtState = .unknown;
 /// Whether SetConsoleOutputCP(65001)/SetConsoleCP(65001) succeeded (Windows);
 /// always true on POSIX. Read by `zpi doctor` / the terminal probe.
 pub var console_utf8: bool = true;
+
+/// Can the terminal understand VT sequences (colours, cursor addressing,
+/// alt screen, mouse)? Windows: false only when the console refused VT.
+/// POSIX: always true. Call after `enableVirtualTerminal()`.
+pub fn vtAvailable() bool {
+    if (!is_windows) return true;
+    return vt_state != .unavailable and vt_state != .no_console and vt_state != .unknown;
+}
 /// Calibration runs once per process (re-entries keep the measurements).
 var vt_calibrated: bool = false;
 
@@ -146,7 +164,19 @@ const Windows = struct {
             return;
         }
         if (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING == 0) {
-            _ = SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+            if (SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0) {
+                // Refused (old conhost): every escape would print literally.
+                // Record it so the probe/doctor can see it and the TUI can
+                // fall back to 16-colour / no mouse / no cursor control.
+                vt_state = .unavailable;
+                return;
+            }
+            // Some consoles accept the call but silently drop the flag.
+            var after: u32 = 0;
+            if (GetConsoleMode(h, &after) != 0 and after & ENABLE_VIRTUAL_TERMINAL_PROCESSING == 0) {
+                vt_state = .unavailable;
+                return;
+            }
         }
         // ALWAYS calibrate on the first pass — the old "VT already on →
         // return" shortcut skipped it whenever something else had enabled

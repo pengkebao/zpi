@@ -585,9 +585,112 @@ fn builtinLight() Theme {
 pub const builtin_dark = builtinDark();
 pub const builtin_light = builtinLight();
 
+/// How many colours the terminal can actually show. Decided once at
+/// startup from the terminal probe; the TUI's render path never checks it
+/// directly — `setActive` bakes it into the SGR strings.
+pub const ColorDepth = enum { truecolor, @"256", @"16" };
+
+pub var color_depth: ColorDepth = .truecolor;
+
+/// The 16 standard ANSI colours (xterm's palette) for depth reduction.
+const ANSI16 = [16][3]u8{
+    .{ 0, 0, 0 },       .{ 205, 0, 0 },     .{ 0, 205, 0 },     .{ 205, 205, 0 },
+    .{ 0, 0, 238 },     .{ 205, 0, 205 },   .{ 0, 205, 205 },   .{ 229, 229, 229 },
+    .{ 127, 127, 127 }, .{ 255, 0, 0 },     .{ 0, 255, 0 },     .{ 255, 255, 0 },
+    .{ 92, 92, 255 },   .{ 255, 0, 255 },   .{ 0, 255, 255 },   .{ 255, 255, 255 },
+};
+
+/// 6×6×6 colour cube + greyscale ramp (xterm 256). Returns the index whose
+/// colour is nearest to `c` in RGB (good enough for theme reduction; the
+/// themes are hand-picked hues, not gradients).
+pub fn nearestAnsi256(c: oklab.Rgb) u8 {
+    var best: u8 = 0;
+    var best_d: i64 = std.math.maxInt(i64);
+    // 16..231: cube, steps of 51 starting at 0 → levels 0,95,135,175,215,255
+    const lv = [6]u8{ 0, 95, 135, 175, 215, 255 };
+    var r: usize = 0;
+    while (r < 6) : (r += 1) {
+        var g: usize = 0;
+        while (g < 6) : (g += 1) {
+            var b: usize = 0;
+            while (b < 6) : (b += 1) {
+                const idx: u8 = @intCast(16 + 36 * r + 6 * g + b);
+                const d = dist2(c, .{ lv[r], lv[g], lv[b] });
+                if (d < best_d) {
+                    best_d = d;
+                    best = idx;
+                }
+            }
+        }
+    }
+    // 232..255: greyscale 8..238 step 10
+    var i: usize = 0;
+    while (i < 24) : (i += 1) {
+        const v: u8 = @intCast(8 + 10 * i);
+        const d = dist2(c, .{ v, v, v });
+        if (d < best_d) {
+            best_d = d;
+            best = @intCast(232 + i);
+        }
+    }
+    return best;
+}
+
+pub fn nearestAnsi16(c: oklab.Rgb) u8 {
+    var best: u8 = 0;
+    var best_d: i64 = std.math.maxInt(i64);
+    for (ANSI16, 0..) |p, i| {
+        const d = dist2(c, .{ p[0], p[1], p[2] });
+        if (d < best_d) {
+            best_d = d;
+            best = @intCast(i);
+        }
+    }
+    return best;
+}
+
+fn dist2(a: oklab.Rgb, b: [3]u8) i64 {
+    const dr: i64 = @as(i64, a.r) - b[0];
+    const dg: i64 = @as(i64, a.g) - b[1];
+    const db: i64 = @as(i64, a.b) - b[2];
+    return dr * dr + dg * dg + db * db;
+}
+
+/// Reduce a colour value for the active depth. `terminal` and `indexed`
+/// pass through; `rgb` becomes the nearest palette index at 256/16.
+fn reduceValue(v: Value) Value {
+    return switch (color_depth) {
+        .truecolor => v,
+        .@"256" => switch (v) {
+            .rgb => |c| .{ .indexed = nearestAnsi256(c) },
+            else => v,
+        },
+        .@"16" => switch (v) {
+            .rgb => |c| .{ .indexed = nearestAnsi16(c) },
+            .indexed => |i| if (i < 16) v else .{ .indexed = nearestAnsi16(ansi256Rgb(i)) },
+            else => v,
+        },
+    };
+}
+
+fn ansi256Rgb(i: u8) oklab.Rgb {
+    if (i < 16) {
+        const p = ANSI16[i];
+        return .{ .r = p[0], .g = p[1], .b = p[2] };
+    }
+    if (i < 232) {
+        const n = i - 16;
+        const lv = [6]u8{ 0, 95, 135, 175, 215, 255 };
+        return .{ .r = lv[n / 36], .g = lv[(n / 6) % 6], .b = lv[n % 6] };
+    }
+    const v: u8 = @intCast(8 + 10 * (i - 232));
+    return .{ .r = v, .g = v, .b = v };
+}
+
 /// Pre-computed SGR prefix strings for every token, so the render path takes
 /// a `[]const u8` with no scratch buffer. Recomputed when the active theme
-/// changes (rare) — rendering is the hot path.
+/// changes (rare) — rendering is the hot path. Colours are reduced to
+/// `color_depth` here, once, so the hot path never branches on it.
 pub const SgrSet = struct {
     const N = @typeInfo(Token).@"enum".field_names.len;
     fg: [N][48]u8 = undefined,
@@ -599,9 +702,9 @@ pub const SgrSet = struct {
         var s: SgrSet = undefined;
         for (0..N) |i| {
             const tok = @as(Token, @enumFromInt(i));
-            const f = theme.fgSgr(tok, &s.fg[i]);
+            const f = sgrPrefix(&s.fg[i], 38, reduceValue(theme.get(tok)));
             s.fg_len[i] = f.len;
-            const b = theme.bgSgr(tok, &s.bg[i]);
+            const b = sgrPrefix(&s.bg[i], 48, reduceValue(theme.get(tok)));
             s.bg_len[i] = b.len;
         }
         return s;
@@ -634,11 +737,29 @@ pub fn active() *const Theme {
 }
 
 /// Pre-computed SGR strings for the active theme. Recomputed on setActive.
-var active_sgr: SgrSet = SgrSet.compute(&builtin_dark);
+/// Computed lazily on first use so `color_depth` (decided at runtime from
+/// the terminal probe) is already set when the strings are baked. The
+/// comptime initialiser used to run compute() before main() and would have
+/// frozen truecolour regardless of the terminal.
+var active_sgr: SgrSet = undefined;
+var active_sgr_ready = false;
+
+fn ensureActiveSgr() void {
+    if (active_sgr_ready) return;
+    active_sgr = SgrSet.compute(active_ptr orelse &builtin_dark);
+    active_sgr_ready = true;
+}
 
 pub fn setActive(t: *const Theme) void {
     active_ptr = t;
     active_sgr = SgrSet.compute(t);
+    active_sgr_ready = true;
+}
+
+/// Re-bake the SGR strings after `color_depth` changed at runtime.
+pub fn refreshDepth() void {
+    active_sgr = SgrSet.compute(active_ptr orelse &builtin_dark);
+    active_sgr_ready = true;
 }
 
 /// The name of the active theme (for the ✓ marker + the /settings row).
@@ -649,15 +770,18 @@ pub var active_name: []const u8 = "dark";
 pub fn resetActive() void {
     active_ptr = null;
     active_sgr = SgrSet.compute(&builtin_dark);
+    active_sgr_ready = true;
 }
 
 /// Foreground SGR prefix for a token (no scratch buffer needed).
 pub fn fgStr(t: Token) []const u8 {
+    ensureActiveSgr();
     return active_sgr.fgStr(t);
 }
 
 /// Background SGR prefix for a token (no scratch buffer needed).
 pub fn bgStr(t: Token) []const u8 {
+    ensureActiveSgr();
     return active_sgr.bgStr(t);
 }
 
@@ -794,4 +918,62 @@ test "fgSgr/bgSgr produce truecolor escapes" {
     var buf: [48]u8 = undefined;
     try std.testing.expectEqualStrings("\x1b[38;2;95;168;204m", d.fgSgr(.border, &buf));
     try std.testing.expectEqualStrings("\x1b[48;2;33;59;73m", d.bgSgr(.userMessageBg, &buf));
+}
+
+// ---- colour-depth reduction --------------------------------------------------
+
+test "nearestAnsi256: exact cube and greyscale hits" {
+    try std.testing.expectEqual(@as(u8, 16), nearestAnsi256(.{ .r = 0, .g = 0, .b = 0 }));
+    try std.testing.expectEqual(@as(u8, 231), nearestAnsi256(.{ .r = 255, .g = 255, .b = 255 }));
+    try std.testing.expectEqual(@as(u8, 196), nearestAnsi256(.{ .r = 255, .g = 0, .b = 0 }));
+    try std.testing.expectEqual(@as(u8, 232), nearestAnsi256(.{ .r = 8, .g = 8, .b = 8 }));
+    // Grey mid-ramp
+    const g = nearestAnsi256(.{ .r = 128, .g = 128, .b = 128 });
+    try std.testing.expect(g >= 232 and g <= 255);
+}
+
+test "nearestAnsi16: maps to the standard palette" {
+    try std.testing.expectEqual(@as(u8, 0), nearestAnsi16(.{ .r = 0, .g = 0, .b = 0 }));
+    try std.testing.expectEqual(@as(u8, 15), nearestAnsi16(.{ .r = 255, .g = 255, .b = 255 }));
+    try std.testing.expectEqual(@as(u8, 9), nearestAnsi16(.{ .r = 255, .g = 0, .b = 0 }));
+    try std.testing.expectEqual(@as(u8, 12), nearestAnsi16(.{ .r = 92, .g = 92, .b = 255 }));
+}
+
+test "reduceValue: truecolor passes rgb through; 256 and 16 reduce it to indexed" {
+    const purple = Value{ .rgb = .{ .r = 167, .g = 152, .b = 215 } }; // accent
+    const old = color_depth;
+    defer color_depth = old;
+
+    color_depth = .truecolor;
+    try std.testing.expectEqual(std.meta.Tag(Value).rgb, std.meta.activeTag(reduceValue(purple)));
+
+    color_depth = .@"256";
+    const r256 = reduceValue(purple);
+    try std.testing.expectEqual(std.meta.Tag(Value).indexed, std.meta.activeTag(r256));
+    try std.testing.expect(r256.indexed >= 16 and r256.indexed <= 231);
+
+    color_depth = .@"16";
+    const r16 = reduceValue(purple);
+    try std.testing.expectEqual(std.meta.Tag(Value).indexed, std.meta.activeTag(r16));
+    try std.testing.expect(r16.indexed < 16);
+
+    // terminal / indexed values are never rewritten at 256
+    color_depth = .@"256";
+    try std.testing.expectEqual(std.meta.Tag(Value).terminal, std.meta.activeTag(reduceValue(.terminal)));
+    try std.testing.expectEqual(@as(u8, 200), reduceValue(.{ .indexed = 200 }).indexed);
+}
+
+test "SgrSet at 16 colours emits 38;5;N with N < 16, never 38;2" {
+    const old = color_depth;
+    defer color_depth = old;
+    color_depth = .@"16";
+    const s = SgrSet.compute(&builtin_dark);
+    for (0..SgrSet.N) |i| {
+        const f = s.fg[i][0..s.fg_len[i]];
+        if (std.mem.startsWith(u8, f, "\x1b[38;5;")) {
+            const n = std.fmt.parseInt(u8, f[7 .. f.len - 1], 10) catch unreachable;
+            try std.testing.expect(n < 16);
+        }
+        try std.testing.expect(std.mem.indexOf(u8, f, "38;2;") == null);
+    }
 }
