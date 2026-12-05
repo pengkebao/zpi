@@ -6,6 +6,7 @@ const std = @import("std");
 const server = @import("src/gui/server.zig");
 
 const PORT: u16 = 18461;
+var g_port: u16 = PORT;
 
 var g_token: []const u8 = "";
 
@@ -13,7 +14,7 @@ fn fetch(io: std.Io, method: []const u8, path: []const u8, body: ?[]const u8, ou
     var client = std.http.Client{ .allocator = std.heap.page_allocator, .io = io };
     defer client.deinit();
     var url_buf: [128]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}{s}", .{ PORT, path });
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}{s}", .{ g_port, path });
     var cookie_buf: [64]u8 = undefined;
     const cookie = std.fmt.bufPrint(&cookie_buf, "zpi_token={s}", .{g_token}) catch "";
     // std.http.Client sends headers we pass; the cookie rides along on every
@@ -36,9 +37,21 @@ test "GuiServer: static assets, health, 404, 405, favicon" {
     const io = std.testing.io;
     const a = std.testing.allocator;
 
+    // A previous run's socket may linger in TIME_WAIT or a stray `zpi gui`
+    // may still hold the port: try a few before giving up.
     var srv = server.GuiServer.init(a, io, .{ .port = PORT }, null);
-    try srv.listen();
+    var bound = false;
+    var port = PORT;
+    while (port < PORT + 8) : (port += 1) {
+        srv.opts.port = port;
+        if (srv.listen()) |_| {
+            bound = true;
+            break;
+        } else |_| {}
+    }
+    if (!bound) return error.NoFreePort;
     defer srv.deinit();
+    g_port = srv.bound_port;
     try srv.start();
     defer srv.stop();
     defer {
