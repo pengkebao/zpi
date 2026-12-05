@@ -44,6 +44,7 @@ const aiprovider = @import("../ai/provider.zig");
 const builtin = @import("builtin");
 const platform = @import("../platform.zig");
 const terminal = @import("terminal.zig");
+const terminal_probe = @import("terminal_probe.zig");
 const keys_windows = if (builtin.os.tag == .windows) @import("keys_windows.zig") else struct {
     pub fn dbgClose() void {}
 };
@@ -347,7 +348,7 @@ pub const TUI = struct {
         .{ .kind = .warnings, .label = "Warnings", .desc = "Enable or disable individual warnings", .values = &.{"configure"} },
         .{ .kind = .notices, .label = "Notices", .desc = "Notices about cache misses, cache warming, compaction costs and dropped reasoning", .values = &.{"configure"} },
         .{ .kind = .model_thinking, .label = "Default thinking level per model", .desc = "Override the default thinking level for specific models. shift+tab cycles in-session.", .values = &.{"none"} },
-        .{ .kind = .tui_mode, .label = "TUI mode", .desc = "Interface layout; regular mode uses the terminal's normal scrollback", .values = &.{ "regular", "fullscreen" } },
+        .{ .kind = .tui_mode, .label = "TUI mode", .desc = "Interface layout; regular mode uses the terminal's normal scrollback; auto picks regular on terminals without an alt screen", .values = &.{ "auto", "regular", "fullscreen" } },
         .{ .kind = .fs_exit_output, .label = "Fullscreen exit output", .desc = "Print the transcript or only a session resume hint when exiting fullscreen mode", .values = &.{ "transcript", "resume-hint" } },
         .{ .kind = .fs_scrollbar, .label = "Fullscreen scrollbar", .desc = "Scrollbar behavior in fullscreen mode; has no effect in regular mode", .values = &.{ "auto", "always", "hidden" } },
         .{ .kind = .fs_copy_on_select, .label = "Fullscreen copy on select", .desc = "Automatically copy selected text in fullscreen mode; disable to copy selections with Ctrl+X", .values = &.{ "true", "false" } },
@@ -659,6 +660,10 @@ pub const TUI = struct {
     /// transcript flows into the terminal's native scrollback (pi
     /// TuiMainScreen semantics).
     regular: bool = false,
+    /// Startup chose regular mode via `auto` (terminal lacks an alt screen):
+    /// the first frame prints a one-line notice explaining how to override.
+    auto_degraded: bool = false,
+    auto_notice_shown: bool = false,
     /// Regular-mode render state: the previous bottom-chrome lines (the
     /// diff base) and the screen row of the last chrome line's tail
     /// (hardwareCursorRow). When content shrinks, the clear pass may
@@ -2843,6 +2848,7 @@ pub const TUI = struct {
             .tui_mode => if (cfg) |c| switch (c.tui_mode) {
                 .regular => "regular",
                 .fullscreen => "fullscreen",
+                .auto => if (self.regular) "auto (regular)" else "auto (fullscreen)",
             } else "fullscreen",
             .fs_exit_output => if (cfg) |c| switch (c.fullscreen_exit_output) {
                 .transcript => "transcript",
@@ -3022,9 +3028,17 @@ pub const TUI = struct {
             },
             .fs_exit_output => cfg.fullscreen_exit_output = if (std.mem.eql(u8, next, "resume-hint")) .resume_hint else .transcript,
             .tui_mode => {
-                const want_regular = std.mem.eql(u8, next, "regular");
-                if ((cfg.tui_mode == .regular) != want_regular) {
+                var want_regular = std.mem.eql(u8, next, "regular");
+                if (std.mem.eql(u8, next, "auto")) {
+                    // Resolve auto through the same probe as startup.
+                    terminal.enableVirtualTerminal();
+                    const report = terminal_probe.probe(self.environ, platform.envGet, consoleSetupFromTerminal());
+                    want_regular = !report.alt_screen;
+                    cfg.tui_mode = .auto;
+                } else {
                     cfg.tui_mode = if (want_regular) .regular else .fullscreen;
+                }
+                if ((self.regular) != want_regular) {
                     // LIVE screen-protocol swap (both directions go
                     // through the full teardown/setup so the alt screen,
                     // mouse modes and the scroll region are torn down in
@@ -5025,7 +5039,8 @@ pub const TUI = struct {
         self.redraw();
     }
 
-    pub fn init(io: std.Io, alloc: std.mem.Allocator, session: *agent.Session, model_name: []const u8, sessions_dir: []const u8, cwd_abs: []const u8, home_dir: ?[]const u8, cfg: ?*config.Config, environ: std.process.Environ, append_system_prompt: ?[]const u8, system_prompt_override: ?[]const u8) TUI {
+    pub fn init(io: std.Io, alloc: std.mem.Allocator, session: *agent.Session, model_name: []const u8, sessions_dir: []const u8, cwd_abs: []const u8, home_dir: ?[]const u8, cfg: ?*config.Config, tui_environ: std.process.Environ, append_system_prompt: ?[]const u8, system_prompt_override: ?[]const u8) TUI {
+        const environ = tui_environ;
         // Abbreviate the home dir in the display path (~/Projects/...).
         const cwd_display: []const u8 = blk: {
             if (home_dir) |h| {
@@ -5080,9 +5095,31 @@ pub const TUI = struct {
             };
             if (c.fullscreen_wheel_lines) |n| wheel.lines = .{ .fixed = n };
         }
+        // `tuiMode = auto` (default) resolves here, from the terminal probe:
+        // classic conhost without VT → regular (inline; transcript stays in
+        // the scrollback), anything else → fullscreen. ZPI_ALT_SCREEN=0|1
+        // overrides both ways. Explicit regular/fullscreen is honoured as is.
+        var resolved_regular = false;
+        var auto_degraded = false; // auto → regular because the terminal can't alt-screen
+        if (cfg) |c| {
+            switch (c.tui_mode) {
+                .regular => resolved_regular = true,
+                .fullscreen => resolved_regular = false,
+                .auto => {
+                    // The probe needs the console facts, and on Windows
+                    // those only exist after enableVirtualTerminal() ran. It
+                    // is idempotent (setupTerminal calls it again later).
+                    terminal.enableVirtualTerminal();
+                    const report = terminal_probe.probe(tui_environ, platform.envGet, consoleSetupFromTerminal());
+                    resolved_regular = !report.alt_screen;
+                    auto_degraded = resolved_regular and !report.inline_forced;
+                },
+            }
+        }
         var t: TUI = .{
-            .regular = if (cfg) |c| c.tui_mode == .regular else false,
-            .regular_needs_setup = if (cfg) |c| c.tui_mode == .regular else false,
+            .regular = resolved_regular,
+            .regular_needs_setup = resolved_regular,
+            .auto_degraded = auto_degraded,
             .io = io,
             .alloc = alloc,
             .session = session,
@@ -5218,6 +5255,20 @@ pub const TUI = struct {
         if (self.home_dir) |h| self.alloc.free(h);
         if (self.git_branch) |b| self.alloc.free(b);
         self.alloc.free(self.cwd_display);
+    }
+
+    /// Console facts as terminal.zig last observed them (Windows: VT/UTF-8
+    /// calls have run by now; POSIX: defaults are true).
+    fn consoleSetupFromTerminal() terminal_probe.ConsoleSetup {
+        return .{
+            .utf8_out = terminal.console_utf8,
+            .utf8_in = terminal.console_utf8,
+            .vt = if (builtin.os.tag == .windows)
+                (terminal.vt_state == .calibrated or terminal.vt_state == .already_on)
+            else
+                true,
+            .cjk_calibrated = terminal.vt_state == .calibrated,
+        };
     }
 
     /// Enter raw mode + alt-screen, hide the cursor.
@@ -11488,6 +11539,14 @@ pub const TUI = struct {
     }
 
     /// Format + add an owned note. On OOM, add a plain fallback (not freed).
+    /// One-time notice when `auto` resolved to regular mode because the
+    /// terminal cannot drive the alt screen. Idempotent.
+    pub fn showAutoDegradeNotice(self: *TUI) void {
+        if (!self.auto_degraded or self.auto_notice_shown) return;
+        self.auto_notice_shown = true;
+        self.note("Terminal does not support the alternate screen; using inline mode (transcript stays in the scrollback). Set ZPI_ALT_SCREEN=1 to force fullscreen, or run `zpi gui` for the full interface.", .{});
+    }
+
     pub fn note(self: *TUI, comptime fmt: []const u8, args: anytype) void {
         const s = std.fmt.allocPrint(self.alloc, fmt, args) catch {
             self.addMessage("(note)");

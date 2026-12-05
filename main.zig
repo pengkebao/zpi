@@ -621,7 +621,7 @@ fn consoleSetupNow(io: std.Io) terminal_probe.ConsoleSetup {
 
 /// Human-readable terminal report. Always exit 0: a diagnosis is not an
 /// error, even when every degradation is active.
-fn printDoctor(io: std.Io, r: *const terminal_probe.Report) void {
+fn printDoctor(io: std.Io, r: *const terminal_probe.Report, tui_mode_name: []const u8) void {
     _ = io;
     std.debug.print(
         \\zpi doctor — terminal capability report
@@ -645,6 +645,17 @@ fn printDoctor(io: std.Io, r: *const terminal_probe.Report) void {
         if (r.alt_screen) "yes" else "no (inline mode)",
         if (r.cjk_width_calibrated) "calibrated" else "default (unmeasured)",
     });
+    // A settings.json that pins fullscreen keeps auto from helping on a
+    // terminal that cannot drive the alt screen. Say so.
+    if (!r.degraded() and r.terminal == .conhost and std.mem.eql(u8, tui_mode_name, "fullscreen")) {
+        std.debug.print(
+            \\
+            \\  settings.json has tuiMode=fullscreen but this is classic conhost:
+            \\  the transcript cannot be scrolled back after exit. Remove the key
+            \\  (auto will pick inline mode here) or set ZPI_ALT_SCREEN=0.
+            \\
+        , .{});
+    }
     if (r.degraded()) {
         std.debug.print("  degradations : ", .{});
         for (r.degradations(), 0..) |d, i| {
@@ -947,12 +958,37 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.eql(u8, a, "--json")) json = true;
         }
         const report = terminal_probe.probe(init.minimal.environ, platform.envGet, consoleSetupNow(io));
+        // What settings.json says (without loading the whole config): the
+        // only thing doctor needs beyond the probe is whether tuiMode is
+        // pinned to fullscreen.
+        var doctor_tui_mode_name: []const u8 = "auto";
+        {
+            const base = config.baseDir(alloc, init.minimal.environ) catch null;
+            if (base) |b| {
+                defer alloc.free(b);
+                const path = std.fmt.allocPrint(alloc, "{s}/settings.json", .{b}) catch null;
+                if (path) |pp| {
+                    defer alloc.free(pp);
+                    if (std.Io.Dir.cwd().readFileAlloc(io, pp, alloc, .limited(1 << 20)) catch null) |data| {
+                        defer alloc.free(data);
+                        if (std.json.parseFromSlice(std.json.Value, alloc, data, .{}) catch null) |parsed| {
+                            defer parsed.deinit();
+                            if (parsed.value == .object) {
+                                if (parsed.value.object.get("tuiMode")) |v| {
+                                    if (v == .string) doctor_tui_mode_name = alloc.dupe(u8, v.string) catch "auto";
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if (json) {
             const out = try report.toJson(alloc);
             defer alloc.free(out);
             std.debug.print("{s}\n", .{out});
         } else {
-            printDoctor(io, &report);
+            printDoctor(io, &report, doctor_tui_mode_name);
         }
         return;
     }
@@ -1976,6 +2012,7 @@ pub fn main(init: std.process.Init) !void {
         // Persisted history → visible transcript (pi: renderInitialMessages
         // runs whenever the session has messages — continue/resume/--session).
         t.replaySession();
+        t.showAutoDegradeNotice();
         startup.mark(&st_t0, "replay session");
         // pi --resume (cli/session-picker.js): interactive mode presents the
         // session picker after the trust gate; the store swaps in on Enter
