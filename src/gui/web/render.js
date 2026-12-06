@@ -359,17 +359,23 @@ export class Renderer {
     sel.title = list.length <= 1 ? '当前模型不支持思考' : '';
   }
 
+  // Sidebar: two-level project → session tree (pi/Codex-style grouping).
+  // Falls back to the flat session list when the backend has no projects
+  // (list_projects unsupported) — the data shape is identical per session.
   sessions() {
     const nav = this.el.sessions;
     const s = this.state;
-    const key = s.sessions.map((x) => x.id).join('|') + '|' + (s.session?.id || '');
+    const projects = s.projects && s.projects.length ? s.projects : null;
+    const key = (projects
+      ? projects.map((p) => p.cwd + ':' + p.sessions.map((x) => x.id).join(',')).join(';')
+      : s.sessions.map((x) => x.id).join('|'))
+      + '|' + (s.session?.id || '')
+      + '|' + Object.keys(s.openProjects || {}).join(',');
     if (nav.dataset.key === key) return;
     nav.dataset.key = key;
     nav.textContent = '';
-    const empty = this.doc.createElement('div');
-    empty.className = 'empty'; empty.textContent = '还没有会话';
-    if (!s.sessions.length) { nav.appendChild(empty); return; }
-    for (const x of s.sessions) {
+
+    const sessionBtn = (x) => {
       const b = this.doc.createElement('button');
       b.className = 'sess' + (x.id === s.session?.id ? ' active' : '');
       const title = x.name || x.firstMessage || x.id.slice(0, 8);
@@ -377,7 +383,31 @@ export class Renderer {
       b.querySelector('.t').textContent = title;
       b.querySelector('.m').textContent = `${x.messageCount} 条 · ${x.timestamp?.slice(5, 16).replace('T', ' ')}`;
       b.addEventListener('click', () => this.onSelectSession && this.onSelectSession(x));
-      nav.appendChild(b);
+      return b;
+    };
+
+    if (!projects) {
+      const empty = this.doc.createElement('div');
+      empty.className = 'empty'; empty.textContent = '还没有会话';
+      if (!s.sessions.length) { nav.appendChild(empty); return; }
+      for (const x of s.sessions) nav.appendChild(sessionBtn(x));
+      return;
+    }
+
+    for (const p of projects) {
+      const open = !!(s.openProjects && s.openProjects[p.cwd]);
+      const head = this.doc.createElement('button');
+      head.className = 'proj' + (open ? ' open' : '');
+      head.title = p.cwd;
+      const pname = p.name || p.cwd;
+      head.innerHTML = `<span class="caret">▸</span><span class="t"></span><span class="n"></span>`;
+      head.querySelector('.t').textContent = pname;
+      head.querySelector('.n').textContent = p.sessions.length;
+      head.addEventListener('click', () => this.onToggleProject && this.onToggleProject(p.cwd));
+      nav.appendChild(head);
+      if (open) {
+        for (const x of p.sessions) nav.appendChild(sessionBtn(x));
+      }
     }
   }
 

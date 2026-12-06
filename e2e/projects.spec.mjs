@@ -1,0 +1,169 @@
+// e2e/projects.spec.mjs — project-grouped session sidebar (Codex-style:
+// projects → sessions under each). The backend groups sessions by the cwd
+// recorded in each session file's header (the directory-name encoding is
+// lossy, so the real cwd must come from the header). We seed two projects
+// (projA, projB) with real session files, point zpi at projA, and verify:
+//   1. both projects appear in the sidebar tree with correct names + counts
+//   2. expanding a project reveals its sessions
+//   3. clicking a session from the OTHER project switches to it (title,
+//      history, and the cwd shown in the header all reflect projB) — this
+//      is the cross-project switch that must not crash the server.
+//
+// Run: node e2e/projects.spec.mjs
+
+import { spawn } from 'node:child_process';
+import { existsSync, rmSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+
+const here = path.dirname(new URL(import.meta.url).pathname);
+const root = path.join(here, '..');
+const require = createRequire(import.meta.url);
+
+function loadPlaywright() {
+  for (const c of ['playwright', path.join(process.env.HOME, '.hermes/node/lib/node_modules/@playwright/mcp/node_modules/playwright')]) {
+    try { return require(c); } catch {}
+  }
+  throw new Error('playwright not found');
+}
+const ZPI = process.env.ZPI_BIN || path.join(root, 'zig-out', 'bin', 'zpi');
+if (!existsSync(ZPI)) { console.error(`zpi binary not found: ${ZPI} (run: zig build)`); process.exit(2); }
+
+const PORT = 18550;
+const TOKEN = '0123456789abcdef0123456789abcdef';
+const AGENT_DIR = '/tmp/zpi-proj-agent';
+const PROJ_A = '/tmp/zpi-proj-a';
+const PROJ_B = '/tmp/zpi-proj-b';
+
+let passed = 0, failed = 0;
+function check(name, cond, extra) {
+  if (cond) { passed++; console.log(`  ok   ${name}`); }
+  else { failed++; console.log(`  FAIL ${name}${extra ? ' — ' + extra : ''}`); }
+}
+async function until(page, fn, ms = 10000, label = 'condition') {
+  const t0 = Date.now();
+  for (;;) {
+    const v = await page.evaluate(fn);
+    if (v) return v;
+    if (Date.now() - t0 > ms) throw new Error(`timeout: ${label}`);
+    await new Promise((r) => setTimeout(r, 60));
+  }
+}
+
+// A session file: header line (type=session, with the REAL cwd) + a couple of
+// messages. The sidebar's project grouping reads the cwd from this header.
+function seedSession(agentDir, id, ts, cwd, firstMsg) {
+  // sessions live under <agent_dir>/sessions/--<dashed-cwd>--/
+  const sub = agentDir + '/sessions/--' + cwd.replace(/[^a-zA-Z0-9]/g, '-') + '--';
+  mkdirSync(sub, { recursive: true });
+  const lines = [
+    JSON.stringify({ type: 'session', version: 3, id, timestamp: ts, cwd }),
+    JSON.stringify({ type: 'message', id: 'm1', parentId: null, timestamp: ts, message: { role: 'user', content: firstMsg } }),
+    JSON.stringify({ type: 'message', id: 'm2', parentId: 'm1', timestamp: ts, message: { role: 'assistant', content: 'reply to ' + firstMsg } }),
+  ];
+  writeFileSync(path.join(sub, ts.slice(0, 19).replace(/[:T]/g, '-') + '_' + id + '.jsonl'), lines.join('\n') + '\n');
+}
+
+async function run() {
+  // Fresh project dirs, each with one seeded session.
+  rmSync(PROJ_A, { recursive: true, force: true });
+  rmSync(PROJ_B, { recursive: true, force: true });
+  mkdirSync(PROJ_A, { recursive: true });
+  mkdirSync(PROJ_B, { recursive: true });
+  seedSession(AGENT_DIR, 'aaaa1111', '2026-01-01T10:00:00Z', PROJ_A, 'hello A');
+  seedSession(AGENT_DIR, 'bbbb2222', '2026-01-02T11:00:00Z', PROJ_B, 'hello B');
+
+  const pw = loadPlaywright();
+  const launchOpts = { headless: true };
+  try { await pw.chromium.launch({ ...launchOpts, timeout: 3000 }); }
+  catch { launchOpts.channel = 'chrome'; }
+  const browser = await pw.chromium.launch(launchOpts);
+
+  // zpi starts in projA, so its own session (if any) groups under projA.
+  const zpi = spawn(ZPI, ['gui', '--no-browser', '--port', String(PORT), '-m', 'Mock/m', '--thinking', 'off'], {
+    cwd: PROJ_A,
+    env: { ...process.env, ZPI_GUI_TOKEN: TOKEN, PI_CODING_AGENT_DIR: AGENT_DIR },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let zpiLog = '';
+  zpi.stderr.on('data', (d) => (zpiLog += d));
+  zpi.stdout.on('data', (d) => (zpiLog += d));
+  await new Promise((r) => setTimeout(r, 2000));
+
+  const page = await (await browser.newContext()).newPage();
+  const errs = [];
+  page.on('pageerror', (e) => errs.push(String(e)));
+  await page.goto(`http://127.0.0.1:${PORT}/?token=${TOKEN}`);
+  await until(page, () => document.getElementById('conn')?.textContent === '已连接', 8000, 'connected');
+
+  // ---- 1. both projects appear in the sidebar tree ----
+  console.log('\n[1] both projects appear in the sidebar');
+  await until(page, () => document.querySelectorAll('.proj').length >= 2, 8000, 'two project headers');
+  const projs = await page.evaluate(() =>
+    [...document.querySelectorAll('.proj')].map((p) => ({
+      name: p.querySelector('.t').textContent,
+      count: p.querySelector('.n').textContent,
+      cwd: p.title,
+    })),
+  );
+  const aName = path.basename(PROJ_A);
+  const bName = path.basename(PROJ_B);
+  const names = projs.map((p) => p.name);
+  check('projA listed', names.includes(aName), JSON.stringify(projs));
+  check('projB listed', names.includes(bName), JSON.stringify(projs));
+  const a = projs.find((p) => p.name === aName);
+  const b = projs.find((p) => p.name === bName);
+  check('projA header carries its cwd', a?.cwd === PROJ_A, JSON.stringify(a));
+  check('projB header carries its cwd', b?.cwd === PROJ_B, JSON.stringify(b));
+  check('projB count is 1', b?.count === '1', JSON.stringify(b));
+
+  // ---- 2. expanding a project reveals its sessions ----
+  console.log('\n[2] expanding projB reveals its session');
+  await page.evaluate((nm) => {
+    const p = [...document.querySelectorAll('.proj')].find((x) => x.querySelector('.t').textContent === nm);
+    p.click();
+  }, bName);
+  await until(page, () =>
+    [...document.querySelectorAll('.sess .t')].some((t) => t.textContent === 'hello B'), 5000, 'projB session visible');
+  const bOpen = await page.evaluate((nm) => {
+    const p = [...document.querySelectorAll('.proj')].find((x) => x.querySelector('.t').textContent === nm);
+    return p.classList.contains('open');
+  }, bName);
+  check('projB header gets .open after expand', bOpen);
+
+  // ---- 3. cross-project switch: click projB's session ----
+  console.log('\n[3] click projB session → switch (title, history, cwd)');
+  await page.evaluate(() => {
+    const s = [...document.querySelectorAll('.sess')].find((x) => x.querySelector('.t').textContent === 'hello B');
+    s.click();
+  });
+  await until(page, () => document.querySelector('.sess.active .t')?.textContent === 'hello B', 8000, 'active = hello B');
+  const st = await until(page, () => {
+    const users = [...document.querySelectorAll('.msg.user')].map((m) => m.textContent.trim());
+    if (users.includes('hello B')) {
+      return {
+        title: document.querySelector('.session-title').textContent,
+        users,
+        cwd: document.getElementById('cwd').textContent,
+      };
+    }
+    return null;
+  }, 8000, 'projB history loaded');
+  check('title reflects projB session', st.title === 'hello B', JSON.stringify(st));
+  check('projB user message loaded', st.users.includes('hello B'), JSON.stringify(st.users));
+  check('header cwd points at projB session file', st.cwd.includes('--' + PROJ_B.replace(/[^a-zA-Z0-9]/g, '-') + '--'), JSON.stringify(st.cwd));
+  check('server still alive after cross-project switch', !zpi.killed && zpi.exitCode === null, zpiLog.slice(-200));
+
+  const e2 = errs.filter((t) => !t.includes('favicon'));
+  check('no page errors', e2.length === 0, e2.slice(0, 3).join(' | '));
+
+  await browser.close();
+  zpi.kill('SIGINT');
+  await new Promise((r) => setTimeout(r, 600));
+  zpi.kill('SIGKILL');
+}
+
+run().then(
+  () => { console.log(`\n${passed} passed, ${failed} failed`); process.exit(failed ? 1 : 0); },
+  (e) => { console.error('\nFATAL:', e.message); process.exit(1); },
+);

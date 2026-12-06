@@ -2039,6 +2039,101 @@ fn appendHtmlEscaped(out: *std.array_list.Managed(u8), s: []const u8) !void {
     }
 }
 
+/// One project (working directory) and its sessions. The GUI sidebar lists
+/// projects, each expandable to its session list (pi/Codex-style grouping).
+pub const Project = struct {
+    /// Real working directory (decoded from the session file headers — the
+    /// directory-name encoding is lossy and cannot be reversed).
+    cwd: []u8,
+    /// basename(cwd) for display; null when cwd is empty (shouldn't happen).
+    name: ?[]u8,
+    sessions: []SessionInfo,
+};
+
+/// Free a list returned by `listProjects`.
+pub fn freeProjects(alloc: std.mem.Allocator, list: []Project) void {
+    for (list) |p| {
+        alloc.free(p.cwd);
+        if (p.name) |n| alloc.free(n);
+        freeSessionInfos(alloc, p.sessions);
+    }
+    alloc.free(list);
+}
+
+/// List ALL projects under `sessions_dir` (every `--{enc}--` subdirectory),
+/// each with its sessions newest-first. Projects whose sessions all lack a
+/// readable header cwd are grouped under the raw encoded directory name so
+/// nothing is silently dropped. Empty projects (no real sessions) are
+/// omitted.
+pub fn listProjects(alloc: std.mem.Allocator, io: std.Io, sessions_dir: []const u8) ![]Project {
+    var out = std.array_list.Managed(Project).init(alloc);
+    errdefer out.deinit();
+    var sdir = std.Io.Dir.openDirAbsolute(io, sessions_dir, .{ .iterate = true }) catch return &.{};
+    defer sdir.close(io);
+    var it = sdir.iterateAssumeFirstIteration();
+    while (true) {
+        const e = it.next(io) catch break orelse break;
+        if (e.kind != .directory) continue;
+        if (e.name.len < 4 or e.name[0] != '-' or e.name[1] != '-') continue;
+        if (!std.mem.endsWith(u8, e.name, "--")) continue;
+        const sub = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ sessions_dir, e.name });
+        const sessions = try listSubdirSessions(alloc, io, sub);
+        if (sessions.len == 0) {
+            freeSessionInfos(alloc, sessions);
+            alloc.free(sub);
+            continue;
+        }
+        // Real cwd: first session file with a header cwd wins (all files in a
+        // subdir share the cwd — Store.create encodes it into the path).
+        var cwd: ?[]u8 = null;
+        for (sessions) |info| {
+            if (headerCwd(alloc, io, info.path)) |c| {
+                cwd = c;
+                break;
+            }
+        }
+        const cwd_final = cwd orelse try alloc.dupe(u8, e.name);
+        const base = std.fs.path.basename(cwd_final);
+        const name = if (base.len > 0) try alloc.dupe(u8, base) else null;
+        try out.append(.{ .cwd = cwd_final, .name = name, .sessions = sessions });
+        alloc.free(sub);
+    }
+    // Most recently active project first (newest session mtime desc).
+    std.mem.sort(Project, out.items, {}, struct {
+        fn newestMs(p: Project) i64 {
+            var m: i64 = 0;
+            for (p.sessions) |s| {
+                if (s.modified_ms > m) m = s.modified_ms;
+            }
+            return m;
+        }
+        fn gt(_: void, a: Project, b: Project) bool {
+            return newestMs(a) > newestMs(b);
+        }
+    }.gt);
+    return try out.toOwnedSlice();
+}
+
+/// Read the `cwd` field of a session file's header line (owned dupe, or null
+/// when the file/header is unreadable or has no cwd — legacy files).
+pub fn headerCwd(alloc: std.mem.Allocator, io: std.Io, path: []const u8) ?[]u8 {
+    const data = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(65536)) catch return null;
+    defer alloc.free(data);
+    if (data.len == 0) return null;
+    const nl = std.mem.indexOfScalar(u8, data, '\n') orelse data.len;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, data[0..nl], .{}) catch return null;
+    defer parsed.deinit();
+    const o = switch (parsed.value) {
+        .object => |o| o,
+        else => return null,
+    };
+    const v = o.get("cwd") orelse return null;
+    return switch (v) {
+        .string => |s| alloc.dupe(u8, s) catch return null,
+        else => null,
+    };
+}
+
 /// List sessions stored under `sessions_dir` for `cwd_abs`, newest first
 /// (filename timestamp prefix sorts chronologically).
 pub fn listForCwd(alloc: std.mem.Allocator, io: std.Io, sessions_dir: []const u8, cwd_abs: []const u8) ![]SessionInfo {
@@ -2046,7 +2141,12 @@ pub fn listForCwd(alloc: std.mem.Allocator, io: std.Io, sessions_dir: []const u8
     defer alloc.free(enc);
     const sub = try std.fmt.allocPrint(alloc, "{s}/--{s}--", .{ sessions_dir, enc });
     defer alloc.free(sub);
+    return listSubdirSessions(alloc, io, sub);
+}
 
+/// Shared body of listForCwd / listProjects: enumerate + parse one
+/// `--{enc}--` subdirectory, newest first.
+fn listSubdirSessions(alloc: std.mem.Allocator, io: std.Io, sub: []const u8) ![]SessionInfo {
     var paths = std.array_list.Managed([]u8).init(alloc);
     defer {
         for (paths.items) |p| alloc.free(p);

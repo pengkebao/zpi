@@ -148,18 +148,24 @@ pub const Rpc = struct {
         return if (self.session.store) |st| st.path else null;
     }
 
-    /// Run a git command in the process cwd (the session dir) and capture the
-    /// combined stdout+stderr. Used by the review pane (get_changes / revert).
-    /// Returns the output text (owned) and the exit code (null on spawn/wait
-    /// failure). git is always present enough that a missing binary just
-    /// yields a non-zero code the caller treats as "not a repo".
-    fn runGit(self: *Rpc, args: []const []const u8) struct { out: ?[]u8, code: ?i32 } {
+    /// The CURRENT session's working directory (from the session file header),
+    /// falling back to the process cwd. Tools and git follow the session's
+    /// project so switching to another project's session works correctly.
+    fn sessionCwd(self: *Rpc) []const u8 {
+        return if (self.session.store) |st| st.cwd else self.cwd_abs;
+    }
+
+    /// Run a git command in `cwd` (the CURRENT session's working directory —
+    /// the review pane must diff against the project the session belongs to,
+    /// not the directory zpi gui was started in).
+    fn runGit(self: *Rpc, cwd: []const u8, args: []const []const u8) struct { out: ?[]u8, code: ?i32 } {
         var argv = std.array_list.Managed([]const u8).init(self.alloc);
         defer argv.deinit();
         argv.append("git") catch return .{ .out = null, .code = null };
         for (args) |a| argv.append(a) catch return .{ .out = null, .code = null };
         var child = std.process.spawn(self.io, .{
             .argv = argv.items,
+            .cwd = .{ .path = cwd },
             .stdout = .pipe,
             .stderr = .pipe,
         }) catch return .{ .out = null, .code = null };
@@ -191,10 +197,11 @@ pub const Rpc = struct {
     /// its current git status (M/A/D) and unified diff (spec §11). Non-git
     /// dirs still list the touched paths but with no diff/status and `git:false`.
     fn cmdGetChanges(self: *Rpc, job: *const Job) !void {
+        const cwd = self.sessionCwd();
         var o = std.array_list.Managed(u8).init(self.alloc);
         defer o.deinit();
         // 1. Is this a git working tree? (git rev-parse --is-inside-work-tree)
-        const rev = self.runGit(&.{ "rev-parse", "--is-inside-work-tree" });
+        const rev = self.runGit(cwd, &.{ "rev-parse", "--is-inside-work-tree" });
         const is_git = if (rev.out) |r| rev.code == 0 and std.mem.eql(u8, std.mem.trim(u8, r, " \t\r\n"), "true") else false;
         self.freeGitOut(rev.out);
 
@@ -233,7 +240,7 @@ pub const Rpc = struct {
             // out of the list.
             var status_char: []const u8 = "";
             if (is_git) {
-                const st = self.runGit(&.{ "status", "--porcelain", "--", p });
+                const st = self.runGit(cwd, &.{ "status", "--porcelain", "--", p });
                 status_char = if (st.out) |s| porcelainStatus(s, p) else "";
                 self.freeGitOut(st.out);
                 if (status_char.len == 0) continue; // clean → not a current change
@@ -253,11 +260,11 @@ pub const Rpc = struct {
             // files have no HEAD version, so diff them against /dev/null with
             // --no-index (whole body shows as +).
             if (std.mem.eql(u8, status_char, "A")) {
-                const df = self.runGit(&.{ "diff", "--no-index", "/dev/null", p });
+                const df = self.runGit(cwd, &.{ "diff", "--no-index", "/dev/null", p });
                 if (df.out) |d| try escape(&o, d);
                 self.freeGitOut(df.out);
             } else {
-                const df = self.runGit(&.{ "diff", "HEAD", "--", p });
+                const df = self.runGit(cwd, &.{ "diff", "HEAD", "--", p });
                 if (df.out) |d| try escape(&o, d);
                 self.freeGitOut(df.out);
             }
@@ -337,29 +344,30 @@ pub const Rpc = struct {
     /// (restores the committed content), untracked → delete it. Emits a
     /// `changes_reverted` event so the pane re-lists and the transcript notes it.
     fn cmdRevertFile(self: *Rpc, job: *const Job) !void {
+        const cwd = self.sessionCwd();
         const p = job.name orelse {
             self.fail(job.id, "revert_file", "missing \"name\" (path)") catch {};
             return;
         };
-        const rev = self.runGit(&.{ "rev-parse", "--is-inside-work-tree" });
+        const rev = self.runGit(cwd, &.{ "rev-parse", "--is-inside-work-tree" });
         const is_git = if (rev.out) |o| rev.code == 0 and std.mem.eql(u8, std.mem.trim(u8, o, " \t\r\n"), "true") else false;
         self.freeGitOut(rev.out);
         if (!is_git) {
             self.fail(job.id, "revert_file", "not a git repository") catch {};
             return;
         }
-        const st = self.runGit(&.{ "status", "--porcelain", "--", p });
+        const st = self.runGit(cwd, &.{ "status", "--porcelain", "--", p });
         const untracked = if (st.out) |o| isUntracked(o, p) else false;
         self.freeGitOut(st.out);
         var code: i32 = 0;
         if (untracked) {
             // New file: remove it from the working tree.
-            const rm = self.runGit(&.{ "clean", "-f", "--", p });
+            const rm = self.runGit(cwd, &.{ "clean", "-f", "--", p });
             code = rm.code orelse 1;
             self.freeGitOut(rm.out);
         } else {
             // Tracked (M or D): restore the committed version.
-            const co = self.runGit(&.{ "checkout", "HEAD", "--", p });
+            const co = self.runGit(cwd, &.{ "checkout", "HEAD", "--", p });
             code = co.code orelse 1;
             self.freeGitOut(co.out);
         }
@@ -419,6 +427,7 @@ pub const Rpc = struct {
     /// search_files: list tracked (git ls-files) + untracked (git status) files,
     /// fuzzy-subsequence-match against the query, return the top 20 by score.
     fn cmdSearchFiles(self: *Rpc, job: *const Job) !void {
+        const cwd = self.sessionCwd();
         const query = job.text orelse "";
         // Collected paths are owned dupes (the git buffers they come from are
         // freed before we score them).
@@ -428,7 +437,7 @@ pub const Rpc = struct {
             all.deinit();
         }
         // 1. Tracked files.
-        const ls = self.runGit(&.{ "ls-files" });
+        const ls = self.runGit(cwd, &.{ "ls-files" });
         if (ls.out) |out| {
             var it = std.mem.splitScalar(u8, out, '\n');
             while (it.next()) |line| {
@@ -439,7 +448,7 @@ pub const Rpc = struct {
         }
         self.freeGitOut(ls.out);
         // 2. Untracked files (status --porcelain, lines starting with "??").
-        const st = self.runGit(&.{ "status", "--porcelain" });
+        const st = self.runGit(cwd, &.{ "status", "--porcelain" });
         if (st.out) |out| {
             var it = std.mem.splitScalar(u8, out, '\n');
             while (it.next()) |line_raw| {
@@ -840,7 +849,7 @@ pub const Rpc = struct {
         set_follow_up_mode, compact, set_auto_compaction, bash,
         get_session_stats, export_html, switch_session, clone, get_entries,
         get_tree, get_last_assistant_text, set_session_name, get_messages,
-        list_sessions,
+        list_sessions, list_projects,
         get_commands, takeover_session, get_changes, revert_file, search_files, unknown,
     } {
         return if (std.mem.eql(u8, t, "prompt")) .prompt
@@ -872,6 +881,7 @@ pub const Rpc = struct {
         else if (std.mem.eql(u8, t, "get_messages")) .get_messages
         else if (std.mem.eql(u8, t, "get_commands")) .get_commands
         else if (std.mem.eql(u8, t, "list_sessions")) .list_sessions
+        else if (std.mem.eql(u8, t, "list_projects")) .list_projects
         else if (std.mem.eql(u8, t, "takeover_session")) .takeover_session
         else if (std.mem.eql(u8, t, "get_changes")) .get_changes
         else if (std.mem.eql(u8, t, "revert_file")) .revert_file
@@ -1043,6 +1053,11 @@ pub const Rpc = struct {
             .list_sessions => {
 
                 self.cmdListSessions(&job) catch {};
+
+            },
+            .list_projects => {
+
+                self.cmdListProjects(&job) catch {};
 
             },
             .takeover_session => {
@@ -1696,6 +1711,51 @@ pub const Rpc = struct {
         }
         try o.appendSlice("]}");
         self.okData(job.id, "list_sessions", o.items) catch {};
+    }
+
+    /// list_projects: ALL projects (working directories) with their sessions,
+    /// newest project first. The GUI sidebar renders the two-level
+    /// project → session tree from this (pi/Codex-style grouping).
+    fn cmdListProjects(self: *Rpc, job: *const Job) !void {
+        const projects = ss.listProjects(self.alloc, self.io, self.sessions_dir) catch {
+            self.fail(job.id, "list_projects", "cannot list projects") catch {};
+            return;
+        };
+        defer ss.freeProjects(self.alloc, projects);
+        var o = std.array_list.Managed(u8).init(self.alloc);
+        defer o.deinit();
+        try o.appendSlice("{\"projects\":[");
+        for (projects, 0..) |p, i| {
+            if (i > 0) try o.append(',');
+            try o.appendSlice("{\"cwd\":");
+            try escape(&o, p.cwd);
+            if (p.name) |n| {
+                try o.appendSlice(",\"name\":");
+                try escape(&o, n);
+            }
+            try o.appendSlice(",\"sessions\":[");
+            for (p.sessions, 0..) |info, j| {
+                if (j > 0) try o.append(',');
+                try o.appendSlice("{\"id\":");
+                try escape(&o, info.id);
+                try o.appendSlice(",\"path\":");
+                try escape(&o, info.path);
+                try o.appendSlice(",\"timestamp\":");
+                try escape(&o, info.timestamp);
+                try o.print(",\"messageCount\":{d}", .{info.msg_count});
+                if (info.name) |n| {
+                    try o.appendSlice(",\"name\":");
+                    try escape(&o, n);
+                } else if (info.first_message) |fm| {
+                    try o.appendSlice(",\"firstMessage\":");
+                    try escape(&o, fm);
+                }
+                try o.appendSlice("}");
+            }
+            try o.appendSlice("]}");
+        }
+        try o.appendSlice("]}");
+        self.okData(job.id, "list_projects", o.items) catch {};
     }
 
     fn cmdGetMessages(self: *Rpc, job: *const Job) !void {

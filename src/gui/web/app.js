@@ -93,27 +93,34 @@ async function boot() {
 }
 
 async function refreshAll() {
-  const [s, sess, models, levels, cmds] = await Promise.all([
+  const [s, sess, projects, models, levels, cmds] = await Promise.all([
     rpc('get_state'),
     rpc('list_sessions'),
+    rpc('list_projects'),
     rpc('get_available_models'),
     rpc('get_available_thinking_levels'),
     rpc('get_commands'),
   ]);
   if (s.success) reduce(state, s);
   if (sess.success) reduce(state, sess);
+  if (projects.success) reduce(state, projects);
   if (models.success) reduce(state, models);
   if (levels.success) reduce(state, levels);
   if (cmds.success) reduce(state, cmds);
+  // All sessions across projects (for restore/lookup); the sidebar itself
+  // renders the project tree from state.projects.
+  const allSessions = state.projects.length
+    ? state.projects.flatMap((p) => p.sessions)
+    : state.sessions;
   // Restore the last session. The server remembers which session it was
   // on (get_state.sessionId), but its history is not in the stream — fetch
   // it. If the server has none yet, switch to the last-used one.
   const last = localStorage.getItem('zpi.session');
-  if (!state.session?.id && state.sessions.length) {
-    const pick = state.sessions.find((x) => x.id === last) || state.sessions[0];
+  if (!state.session?.id && allSessions.length) {
+    const pick = allSessions.find((x) => x.id === last) || allSessions[0];
     if (pick) await selectSession(pick, true);
   } else if (state.session?.id) {
-    const cur = state.sessions.find((x) => x.id === state.session.id);
+    const cur = allSessions.find((x) => x.id === state.session.id);
     if (cur && cur.messageCount > 0) {
       const r2 = await rpc('get_messages');
       if (r2.success) reduce(state, r2);
@@ -168,8 +175,9 @@ async function selectSession(x, quiet) {
 async function newSession() {
   const r1 = await rpc('new_session');
   if (r1.success) localStorage.removeItem('zpi.session');
-  const r2 = await rpc('list_sessions');
+  const [r2, r3] = await Promise.all([rpc('list_sessions'), rpc('list_projects')]);
   if (r2.success) reduce(state, r2);
+  if (r3.success) reduce(state, r3);
   paint();
 }
 
@@ -357,6 +365,11 @@ async function runCommand(name) {
 // ---- chrome wiring ---------------------------------------------------------
 
 r.onSelectSession = (x) => selectSession(x);
+r.onToggleProject = (cwd) => {
+  if (state.openProjects[cwd]) delete state.openProjects[cwd];
+  else state.openProjects[cwd] = true;
+  paint();
+};
 r.onApprove = async (callId, allow) => {
   await fetch('/api/approve', {
     method: 'POST', headers: { 'content-type': 'application/json' },

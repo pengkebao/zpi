@@ -171,6 +171,10 @@ pub const Session = struct {
     provider: aiprovider.AnyProvider,
     context: msg.Context,
     exec_ctx: tools.ExecutionContext,
+    /// True when `exec_ctx.cwd` points at heap memory owned by `self.alloc`
+    /// (set via setCwd). The initial value is the static ".", which must NOT
+    /// be freed.
+    cwd_owned: bool,
     /// Live output of the running tool (bash streaming, pi: partialResult).
     /// One per parallel call; owned slices, freed on reset. Throttled
     /// tool_update events are pushed from the shell reader threads.
@@ -285,6 +289,7 @@ pub const Session = struct {
             .provider = provider,
             .context = try msg.Context.init(alloc, system_prompt),
             .exec_ctx = .{ .alloc = alloc, .io = io, .cwd = cwd, .abort_check = isAbortedGlobal },
+            .cwd_owned = false,
             .thinking_level = model.thinking_level,
         };
         s.system_blocks = .{.{ .text = s.context.system_prompt }};
@@ -308,7 +313,7 @@ pub const Session = struct {
         self.steering_queue.deinit(self.alloc);
         for (self.followup_queue.items) |t| self.alloc.free(t);
         self.followup_queue.deinit(self.alloc);
-        // cwd is a static string, no need to free
+        if (self.cwd_owned) self.alloc.free(self.exec_ctx.cwd);
     }
 
     /// pi restoreQueuedMessagesToEditor: take EVERY queued message
@@ -805,6 +810,21 @@ pub const Session = struct {
         const branch = st.branchMessages(self.alloc) catch return;
         defer branch.deinit(self.alloc);
         for (branch.messages) |m| try self.context.append(m);
+        // Tools follow the session's project (the store's cwd comes from the
+        // session file header) so cross-project switches execute bash/write
+        // in the right directory. Dupe: the store keeps ownership of its own.
+        if (st.cwd.len > 0) {
+            const c = self.alloc.dupe(u8, st.cwd) catch return;
+            self.setCwd(c);
+        }
+    }
+
+    /// Point tool execution at a new working directory (cross-project
+    /// session switch). Takes ownership of the dupe.
+    pub fn setCwd(self: *Session, cwd: []const u8) void {
+        if (self.cwd_owned) self.alloc.free(self.exec_ctx.cwd);
+        self.exec_ctx.cwd = cwd;
+        self.cwd_owned = true;
     }
 
     /// Rebuild the live context from the current store's active branch

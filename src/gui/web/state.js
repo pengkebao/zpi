@@ -29,6 +29,8 @@ export const initialState = () => ({
   attachments: [],         // pending image attachments: [{name, mime, dataUrl}]
   terminal: [],            // bottom terminal panel lines (bash tool output)
   terminalOpen: false,
+  projects: [],            // [{cwd, name, sessions:[...]}] from list_projects
+  openProjects: {},        // cwd -> true when expanded (sidebar tree)
 });
 
 // ---- transcript item constructors --------------------------------------
@@ -373,6 +375,18 @@ function applyResponse(state, ev) {
       return;
     case 'list_sessions':
       state.sessions = data?.sessions || [];
+      return;
+    case 'list_projects':
+      state.projects = data?.projects || [];
+      // Auto-expand the project that owns the current session so the active
+      // session is visible without an extra click.
+      if (state.session?.id) {
+        for (const p of state.projects) {
+          if (p.sessions.some((s) => s.id === state.session.id)) {
+            state.openProjects[p.cwd] = true;
+          }
+        }
+      }
       return;
     case 'get_available_models':
       state.models = data?.models || data?.parsed || [];
