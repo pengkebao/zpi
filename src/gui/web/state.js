@@ -146,18 +146,32 @@ export function setToolPending(state, callId, name, argsJson) {
   if (t) t.status = 'pending';
 }
 
-// Thinking block: one collapsible per turn.
+// Thinking block: one collapsible per turn. A NEW thinking block is inserted
+// BEFORE the current assistant slot when that slot has no text yet (the
+// normal case: the model thinks, then answers — thinking must render above
+// the reply). Interleaved thinking (text already streamed) appends after.
 export function appendThinking(state, delta) {
   let last = state.messages[state.messages.length - 1];
   if (!last || last.kind !== 'thinking' || !last.open) {
     last = { id: nid(), kind: 'thinking', text: '', open: true };
-    state.messages.push(last);
+    const asst = currentAssistant(state);
+    if (asst && !asst.text) {
+      const i = state.messages.indexOf(asst);
+      state.messages.splice(i, 0, last);
+    } else {
+      state.messages.push(last);
+    }
   }
   last.text += delta;
 }
 export function endThinking(state) {
-  const last = state.messages[state.messages.length - 1];
-  if (last && last.kind === 'thinking') last.open = false;
+  // The thinking block may sit BEFORE the assistant slot (inserted above it),
+  // so scan back for the most recent thinking item.
+  for (let i = state.messages.length - 1; i >= 0; i--) {
+    const m = state.messages[i];
+    if (m.kind === 'thinking') { m.open = false; return; }
+    if (m.kind === 'assistant') break;
+  }
 }
 
 // ---- the reducer --------------------------------------------------------

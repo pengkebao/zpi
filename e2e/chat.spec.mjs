@@ -236,6 +236,35 @@ async function run() {
   const retried = rpcPosts.filter((p) => p.type === 'prompt').pop();
   check('retry re-sends the original prompt', retried.message === 'will fail', `got: ${retried.message}`);
 
+  // ============ path 4: thinking renders ABOVE the reply ============
+  console.log('\n[4] thinking block order');
+  promptReply = { type: 'response', command: 'prompt', success: true };
+  await page.fill('#input', 'think then answer');
+  await page.keyboard.press('Enter');
+  await until(page, () => document.querySelectorAll('.msg.user').length >= 4, 3000, '4th user msg');
+  sendSse({ type: 'agent_start' });
+  sendSse({ type: 'message_start', message: { role: 'assistant' } });
+  sendSse({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: 'pondering…' } });
+  await new Promise((r) => setTimeout(r, 150));
+  sendSse({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'answer after thought' } });
+  await until(page, () => {
+    const a = [...document.querySelectorAll('.msg.assistant .body')].pop();
+    return a?.textContent === 'answer after thought';
+  }, 3000, 'reply rendered');
+  sendSse({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'pondering…' }, { type: 'text', text: 'answer after thought' }], stopReason: 'stop' } });
+  sendSse({ type: 'agent_settled', aborted: false });
+  await until(page, () => !document.querySelector('.cursor'), 3000, 'streaming ended [4]');
+  const order = await page.evaluate(() => {
+    const t = document.getElementById('transcript');
+    const kids = [...t.children];
+    const think = kids.find((k) => k.classList.contains('thinking'));
+    // The LAST assistant block of the last turn (not earlier turns).
+    const asst = [...t.querySelectorAll('.msg.assistant')].pop();
+    return { thinkIdx: kids.indexOf(think), asstIdx: kids.indexOf(asst), thinkText: think?.textContent || '' };
+  });
+  check('thinking block present', order.thinkIdx >= 0, JSON.stringify(order));
+  check('thinking renders BEFORE the reply', order.thinkIdx < order.asstIdx, JSON.stringify(order));
+
   // ============ console ============
   const errs = consoleErrors.filter((t) => !t.includes('favicon'));
   check('no console errors', errs.length === 0, errs.slice(0, 3).join(' | '));
