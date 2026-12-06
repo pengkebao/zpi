@@ -55,9 +55,10 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outlin
   backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--line);
 }
-.brand { color: var(--text); font-size: 1rem; letter-spacing: 0.02em; display: inline-flex; align-items: baseline; gap: 0.45rem; }
+.brand { color: var(--text); font-size: 1rem; letter-spacing: 0.02em; display: inline-flex; align-items: center; gap: 0.45rem; }
 .brand:hover { text-decoration: none; }
-.brand-logo { color: var(--accent); font-family: var(--mono); font-size: 0.8rem; letter-spacing: -0.05em; }
+.brand-logo { display: inline-flex; line-height: 0; }
+.brand-logo svg { display: block; }
 .top nav { display: flex; gap: 1.4rem; font-family: var(--mono); font-size: 0.85rem; }
 .top nav a { color: var(--muted); }
 .top nav a:hover { color: var(--text); text-decoration: none; }

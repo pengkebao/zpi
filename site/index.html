@@ -7,17 +7,18 @@
 <meta name="description" content="zpi 是 pi coding agent 的行为级重实现：单二进制、零依赖、和 pi 共用配置与会话。macOS / Linux / Windows。">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#0f1113">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%230f1113'/%3E%3Ctext x='16' y='23' font-family='monospace' font-size='20' fill='%23a798d7' text-anchor='middle'%3Ez%3C/text%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23a798d7'/%3E%3Cpath d='M7 8h10l-6.5 7.5H17V18H7l6.5-7.5H7z' fill='%230f1113'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 
 <header class="top">
-  <a class="brand" href="#"><span class="brand-logo" aria-hidden="true">▀▀█</span><span>zpi</span></a>
+  <a class="brand" href="#"><span class="brand-logo" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20"><rect x="1" y="1" width="22" height="22" rx="6" fill="#a798d7"/><path d="M7 8h10l-6.5 7.5H17V18H7l6.5-7.5H7z" fill="#0f1113"/></svg></span><span>zpi</span></a>
   <nav>
     <a href="#install">安装</a>
     <a href="#why">为什么</a>
     <a href="#features">特性</a>
+    <a href="#gui">Web 模式</a>
     <a href="#pi">与 pi</a>
     <a href="https://github.com/pengkebao/zpi">GitHub</a>
   </nav>
@@ -40,7 +41,7 @@
   <div class="term" id="demo" aria-label="zpi 会话演示">
     <div class="term-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="term-title">zpi — ~/Projects/rpi-zig</span></div>
     <pre class="term-body" id="demo-body"></pre>
-    <noscript><pre class="term-body">▀▀█  v0.1.0
+    <noscript><pre class="term-body">zpi  v0.1.0
 Press ctrl+o to show full startup help and loaded resources.
 
   看看这个项目有几个 .zig 文件，一句话总结
@@ -101,6 +102,42 @@ Press ctrl+o to show full startup help and loaded resources.
       <p>MCP 客户端（stdio + HTTP + OAuth）、pi 同款 Skills 与 SKILL.md、提示模板、hooks.json 事件钩子。</p>
     </div>
   </div>
+</section>
+
+<section id="gui" class="section">
+  <h2>Web 模式</h2>
+  <p><code>zpi gui</code> 把同一个 agent 装进浏览器：本地起一个零依赖 HTTP 服务，打开页面就能用——三栏布局、流式渲染、Codex 式的纯控件操作（没有斜杠命令可记）。手机、平板、远程机器上都能操作同一台服务器上的 agent。</p>
+  <div class="feat-grid">
+    <div class="feat">
+      <h3>项目分组会话</h3>
+      <p>侧边栏按项目（cwd）分组，真实项目名、会话数、最近活跃排序。点 <code>＋</code> 选已有项目或填新路径，就地开新会话；跨项目切换一键完成。</p>
+    </div>
+    <div class="feat">
+      <h3>变更审查</h3>
+      <p>右栏实时列出 agent 写过的文件，unified diff + 单文件/全部回滚——改坏了不用 git 也能退。</p>
+    </div>
+    <div class="feat">
+      <h3>审批与接管</h3>
+      <p>工具执行前可逐次确认；两个浏览器/终端同时开一个会话时，后到者自动只读，可一键接管（pid 级锁，不会双写）。</p>
+    </div>
+    <div class="feat">
+      <h3>@引用与图片</h3>
+      <p><code>@</code> 唤起文件模糊搜索，拖拽/粘贴图片直接进上下文；底部终端面板实时镜像 bash 工具输出。</p>
+    </div>
+    <div class="feat">
+      <h3>远程控制</h3>
+      <p><code>--host 0.0.0.0</code> + <code>ZPI_GUI_TOKEN</code>：手机浏览器连家里的服务器，token 鉴权，Origin 校验防 CSRF。</p>
+    </div>
+    <div class="feat">
+      <h3>零前端依赖</h3>
+      <p>页面是内嵌在二进制里的原生 JS/CSS，没有 npm、没有框架、没有 CDN——断网也能打开，加载即完成。</p>
+    </div>
+  </div>
+  <div class="install-cmd wide">
+    <code>zpi gui --port 8787</code>
+    <button class="copy" data-copy="zpi gui --port 8787" aria-label="复制">复制</button>
+  </div>
+  <p class="install-alt">启动后控制台会打印带 token 的 URL，浏览器打开即可。远程：<code>zpi gui --host 0.0.0.0</code>（详见 <a href="https://github.com/pengkebao/zpi/blob/main/docs/remote.md">docs/remote.md</a>）。</p>
 </section>
 
 <section id="pi" class="section">
