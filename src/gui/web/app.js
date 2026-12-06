@@ -514,7 +514,7 @@ r.transcript = function () {
     w.classList.add('onboard');
   } else if (w.classList.contains('onboard')) {
     w.classList.remove('onboard');
-    w.innerHTML = `<div class="welcome-logo" aria-hidden="true">▀▀█</div><h1>zpi</h1><p>pi coding agent 的 Zig 实现。在下面输入，或用 <kbd>/</kbd> 查看命令。</p>`;
+    w.innerHTML = `<div class="welcome-logo" aria-hidden="true"><svg viewBox="0 0 24 24" width="48" height="48"><rect x="1" y="1" width="22" height="22" rx="6" style="fill: var(--accent)"/><path d="M7 8h10l-6.5 7.5H17V18H7l6.5-7.5H7z" fill="#0f1113"/></svg></div><h1>zpi</h1><p>pi coding agent 的 Zig 实现。在下面输入，<kbd>@</kbd> 引用文件。</p>`;
   }
 };
 

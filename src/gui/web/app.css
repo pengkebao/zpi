@@ -93,8 +93,9 @@ button, select, textarea, input { font: inherit; color: inherit; }
   padding: 10px 12px; border-bottom: 1px solid var(--line);
   font-family: var(--mono); font-size: 13px; color: var(--muted);
 }
-.brand { color: var(--text); display: inline-flex; align-items: baseline; gap: 6px; }
-.brand-logo { color: var(--accent); font-size: 11px; letter-spacing: -0.05em; }
+.brand { color: var(--text); display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; }
+.brand-logo { display: inline-flex; line-height: 0; }
+.brand-logo svg { display: block; }
 .cwd {
   padding: 8px 12px; font-family: var(--mono); font-size: 11px; color: var(--dim);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-bottom: 1px solid var(--line);
@@ -153,7 +154,8 @@ button, select, textarea, input { font: inherit; color: inherit; }
 
 /* welcome */
 .welcome { max-width: 72ch; margin: 8vh 24px 0; text-align: left; }
-.welcome-logo { color: var(--accent); font-family: var(--mono); font-size: 20px; letter-spacing: -0.05em; }
+.welcome-logo { display: inline-flex; line-height: 0; }
+.welcome-logo svg { display: block; }
 .welcome h1 { font: 400 28px/1.2 var(--mono); margin: 6px 0 8px; color: var(--text); }
 .welcome p { color: var(--muted); margin: 0; }
 kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3px; padding: 0 5px; font-size: 12px; background: var(--bg-raise); }
