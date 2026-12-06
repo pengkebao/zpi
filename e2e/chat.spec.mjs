@@ -244,26 +244,38 @@ async function run() {
   await until(page, () => document.querySelectorAll('.msg.user').length >= 4, 3000, '4th user msg');
   sendSse({ type: 'agent_start' });
   sendSse({ type: 'message_start', message: { role: 'assistant' } });
-  sendSse({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: 'pondering…' } });
-  await new Promise((r) => setTimeout(r, 150));
+  // Word-by-word deltas: every delta must land in the SAME thinking block
+  // (a fresh block per delta = one word per line, the bug this guards).
+  for (const w of ['pondering', 'deeply', 'about', 'this…']) {
+    sendSse({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: w + ' ' } });
+    await new Promise((r) => setTimeout(r, 100));
+  }
   sendSse({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'answer after thought' } });
   await until(page, () => {
     const a = [...document.querySelectorAll('.msg.assistant .body')].pop();
     return a?.textContent === 'answer after thought';
   }, 3000, 'reply rendered');
-  sendSse({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'pondering…' }, { type: 'text', text: 'answer after thought' }], stopReason: 'stop' } });
+  sendSse({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'pondering deeply about this…' }, { type: 'text', text: 'answer after thought' }], stopReason: 'stop' } });
   sendSse({ type: 'agent_settled', aborted: false });
   await until(page, () => !document.querySelector('.cursor'), 3000, 'streaming ended [4]');
   const order = await page.evaluate(() => {
     const t = document.getElementById('transcript');
     const kids = [...t.children];
-    const think = kids.find((k) => k.classList.contains('thinking'));
-    // The LAST assistant block of the last turn (not earlier turns).
+    const thinks = kids.filter((k) => k.classList.contains('thinking'));
+    const lastThink = thinks[thinks.length - 1];
     const asst = [...t.querySelectorAll('.msg.assistant')].pop();
-    return { thinkIdx: kids.indexOf(think), asstIdx: kids.indexOf(asst), thinkText: think?.textContent || '' };
+    return {
+      nThink: thinks.length,
+      thinkIdx: kids.indexOf(lastThink),
+      asstIdx: kids.indexOf(asst),
+      thinkText: lastThink?.querySelector('.body')?.textContent || '',
+      thinkOpen: lastThink?.open,
+    };
   });
-  check('thinking block present', order.thinkIdx >= 0, JSON.stringify(order));
+  check('exactly ONE thinking block for the whole stream', order.nThink === 1, JSON.stringify(order));
+  check('all 4 word-deltas accumulated in it', order.thinkText.includes('pondering deeply about this'), JSON.stringify(order));
   check('thinking renders BEFORE the reply', order.thinkIdx < order.asstIdx, JSON.stringify(order));
+  check('thinking auto-closed after the turn', order.thinkOpen === false, JSON.stringify(order));
 
   // ============ console ============
   const errs = consoleErrors.filter((t) => !t.includes('favicon'));

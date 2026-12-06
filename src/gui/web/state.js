@@ -151,26 +151,34 @@ export function setToolPending(state, callId, name, argsJson) {
 // normal case: the model thinks, then answers — thinking must render above
 // the reply). Interleaved thinking (text already streamed) appends after.
 export function appendThinking(state, delta) {
-  let last = state.messages[state.messages.length - 1];
-  if (!last || last.kind !== 'thinking' || !last.open) {
-    last = { id: nid(), kind: 'thinking', text: '', open: true };
-    const asst = currentAssistant(state);
-    if (asst && !asst.text) {
-      const i = state.messages.indexOf(asst);
-      state.messages.splice(i, 0, last);
-    } else {
-      state.messages.push(last);
-    }
+  // Reuse the LAST thinking block while it is open. It may sit BEFORE the
+  // current assistant slot (inserted above it), so scan the whole array —
+  // breaking at the assistant slot would miss it and drop every delta after
+  // the first.
+  let found = null;
+  for (let i = state.messages.length - 1; i >= 0; i--) {
+    if (state.messages[i].kind === 'thinking') { found = state.messages[i]; break; }
   }
-  last.text += delta;
+  if (found && found.open) {
+    found.text += delta;
+    return;
+  }
+  const block = { id: nid(), kind: 'thinking', text: '', open: true };
+  const asst = currentAssistant(state);
+  if (asst && !asst.text) {
+    const i = state.messages.indexOf(asst);
+    state.messages.splice(i, 0, block);
+  } else {
+    state.messages.push(block);
+  }
+  block.text += delta;
 }
 export function endThinking(state) {
-  // The thinking block may sit BEFORE the assistant slot (inserted above it),
-  // so scan back for the most recent thinking item.
+  // The thinking block may sit BEFORE the assistant slot, so scan the whole
+  // array for the most recent thinking item (a break at the assistant slot
+  // would leave it open forever).
   for (let i = state.messages.length - 1; i >= 0; i--) {
-    const m = state.messages[i];
-    if (m.kind === 'thinking') { m.open = false; return; }
-    if (m.kind === 'assistant') break;
+    if (state.messages[i].kind === 'thinking') { state.messages[i].open = false; return; }
   }
 }
 

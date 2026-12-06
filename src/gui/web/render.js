@@ -113,6 +113,10 @@ export class Renderer {
         const el = d.createElement('details');
         el.className = 'thinking';
         el.innerHTML = '<summary>思考</summary><div class="body"></div>';
+        // Keep dataset.open in sync with USER toggles so paint() only applies
+        // model-driven state changes (streaming open → thinking_end close) and
+        // never fights a manual open/close.
+        el.addEventListener('toggle', () => { el.dataset.open = String(el.open); });
         return el;
       }
       case 'tool': {
@@ -190,8 +194,15 @@ export class Renderer {
         const body = node.querySelector('.body');
         if (last !== item.text) {
           body.textContent = item.text;
-          node.open = item.open && item.text.length < 4000;
           this.renderedText.set(item.id, item.text);
+        }
+        // Sync the open state when it CHANGES: endThinking flips it without a
+        // text change (a text-guarded update would leave it open forever), but
+        // user toggles of the <details> must survive subsequent paints.
+        const want = item.open && item.text.length < 4000;
+        if (node.dataset.open !== String(want)) {
+          node.open = want;
+          node.dataset.open = String(want);
         }
         return;
       }
