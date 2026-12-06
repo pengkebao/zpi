@@ -39,6 +39,8 @@ pub fn build(b: *std.Build) void {
         // `extern "kernel32"`, but the screen-buffer / VT-processing functions
         // are pulled in late, so link kernel32 explicitly for the cross target.
         root.linkSystemLibrary("kernel32", .{});
+        // ShellExecuteW (zpi gui → open the browser).
+        root.linkSystemLibrary("shell32", .{});
     }
     const exe = b.addExecutable(.{
         .name = "zpi",

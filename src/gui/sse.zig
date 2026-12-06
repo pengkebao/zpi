@@ -68,7 +68,8 @@ pub const Subscriber = struct {
                 return .{ .entry = .{ .seq = oldest -| 1, .line = hub.gap_marker } };
             }
             if (self.cursor < hub.seq) {
-                const e = hub.ring[self.cursor % RING_CAP];
+                const idx: usize = @intCast(self.cursor % @as(u64, RING_CAP));
+                const e = hub.ring[idx];
                 self.cursor += 1;
                 hub.mutex.unlock(io);
                 // Consume any wake-up permits that refer to entries we just
@@ -159,7 +160,7 @@ pub const SseHub = struct {
         };
         const my_seq = self.seq;
         self.seq += 1;
-        const slot = my_seq % RING_CAP;
+        const slot: usize = @intCast(my_seq % @as(u64, RING_CAP));
         if (self.ring_len == RING_CAP) {
             // scrolling out the oldest entry
             self.alloc.free(self.ring[slot].line);

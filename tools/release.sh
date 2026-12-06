@@ -32,8 +32,12 @@ JOBS=${JOBS:-4}
 # target zig-triple → artifact platform name
 # Linux: static glibc by default (runs on any distro incl. Alpine via its
 # glibc-compat, verified in Docker); musl variant for purists / tiny images.
-# Windows x86 is kept for 32-bit hosts; arm64 Windows is in the matrix
-# because the cross-compile is cheap and the result is identical code.
+# arm64 Windows is in the matrix because the cross-compile is cheap and the
+# result is identical code. windows-x86 (32-bit) is deliberately NOT in the
+# matrix: Zig 0.17's x86-windows cross toolchain cannot link shell32
+# (ShellExecuteW, used by `zpi gui` to open the browser) — the 32-bit link
+# silently drops the def that resolves fine on x64. 32-bit Windows is a
+# negligible slice of hosts; x64 + arm64 cover the rest.
 TARGETS=(
   "aarch64-macos            macos-arm64"
   "x86_64-macos             macos-x64"
@@ -42,7 +46,6 @@ TARGETS=(
   "x86_64-linux-musl        linux-x64-musl"
   "aarch64-linux-musl       linux-arm64-musl"
   "x86_64-windows-gnu       windows-x64"
-  "x86-windows-gnu          windows-x86"
   "aarch64-windows-gnu      windows-arm64"
 )
 # Extra zig build flags per target (libc choice for Linux).
