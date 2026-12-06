@@ -2116,10 +2116,20 @@ pub fn listProjects(alloc: std.mem.Allocator, io: std.Io, sessions_dir: []const 
 
 /// Read the `cwd` field of a session file's header line (owned dupe, or null
 /// when the file/header is unreadable or has no cwd — legacy files).
+///
+/// Only the FIRST line is needed, but session files grow to many MB, so we
+/// must NOT readFileAlloc the whole thing. `.limited(N)` is a hard cap (it
+/// returns StreamTooLong when the file EXCEEDS N), not a "read at most N" —
+/// so we open the file and do a single bounded read of the leading chunk.
 pub fn headerCwd(alloc: std.mem.Allocator, io: std.Io, path: []const u8) ?[]u8 {
-    const data = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(65536)) catch return null;
-    defer alloc.free(data);
-    if (data.len == 0) return null;
+    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer file.close(io);
+    var rbuf: [65536]u8 = undefined; // reader's working buffer
+    var out: [65536]u8 = undefined; // destination (separate, no self-copy)
+    var reader = file.reader(io, &rbuf);
+    const n = std.Io.Reader.readSliceShort(&reader.interface, &out) catch return null;
+    if (n == 0) return null;
+    const data = out[0..n];
     const nl = std.mem.indexOfScalar(u8, data, '\n') orelse data.len;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, data[0..nl], .{}) catch return null;
     defer parsed.deinit();

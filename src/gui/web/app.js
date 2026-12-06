@@ -172,12 +172,19 @@ async function selectSession(x, quiet) {
   paint();
 }
 
-async function newSession() {
-  const r1 = await rpc('new_session');
+async function newSession(cwd) {
+  // cwd (a project path) starts the new session in THAT project; omitted it
+  // starts in the process cwd (the default top-bar button).
+  const r1 = await rpc('new_session', cwd ? { cwd } : {});
   if (r1.success) localStorage.removeItem('zpi.session');
-  const [r2, r3] = await Promise.all([rpc('list_sessions'), rpc('list_projects')]);
+  // get_state refreshes state.session (id/path) so the header cwd + sidebar
+  // highlight reflect the freshly-created session; list_projects shows it.
+  const [r0, r2, r3] = await Promise.all([rpc('get_state'), rpc('list_sessions'), rpc('list_projects')]);
+  if (r0.success) reduce(state, r0);
   if (r2.success) reduce(state, r2);
   if (r3.success) reduce(state, r3);
+  // Make the freshly-created project visible in the sidebar tree.
+  if (cwd) state.openProjects[cwd] = true;
   paint();
 }
 
@@ -370,6 +377,7 @@ r.onToggleProject = (cwd) => {
   else state.openProjects[cwd] = true;
   paint();
 };
+r.onNewProject = (cwd) => newSession(cwd);
 r.onApprove = async (callId, allow) => {
   await fetch('/api/approve', {
     method: 'POST', headers: { 'content-type': 'application/json' },
@@ -398,7 +406,7 @@ r.onRevertAll = () => {
   paint();
 };
 
-document.getElementById('new-session').addEventListener('click', newSession);
+document.getElementById('new-session').addEventListener('click', () => newSession());
 document.getElementById('model').addEventListener('change', (e) => setModel(e.target.value));
 document.getElementById('thinking').addEventListener('change', (e) => rpc('set_thinking_level', { level: e.target.value }));
 document.getElementById('approval').addEventListener('change', (e) => rpc('set_approval', { enabled: e.target.checked }));

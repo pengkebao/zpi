@@ -52,9 +52,16 @@ async function until(page, fn, ms = 10000, label = 'condition') {
 
 // A session file: header line (type=session, with the REAL cwd) + a couple of
 // messages. The sidebar's project grouping reads the cwd from this header.
+// Replicates Store.encodeCwd: strip leading / and \\, then map / \\ : to -.
+function encodeCwd(cwd) {
+  let s = cwd;
+  while (s.startsWith('/') || s.startsWith('\\')) s = s.slice(1);
+  return s.replace(/[/\\:]/g, '-');
+}
+
 function seedSession(agentDir, id, ts, cwd, firstMsg) {
-  // sessions live under <agent_dir>/sessions/--<dashed-cwd>--/
-  const sub = agentDir + '/sessions/--' + cwd.replace(/[^a-zA-Z0-9]/g, '-') + '--';
+  // sessions live under <agent_dir>/sessions/--<encoded-cwd>--/
+  const sub = agentDir + '/sessions/--' + encodeCwd(cwd) + '--';
   mkdirSync(sub, { recursive: true });
   const lines = [
     JSON.stringify({ type: 'session', version: 3, id, timestamp: ts, cwd }),
@@ -121,7 +128,7 @@ async function run() {
   console.log('\n[2] expanding projB reveals its session');
   await page.evaluate((nm) => {
     const p = [...document.querySelectorAll('.proj')].find((x) => x.querySelector('.t').textContent === nm);
-    p.click();
+    p.querySelector('.toggle').click();
   }, bName);
   await until(page, () =>
     [...document.querySelectorAll('.sess .t')].some((t) => t.textContent === 'hello B'), 5000, 'projB session visible');
@@ -151,8 +158,34 @@ async function run() {
   }, 8000, 'projB history loaded');
   check('title reflects projB session', st.title === 'hello B', JSON.stringify(st));
   check('projB user message loaded', st.users.includes('hello B'), JSON.stringify(st.users));
-  check('header cwd points at projB session file', st.cwd.includes('--' + PROJ_B.replace(/[^a-zA-Z0-9]/g, '-') + '--'), JSON.stringify(st.cwd));
+  check('header cwd points at projB session file', st.cwd.includes('--' + encodeCwd(PROJ_B) + '--'), JSON.stringify(st.cwd));
   check('server still alive after cross-project switch', !zpi.killed && zpi.exitCode === null, zpiLog.slice(-200));
+
+  // ---- 4. ＋ on a project starts a new session IN that project ----
+  console.log('\n[4] ＋ on projA starts a new session in projA');
+  await page.evaluate((nm) => {
+    const p = [...document.querySelectorAll('.proj')].find((x) => x.querySelector('.t').textContent === nm);
+    p.querySelector('.add').click();
+  }, aName);
+  // The new (empty) session becomes active: the title resets to 新会话 and the
+  // header cwd now points at projA's session dir (not projB's).
+  const aEnc = '--' + encodeCwd(PROJ_A) + '--';
+  {
+    const t0 = Date.now();
+    for (;;) {
+      const ok = await page.evaluate((enc) => {
+        const title = document.querySelector('.session-title').textContent;
+        const cwd = document.getElementById('cwd').textContent;
+        return title === '新会话' && cwd.includes(enc);
+      }, aEnc);
+      if (ok) break;
+      if (Date.now() - t0 > 15000) throw new Error('timeout: new session in projA');
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+  const cwdText = await page.evaluate(() => document.getElementById('cwd').textContent);
+  check('new session header cwd points at projA', cwdText.includes(aEnc), JSON.stringify(cwdText));
+  check('server still alive after new-in-project', zpi.exitCode === null, zpiLog.slice(-200));
 
   const e2 = errs.filter((t) => !t.includes('favicon'));
   check('no page errors', e2.length === 0, e2.slice(0, 3).join(' | '));

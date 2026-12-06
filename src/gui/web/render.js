@@ -396,14 +396,16 @@ export class Renderer {
 
     for (const p of projects) {
       const open = !!(s.openProjects && s.openProjects[p.cwd]);
-      const head = this.doc.createElement('button');
+      const head = this.doc.createElement('div');
       head.className = 'proj' + (open ? ' open' : '');
       head.title = p.cwd;
       const pname = p.name || p.cwd;
-      head.innerHTML = `<span class="caret">▸</span><span class="t"></span><span class="n"></span>`;
+      head.innerHTML = `<button class="toggle" type="button"><span class="caret">▸</span><span class="t"></span><span class="n"></span></button><button class="add" type="button" title="在此项目新建会话">＋</button>`;
       head.querySelector('.t').textContent = pname;
       head.querySelector('.n').textContent = p.sessions.length;
-      head.addEventListener('click', () => this.onToggleProject && this.onToggleProject(p.cwd));
+      head.querySelector('.toggle').addEventListener('click', () => this.onToggleProject && this.onToggleProject(p.cwd));
+      // The ＋ starts a new chat in THIS project.
+      head.querySelector('.add').addEventListener('click', () => this.onNewProject && this.onNewProject(p.cwd));
       nav.appendChild(head);
       if (open) {
         for (const x of p.sessions) nav.appendChild(sessionBtn(x));

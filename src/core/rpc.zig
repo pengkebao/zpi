@@ -76,6 +76,7 @@ pub const Rpc = struct {
         enabled: ?bool = null, // set_auto_compaction
         exclude: bool = false, // bash excludeFromContext
         images: ?[]const msg.ImageBlock = null, // prompt image attachments
+        cwd: ?[]const u8 = null, // new_session: which project to start in
     };
 
     pub fn init(
@@ -826,6 +827,7 @@ pub const Rpc = struct {
         }
         job.mode = self.strField(v.value, "mode");
         job.level = self.strField(v.value, "level");
+        job.cwd = self.strField(v.value, "cwd");
         if (obj.get("enabled")) |e| job.enabled = switch (e) {
             .bool => |b| b,
             else => false,
@@ -900,6 +902,7 @@ pub const Rpc = struct {
             if (job.id) |i| self.alloc.free(i);
             if (job.text) |t| self.alloc.free(t);
             if (job.name) |n| self.alloc.free(n);
+            if (job.cwd) |c| self.alloc.free(c);
             if (job.provider) |p| self.alloc.free(p);
             if (job.mode) |m| self.alloc.free(m);
             if (job.level) |l| self.alloc.free(l);
@@ -1145,7 +1148,10 @@ pub const Rpc = struct {
     }
 
     fn cmdNewSession(self: *Rpc, job: *const Job) !void {
-        const st = ss.Store.create(self.alloc, self.io, self.sessions_dir, self.cwd_abs, .{}) catch {
+        // Start in the requested project (job.cwd) when given, else the
+        // process cwd. This is how the GUI's "new chat in <project>" works.
+        const cwd: []const u8 = job.cwd orelse self.cwd_abs;
+        const st = ss.Store.create(self.alloc, self.io, self.sessions_dir, cwd, .{}) catch {
             self.fail(job.id, "new_session", "create failed") catch {};
             return;
         };
