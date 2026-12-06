@@ -158,7 +158,7 @@ async function run() {
   }, 8000, 'projB history loaded');
   check('title reflects projB session', st.title === 'hello B', JSON.stringify(st));
   check('projB user message loaded', st.users.includes('hello B'), JSON.stringify(st.users));
-  check('header cwd points at projB session file', st.cwd.includes('--' + encodeCwd(PROJ_B) + '--'), JSON.stringify(st.cwd));
+  check('header cwd shows the real projB path', st.cwd === PROJ_B, JSON.stringify(st.cwd));
   check('server still alive after cross-project switch', !zpi.killed && zpi.exitCode === null, zpiLog.slice(-200));
 
   // ---- 4. ＋ on a project starts a new session IN that project ----
@@ -168,23 +168,24 @@ async function run() {
     p.querySelector('.add').click();
   }, aName);
   // The new (empty) session becomes active: the title resets to 新会话 and the
-  // header cwd now points at projA's session dir (not projB's).
-  const aEnc = '--' + encodeCwd(PROJ_A) + '--';
+  // header cwd now shows the real projA path (projA has a seeded session, so it
+  // is in the project list and the real cwd is resolved — not the --encoded--
+  // form, not projB).
   {
     const t0 = Date.now();
     for (;;) {
-      const ok = await page.evaluate((enc) => {
+      const ok = await page.evaluate((p) => {
         const title = document.querySelector('.session-title').textContent;
         const cwd = document.getElementById('cwd').textContent;
-        return title === '新会话' && cwd.includes(enc);
-      }, aEnc);
+        return title === '新会话' && (cwd === p || cwd.includes(p));
+      }, PROJ_A);
       if (ok) break;
       if (Date.now() - t0 > 15000) throw new Error('timeout: new session in projA');
       await new Promise((r) => setTimeout(r, 100));
     }
   }
   const cwdText = await page.evaluate(() => document.getElementById('cwd').textContent);
-  check('new session header cwd points at projA', cwdText.includes(aEnc), JSON.stringify(cwdText));
+  check('new session header cwd shows real projA path', cwdText === PROJ_A || cwdText.includes(PROJ_A), JSON.stringify(cwdText));
   check('server still alive after new-in-project', zpi.exitCode === null, zpiLog.slice(-200));
 
   const e2 = errs.filter((t) => !t.includes('favicon'));

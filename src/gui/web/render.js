@@ -273,7 +273,27 @@ export class Renderer {
     this.el.conn.textContent = s.connected ? '已连接' : '连接中…';
     this.el.conn.dataset.state = s.connected ? 'ok' : 'connecting';
     this.el.sessionTitle.textContent = s.session?.name || (s.messages.find((m) => m.kind === 'user')?.text || '').slice(0, 30) || '新会话';
-    this.el.cwd.textContent = s.session?.path ? s.session.path.replace(/^.*sessions\//, '') : location.hostname;
+    // Show the real project path (not the encoded --dir-- name).
+    // Session path looks like "--Users-pengkebao-Projects-rpi-zig--/2026-....jsonl".
+    // Match the encoded dir against state.projects to find the real cwd.
+    let cwdText = location.hostname;
+    if (s.session?.path) {
+      const enc = s.session.path.replace(/^.*sessions\//, '').split('/')[0]; // "--xxx--"
+      const found = (s.projects || []).find((p) => {
+        let e = p.cwd.replace(/^[\/\\]+/, '');
+        e = e.replace(/[/\\:]/g, '-');
+        return '--' + e + '--' === enc;
+      });
+      if (found) cwdText = found.cwd;
+      else {
+        // Project not in the list yet (fresh session, no file on disk):
+        // decode the encoded dir as a readable approximation.
+        const inner = enc.replace(/^-+/, '').replace(/-+$/, '');
+        cwdText = '/' + inner.replace(/-/g, '/');
+      }
+    }
+    this.el.cwd.textContent = cwdText;
+    this.el.cwd.title = cwdText;
     const ver = this.doc.getElementById('ver');
     if (ver) ver.textContent = s.health ? `v${s.health.version}` : '';
     this.el.approval.checked = s.approvalEnabled;
