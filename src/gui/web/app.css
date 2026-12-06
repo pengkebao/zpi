@@ -250,6 +250,30 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
 }
 .strip .btn { margin-left: auto; }
 
+/* ---- review pane (right, issue #15) ---- */
+.changes { flex: 1; overflow-y: auto; min-height: 0; }
+.changes-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.changes-head .t { font-size: 12px; color: var(--dim); letter-spacing: .04em; }
+.changes-head .n { font-size: 11px; color: var(--dim); font-family: var(--mono); }
+.changes-head .revert-all { margin-left: 10px; font-size: 11px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 3px; background: var(--bg-raise); color: var(--muted); cursor: pointer; font-family: var(--sans); }
+.changes-head .revert-all:hover { color: var(--err); border-color: var(--err); }
+.change { border-bottom: 1px solid var(--line); }
+.change-head { display: flex; align-items: center; gap: 8px; padding: 7px 10px; }
+.change-head .path { font-family: var(--mono); font-size: 12px; color: var(--text); flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.change .badge { font-size: 10px; padding: 1px 5px; border-radius: 3px; font-family: var(--mono); letter-spacing: .03em; flex: none; }
+.change .badge.M { background: #241f33; color: var(--accent); }
+.change .badge.A { background: #14251d; color: var(--ok); }
+.change .badge.D { background: #2a1a1b; color: var(--err); }
+.change .revert { flex: none; font-size: 11px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 3px; background: var(--bg-raise); color: var(--muted); cursor: pointer; font-family: var(--sans); }
+.change .revert:hover { color: var(--text); border-color: var(--accent-dim); }
+.change .revert:disabled { opacity: .4; cursor: not-allowed; }
+.change .diff { margin: 0 0 8px 0; padding: 6px 10px; background: var(--bg-term); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-family: var(--mono); font-size: 11px; line-height: 1.5; white-space: pre-wrap; word-break: break-all; color: var(--muted); }
+.change .diff span { display: block; }
+.change .diff span.add { color: #7fd6a0; background: rgba(104,183,141,.10); }
+.change .diff span.del { color: #f0a0a2; background: rgba(234,127,129,.10); }
+.change .diff span.hunk { color: var(--accent); }
+.change .diff span.meta { color: var(--dim); }
+
 /* ---- responsive ---- */
 @media (max-width: 900px) {
   :root { --side-w: 0px; --right-w: 0px; }

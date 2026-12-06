@@ -147,6 +147,217 @@ pub const Rpc = struct {
         return if (self.session.store) |st| st.path else null;
     }
 
+    /// Run a git command in the process cwd (the session dir) and capture the
+    /// combined stdout+stderr. Used by the review pane (get_changes / revert).
+    /// Returns the output text (owned) and the exit code (null on spawn/wait
+    /// failure). git is always present enough that a missing binary just
+    /// yields a non-zero code the caller treats as "not a repo".
+    fn runGit(self: *Rpc, args: []const []const u8) struct { out: ?[]u8, code: ?i32 } {
+        var argv = std.array_list.Managed([]const u8).init(self.alloc);
+        defer argv.deinit();
+        argv.append("git") catch return .{ .out = null, .code = null };
+        for (args) |a| argv.append(a) catch return .{ .out = null, .code = null };
+        var child = std.process.spawn(self.io, .{
+            .argv = argv.items,
+            .stdout = .pipe,
+            .stderr = .pipe,
+        }) catch return .{ .out = null, .code = null };
+        var mr_buf: std.Io.File.MultiReader.Buffer(2) = undefined;
+        var mr: std.Io.File.MultiReader = undefined;
+        mr.init(self.alloc, self.io, mr_buf.toStreams(), &.{ child.stdout.?, child.stderr.? });
+        defer mr.deinit();
+        // Drain both streams to EOF (git commands here are fast). A single
+        // `fill` only reads one chunk; `fillRemaining` loops until both end.
+        mr.fillRemaining(.{ .duration = .{ .raw = .fromSeconds(10), .clock = .real } }) catch {};
+        child.stdout = null;
+        child.stderr = null;
+        const out_text = mr.reader(0).buffered();
+        const out = self.alloc.dupe(u8, out_text) catch return .{ .out = null, .code = null };
+        const term = child.wait(self.io) catch return .{ .out = out, .code = null };
+        const code: i32 = switch (term) {
+            .exited => |c| @intCast(c),
+            else => -3,
+        };
+        return .{ .out = out, .code = code };
+    }
+
+    /// Free a runGit output (no-op for null).
+    fn freeGitOut(self: *Rpc, out: ?[]u8) void {
+        if (out) |o| self.alloc.free(o);
+    }
+
+    /// The files this session's write/edit tools touched, in order, each with
+    /// its current git status (M/A/D) and unified diff (spec §11). Non-git
+    /// dirs still list the touched paths but with no diff/status and `git:false`.
+    fn cmdGetChanges(self: *Rpc, job: *const Job) !void {
+        var o = std.array_list.Managed(u8).init(self.alloc);
+        defer o.deinit();
+        // 1. Is this a git working tree? (git rev-parse --is-inside-work-tree)
+        const rev = self.runGit(&.{ "rev-parse", "--is-inside-work-tree" });
+        const is_git = if (rev.out) |r| rev.code == 0 and std.mem.eql(u8, std.mem.trim(u8, r, " \t\r\n"), "true") else false;
+        self.freeGitOut(rev.out);
+
+        // 2. Collect touched paths in order (dedup). Walk the context for
+        //    write/edit tool calls; a path may be relative (resolved against
+        //    the session cwd) or absolute. The list is tiny, so a linear scan
+        //    is the dedup.
+        // Owned dupes: freed after the JSON is built.
+        var order = std.array_list.Managed([]u8).init(self.alloc);
+        defer {
+            for (order.items) |p| self.alloc.free(p);
+            order.deinit();
+        }
+        for (self.session.context.messages.items) |m| {
+            for (m.blocks.items) |b| {
+                if (b != .tool_call) continue;
+                const tc = b.tool_call;
+                if (!std.mem.eql(u8, tc.name, "write") and !std.mem.eql(u8, tc.name, "edit")) continue;
+                const p = self.toolCallPath(tc.arguments) orelse continue;
+                var seen = false;
+                for (order.items) |q| {
+                    if (std.mem.eql(u8, q, p)) seen = true;
+                }
+                if (seen) continue;
+                order.append(p) catch continue;
+            }
+        }
+
+        try o.appendSlice("{\"git\":");
+        try o.appendSlice(if (is_git) "true" else "false");
+        try o.appendSlice(",\"changes\":[");
+        var emitted = false;
+        for (order.items) |p| {
+            // Non-git: list every touched path (no status/diff/revert). Git:
+            // only the ones still dirty — a reverted (now-clean) file drops
+            // out of the list.
+            var status_char: []const u8 = "";
+            if (is_git) {
+                const st = self.runGit(&.{ "status", "--porcelain", "--", p });
+                status_char = if (st.out) |s| porcelainStatus(s, p) else "";
+                self.freeGitOut(st.out);
+                if (status_char.len == 0) continue; // clean → not a current change
+            }
+            if (emitted) try o.append(',');
+            emitted = true;
+            try o.appendSlice("{\"path\":");
+            try escape(&o, p);
+            try o.appendSlice(",\"status\":");
+            try escape(&o, status_char);
+            if (!is_git) {
+                try o.appendSlice(",\"diff\":\"\"}");
+                continue;
+            }
+            try o.appendSlice(",\"diff\":");
+            // Tracked changes: `git diff HEAD` (staged + unstaged). Untracked
+            // files have no HEAD version, so diff them against /dev/null with
+            // --no-index (whole body shows as +).
+            if (std.mem.eql(u8, status_char, "A")) {
+                const df = self.runGit(&.{ "diff", "--no-index", "/dev/null", p });
+                if (df.out) |d| try escape(&o, d);
+                self.freeGitOut(df.out);
+            } else {
+                const df = self.runGit(&.{ "diff", "HEAD", "--", p });
+                if (df.out) |d| try escape(&o, d);
+                self.freeGitOut(df.out);
+            }
+            try o.appendSlice("}");
+        }
+        try o.appendSlice("]}");
+        self.okData(job.id, "get_changes", o.items) catch {};
+    }
+
+    /// Extract the "path" field from a write/edit tool-call's arguments JSON.
+    /// Returns an owned dupe (the parsed tree is freed before return).
+    fn toolCallPath(self: *Rpc, arguments: []const u8) ?[]u8 {
+        const v = std.json.parseFromSlice(std.json.Value, self.alloc, arguments, .{}) catch return null;
+        defer v.deinit();
+        if (v.value != .object) return null;
+        if (v.value.object.get("path")) |pv| {
+            if (pv == .string and pv.string.len > 0) return self.alloc.dupe(u8, pv.string) catch null;
+        }
+        return null;
+    }
+
+    /// Map a `git status --porcelain` line for a path to a single M/A/D char.
+    /// Porcelain format is fixed: `XY PATH` (X=index, Y=worktree, then a space).
+    /// The leading status chars must NOT be trimmed — " M path" is a
+    /// worktree-only modification whose index status is a space.
+    fn porcelainStatus(porcelain: []const u8, p: []const u8) []const u8 {
+        var it = std.mem.splitScalar(u8, porcelain, '\n');
+        while (it.next()) |line_raw| {
+            const line = std.mem.trimEnd(u8, line_raw, " \t\r");
+            if (line.len < 3) continue; // need "XY " at minimum
+            const x = line[0];
+            const y = line[1];
+            if (line.len > 3) {
+                const path_part = std.mem.trimEnd(u8, line[3..], " \t");
+                if (!std.mem.eql(u8, path_part, p)) continue;
+            }
+            // XY: X=index, Y=worktree. "??" is untracked → A (new file).
+            if (x == '?' and y == '?') return "A";
+            if (y == 'D' or x == 'D') return "D";
+            if (x == 'A' or y == 'A') return "A";
+            return "M";
+        }
+        return "";
+    }
+
+    /// Revert one file the session touched: tracked → `git checkout HEAD --`
+    /// (restores the committed content), untracked → delete it. Emits a
+    /// `changes_reverted` event so the pane re-lists and the transcript notes it.
+    fn cmdRevertFile(self: *Rpc, job: *const Job) !void {
+        const p = job.name orelse {
+            self.fail(job.id, "revert_file", "missing \"name\" (path)") catch {};
+            return;
+        };
+        const rev = self.runGit(&.{ "rev-parse", "--is-inside-work-tree" });
+        const is_git = if (rev.out) |o| rev.code == 0 and std.mem.eql(u8, std.mem.trim(u8, o, " \t\r\n"), "true") else false;
+        self.freeGitOut(rev.out);
+        if (!is_git) {
+            self.fail(job.id, "revert_file", "not a git repository") catch {};
+            return;
+        }
+        const st = self.runGit(&.{ "status", "--porcelain", "--", p });
+        const untracked = if (st.out) |o| isUntracked(o, p) else false;
+        self.freeGitOut(st.out);
+        var code: i32 = 0;
+        if (untracked) {
+            // New file: remove it from the working tree.
+            const rm = self.runGit(&.{ "clean", "-f", "--", p });
+            code = rm.code orelse 1;
+            self.freeGitOut(rm.out);
+        } else {
+            // Tracked (M or D): restore the committed version.
+            const co = self.runGit(&.{ "checkout", "HEAD", "--", p });
+            code = co.code orelse 1;
+            self.freeGitOut(co.out);
+        }
+        if (code != 0) {
+            self.fail(job.id, "revert_file", "revert failed") catch {};
+            return;
+        }
+        self.emitChangesReverted();
+        self.ok(job.id, "revert_file") catch {};
+    }
+
+    fn isUntracked(porcelain: []const u8, p: []const u8) bool {
+        var it = std.mem.splitScalar(u8, porcelain, '\n');
+        while (it.next()) |line_raw| {
+            const line = std.mem.trimEnd(u8, line_raw, " \t\r");
+            if (line.len < 3) continue;
+            const path_part = std.mem.trimEnd(u8, line[3..], " \t");
+            if (std.mem.eql(u8, path_part, p)) {
+                return line[0] == '?' and line[1] == '?';
+            }
+        }
+        return false;
+    }
+
+    /// Tell connected clients the change set changed (they re-fetch get_changes).
+    fn emitChangesReverted(self: *Rpc) void {
+        self.emit("{\"type\":\"changes_reverted\"}");
+    }
+
     /// Emit a GUI `lock_state` event (spec §4.2).
     fn emitLockState(self: *Rpc, state: []const u8, holder: ?sl.Holder) void {
         const line = if (holder) |h| std.fmt.allocPrint(
@@ -459,6 +670,12 @@ pub const Rpc = struct {
             job.name = self.strField(v.value, "sessionPath") orelse self.strField(v.value, "name");
             job.text = null;
         }
+        // revert_file carries the path in `name` too; don't let it leak into
+        // `text`.
+        if (std.mem.eql(u8, type_raw, "revert_file")) {
+            job.name = self.strField(v.value, "name");
+            job.text = null;
+        }
         job.mode = self.strField(v.value, "mode");
         job.level = self.strField(v.value, "level");
         if (obj.get("enabled")) |e| job.enabled = switch (e) {
@@ -485,7 +702,7 @@ pub const Rpc = struct {
         get_session_stats, export_html, switch_session, clone, get_entries,
         get_tree, get_last_assistant_text, set_session_name, get_messages,
         list_sessions,
-        get_commands, takeover_session, unknown,
+        get_commands, takeover_session, get_changes, revert_file, unknown,
     } {
         return if (std.mem.eql(u8, t, "prompt")) .prompt
         else if (std.mem.eql(u8, t, "steer")) .steer
@@ -517,6 +734,8 @@ pub const Rpc = struct {
         else if (std.mem.eql(u8, t, "get_commands")) .get_commands
         else if (std.mem.eql(u8, t, "list_sessions")) .list_sessions
         else if (std.mem.eql(u8, t, "takeover_session")) .takeover_session
+        else if (std.mem.eql(u8, t, "get_changes")) .get_changes
+        else if (std.mem.eql(u8, t, "revert_file")) .revert_file
         else .unknown;
     }
 
@@ -682,6 +901,16 @@ pub const Rpc = struct {
             .takeover_session => {
 
                 self.cmdTakeoverSession(&job) catch {};
+
+            },
+            .get_changes => {
+
+                self.cmdGetChanges(&job) catch {};
+
+            },
+            .revert_file => {
+
+                self.cmdRevertFile(&job) catch {};
 
             },
             .unknown => {

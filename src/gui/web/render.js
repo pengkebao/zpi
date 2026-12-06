@@ -35,10 +35,14 @@ export class Renderer {
       lockTakeover: doc.getElementById('lock-takeover'),
       sideLeft: doc.getElementById('side-left'),
       sideRight: doc.getElementById('side-right'),
+      changes: doc.getElementById('changes'),
     };
     this.onApprove = null;       // (callId, allow) => void
     this.onRetry = null;         // (text) => void
     this.onTakeover = null;      // () => void — session-lock takeover
+    this.onRevert = null;        // (path) => void — review-pane revert
+    this.onRevertAll = null;     // () => void — review-pane revert-all (confirm)
+    this.onToggleRight = null;   // () => void — open/close the review pane
   }
 
   // ---- full pass (cheap: diff by id) ----------------------------------
@@ -360,6 +364,84 @@ export class Renderer {
       b.querySelector('.m').textContent = `${x.messageCount} 条 · ${x.timestamp?.slice(5, 16).replace('T', ' ')}`;
       b.addEventListener('click', () => this.onSelectSession && this.onSelectSession(x));
       nav.appendChild(b);
+    }
+  }
+
+  // ---- review pane (right) --------------------------------------------
+  //
+  // Lists the files this session touched (write/edit), with a unified diff
+  // (git vs HEAD) and a per-file 撤销 (revert). Rebuilt when the change-set
+  // signature changes; the diff body is the only heavy part.
+
+  changes() {
+    const s = this.state;
+    const host = this.el.changes;
+    if (!host) return;
+    const list = s.changes || [];
+    const sig = list.map((c) => c.path + c.status + (c.diff || '').length).join('|') + '|' + (s.changesGit ? 1 : 0);
+    if (host.dataset.sig === sig && host.dataset.built === '1') return;
+    host.dataset.sig = sig;
+    host.dataset.built = '1';
+    host.textContent = '';
+
+    const head = this.doc.createElement('div');
+    head.className = 'changes-head';
+    head.innerHTML = '<span class="t">变更</span><span class="n"></span>';
+    const n = head.querySelector('.n');
+    n.textContent = list.length ? `${list.length} 个文件` : '';
+    if (list.length && s.changesGit && this.onRevertAll) {
+      const ra = this.doc.createElement('button');
+      ra.className = 'revert-all';
+      ra.textContent = '全部撤销';
+      ra.addEventListener('click', () => this.onRevertAll());
+      head.appendChild(ra);
+    }
+    host.appendChild(head);
+
+    if (!list.length) {
+      const empty = this.doc.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = s.changesGit ? '本会话还没有改动文件' : '非 git 目录，无法对比差异';
+      host.appendChild(empty);
+      return;
+    }
+
+    for (const c of list) {
+      const item = this.doc.createElement('div');
+      item.className = 'change';
+      const status = c.status || '';
+      const badge = status === 'A' ? '新增' : status === 'D' ? '删除' : status === 'M' ? '修改' : '';
+      const revertable = s.changesGit && !!this.onRevert;
+      item.innerHTML =
+        `<div class="change-head">
+           <span class="badge ${status}">${badge}</span>
+           <span class="path"></span>
+           <button class="revert"${revertable ? '' : ' disabled'}>撤销</button>
+         </div>
+         <pre class="diff"></pre>`;
+      item.querySelector('.path').textContent = c.path;
+      if (revertable) {
+        item.querySelector('.revert').addEventListener('click', () => this.onRevert(c.path));
+      }
+      const diff = item.querySelector('.diff');
+      if (c.diff) {
+        // Render the unified diff line-by-line with +/-/context coloring.
+        for (const line of c.diff.split('\n')) {
+          const span = this.doc.createElement('span');
+          let cls = '';
+          if (line.startsWith('+') && !line.startsWith('+++')) cls = 'add';
+          else if (line.startsWith('-') && !line.startsWith('---')) cls = 'del';
+          else if (line.startsWith('@@')) cls = 'hunk';
+          else if (line.startsWith('diff ') || line.startsWith('index ') || line.startsWith('---') || line.startsWith('+++')) cls = 'meta';
+          span.className = cls;
+          span.textContent = line;
+          span.appendChild(this.doc.createTextNode('\n'));
+          diff.appendChild(span);
+        }
+      } else {
+        diff.textContent = '(无差异)';
+      }
+      host.appendChild(item);
     }
   }
 }

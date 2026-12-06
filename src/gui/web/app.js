@@ -187,7 +187,20 @@ function paint() {
     r.models(state.models, state.model);
     r.thinkingLevels(state.thinkingLevels, state.thinking);
     r.sessions();
+    r.changes();
+    // A tool may have touched a file: if the review pane is open, re-fetch.
+    if (state.changesStale) refreshChanges();
   });
+}
+
+// Re-fetch the change set from the backend. Only worth it while the review
+// pane is actually open (git calls per tool otherwise). The response is
+// applied by the SSE reducer (state.js), which clears changesStale.
+function refreshChanges() {
+  if (!state.session) return;
+  const right = document.getElementById('side-right');
+  if (right.hidden) return;
+  rpc('get_changes');
 }
 
 // ---- input ---------------------------------------------------------------
@@ -299,6 +312,19 @@ async function takeover() {
 }
 r.onTakeover = takeover;
 document.getElementById('lock-takeover').addEventListener('click', takeover);
+// Review-pane revert (issue #15): restore the file from git (or delete a
+// new one). The backend re-broadcasts changes_reverted; the pane re-fetches.
+r.onRevert = (path) => { rpc('revert_file', { name: path }); };
+// Revert all: confirm, then revert each listed file (the backend re-broadcasts
+// changes_reverted per file; the pane re-fetches after each).
+r.onRevertAll = () => {
+  const n = state.changes.length;
+  if (!n) return;
+  if (!confirm(`撤销本会话的全部 ${n} 个文件改动？`)) return;
+  appendSystem(state, `已撤销 ${n} 个文件`);
+  for (const c of state.changes) rpc('revert_file', { name: c.path });
+  paint();
+};
 
 document.getElementById('new-session').addEventListener('click', newSession);
 document.getElementById('model').addEventListener('change', (e) => setModel(e.target.value));
@@ -308,6 +334,7 @@ document.getElementById('toggle-right').addEventListener('click', () => {
   const right = document.getElementById('side-right');
   right.hidden = !right.hidden;
   document.querySelector('.shell').classList.toggle('no-right', right.hidden);
+  if (!right.hidden) refreshChanges(); // opening: load the current change set
 });
 document.querySelector('.shell').classList.add('no-right');
 document.getElementById('side-right').hidden = true;

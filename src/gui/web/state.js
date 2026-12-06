@@ -23,6 +23,9 @@ export const initialState = () => ({
   zeroModel: false,
   banner: null,            // cleartext / remote notice text
   pendingApprovals: {},    // callId -> {name, argsJson}
+  changes: [],             // review pane: [{path,status,diff}] from get_changes
+  changesGit: false,       // session cwd is a git working tree
+  changesStale: false,     // a tool may have touched a file → re-fetch
 });
 
 // ---- transcript item constructors --------------------------------------
@@ -178,6 +181,9 @@ export function reduce(state, ev) {
       const m = ev.message || {};
       if (m.role === 'toolResult') {
         endTool(state, m.toolCallId, m.content || '', !!m.isError, null);
+        // A tool (write/edit) may have touched a file → the review pane is
+        // stale; app.js re-fetches get_changes if the pane is open.
+        state.changesStale = true;
         // Reopen an assistant slot: the model continues after the result.
         beginAssistant(state, true);
         return;
@@ -234,6 +240,11 @@ export function reduce(state, ev) {
     }
 
     case 'turn_error':
+    case 'changes_reverted':
+      // A file was reverted; the pane re-fetches (app.js watches changesStale).
+      state.changesStale = true;
+      return;
+
     case 'error':
       state.streaming = false;
       appendError(state, ev.error?.message || ev.message || JSON.stringify(ev), null);
@@ -290,6 +301,11 @@ function applyResponse(state, ev) {
       return;
     case 'set_model':
       state.model = ev.modelId || state.model;
+      return;
+    case 'get_changes':
+      state.changes = data?.changes || [];
+      state.changesGit = !!data?.git;
+      state.changesStale = false;
       return;
     case 'set_thinking_level':
       state.thinking = data?.level || ev.level || state.thinking;

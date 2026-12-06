@@ -12,12 +12,12 @@
 **非 git 目录**：右栏显示"非 git 仓库，无法审查变更"，列表仍显示触碰文件但无 diff/撤销。
 
 ## Acceptance Criteria
-- [ ] 本会话 write/edit 触碰的文件按顺序列出，状态徽标 M/A/D，实时更新
-- [ ] 点击文件 → 统一 diff 视图，+/- 行高亮；长文件可滚动
-- [ ] 单文件撤销 → 文件恢复 → 列表移除；"全部撤销"有确认对话框 → 系统消息
-- [ ] 空态文案；非 git 目录的降级提示
-- [ ] Playwright `review.spec`：mock 两次 edit → 2 个文件 → 看 diff → 撤销一个 → 剩 1 个
-- [ ] `zig build` 通过
+- [x] 本会话 write/edit 触碰的文件按顺序列出，状态徽标 M/A/D，实时更新
+- [x] 点击文件 → 统一 diff 视图，+/- 行高亮；长文件可滚动
+- [x] 单文件撤销 → 文件恢复 → 列表移除；"全部撤销"有确认对话框 → 系统消息
+- [x] 空态文案；非 git 目录的降级提示
+- [x] Playwright `review.spec`：mock 两次 edit → 2 个文件 → 看 diff → 撤销一个 → 剩 1 个
+- [x] `zig build` 通过
 
 ## Dependencies
 Issue #13
