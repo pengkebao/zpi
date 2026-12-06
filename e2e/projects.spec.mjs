@@ -248,6 +248,19 @@ async function run() {
   check('new project cwd is not the raw encoded form', !cwdNew.includes('--' + encodeCwd(PROJ_C) + '--'), JSON.stringify(cwdNew));
   check('server still alive after new project', zpi.exitCode === null, zpiLog.slice(-200));
 
+  // ---- 7. mobile viewport (390px): chat column + composer not collapsed ----
+  console.log('\n[7] mobile viewport (390px)');
+  const mob = await (await browser.newContext({ viewport: { width: 390, height: 844 } })).newPage();
+  await mob.goto(`http://127.0.0.1:${PORT}/?token=${TOKEN}`);
+  await until(mob, () => document.getElementById('conn')?.textContent === '已连接', 8000, 'mobile connected');
+  const mw = await mob.evaluate(() => ({
+    chat: Math.round(document.querySelector('.chat').getBoundingClientRect().width),
+    comp: Math.round(document.getElementById('composer').getBoundingClientRect().width),
+  }));
+  check('mobile: chat column spans the viewport', mw.chat >= 380, JSON.stringify(mw));
+  check('mobile: composer not collapsed', mw.comp >= 300, JSON.stringify(mw));
+  await mob.close();
+
   const e2 = errs.filter((t) => !t.includes('favicon'));
   check('no page errors', e2.length === 0, e2.slice(0, 3).join(' | '));
 
