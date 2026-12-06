@@ -371,7 +371,51 @@ r.onRevertAll = () => {
   paint();
 };
 
-document.getElementById('new-session').addEventListener('click', () => newSession());
+// ---- new-session menu (pick an existing project or create a new one) ----
+
+const nsm = document.getElementById('new-session-menu');
+const nsmList = document.getElementById('nsm-list');
+const nsmPath = document.getElementById('nsm-path');
+
+document.getElementById('new-session').addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!nsm.hidden) { closeNsm(); return; }
+  // Build the list of existing projects from state.projects.
+  nsmList.textContent = '';
+  const items = (state.projects || []).map((p) => ({ name: p.name || p.cwd, cwd: p.cwd, n: p.sessions.length }));
+  if (!items.length) {
+    const d = document.createElement('div');
+    d.className = 'nsm-empty';
+    d.textContent = '还没有项目';
+    nsmList.appendChild(d);
+  }
+  items.forEach((p) => {
+    const d = document.createElement('div');
+    d.className = 'nsm-item';
+    d.innerHTML = `<span class="n"></span><span class="c"></span>`;
+    d.querySelector('.n').textContent = p.name;
+    d.querySelector('.c').textContent = String(p.n);
+    d.title = p.cwd;
+    d.addEventListener('click', () => { closeNsm(); newSession(p.cwd); });
+    nsmList.appendChild(d);
+  });
+  nsmPath.value = '';
+  nsm.hidden = false;
+});
+
+document.getElementById('nsm-create').addEventListener('click', () => {
+  const p = nsmPath.value.trim();
+  if (!p) return;
+  closeNsm();
+  newSession(p);
+});
+nsmPath.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); document.getElementById('nsm-create').click(); }
+  if (e.key === 'Escape') closeNsm();
+});
+// Click anywhere else closes the menu.
+document.addEventListener('click', (e) => { if (!nsm.hidden && !nsm.contains(e.target)) closeNsm(); });
+function closeNsm() { nsm.hidden = true; nsmList.textContent = ''; }
 document.getElementById('model').addEventListener('change', (e) => setModel(e.target.value));
 document.getElementById('thinking').addEventListener('change', (e) => rpc('set_thinking_level', { level: e.target.value }));
 document.getElementById('approval').addEventListener('change', (e) => rpc('set_approval', { enabled: e.target.checked }));

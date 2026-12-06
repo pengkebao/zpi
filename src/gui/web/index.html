@@ -17,6 +17,14 @@
       <span class="brand"><span class="brand-logo" aria-hidden="true">▀▀█</span>zpi</span>
       <button class="btn ghost" id="new-session" title="新会话">＋ 新会话</button>
     </header>
+    <div class="new-session-menu" id="new-session-menu" hidden>
+      <div class="nsm-title">选择项目</div>
+      <div class="nsm-list" id="nsm-list"></div>
+      <div class="nsm-new">
+        <input id="nsm-path" placeholder="或输入新项目路径" autocomplete="off" spellcheck="false">
+        <button class="btn primary" id="nsm-create">创建</button>
+      </div>
+    </div>
     <div class="cwd" id="cwd" title=""></div>
     <nav class="sessions" id="sessions" aria-label="会话">
       <div class="empty" id="sessions-empty">还没有会话</div>

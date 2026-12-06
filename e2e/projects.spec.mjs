@@ -188,6 +188,66 @@ async function run() {
   check('new session header cwd shows real projA path', cwdText === PROJ_A || cwdText.includes(PROJ_A), JSON.stringify(cwdText));
   check('server still alive after new-in-project', zpi.exitCode === null, zpiLog.slice(-200));
 
+  // ---- 5. top-bar ＋ opens the project picker; pick → new session in it ----
+  console.log('\n[5] ＋ 新会话 → project picker');
+  await page.click('#new-session');
+  await until(page, () => !document.getElementById('new-session-menu').hidden, 3000, 'picker open');
+  const nsmItems = await page.evaluate(() => [...document.querySelectorAll('#nsm-list .nsm-item')].map((x) => x.querySelector('.n').textContent));
+  check('picker lists existing projects', nsmItems.includes(aName) && nsmItems.includes(bName), JSON.stringify(nsmItems));
+  // Pick projB → a new session starts in projB.
+  await page.evaluate((nm) => {
+    const it = [...document.querySelectorAll('#nsm-list .nsm-item')].find((x) => x.querySelector('.n').textContent === nm);
+    it.click();
+  }, bName);
+  await until(page, () => document.getElementById('new-session-menu').hidden, 3000, 'picker closed');
+  {
+    const t0 = Date.now();
+    for (;;) {
+      const ok = await page.evaluate((p) => {
+        const cwd = document.getElementById('cwd').textContent;
+        return cwd === p || cwd.includes(p);
+      }, PROJ_B);
+      if (ok) break;
+      if (Date.now() - t0 > 15000) throw new Error('timeout: new session via picker');
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+  check('picking a project starts a session in it', (await page.evaluate(() => document.getElementById('cwd').textContent)).includes(PROJ_B), '');
+
+  // ---- 6. picker "create" starts a session in a brand-new project ----
+  console.log('\n[6] picker create → brand-new project');
+  const PROJ_C = '/tmp/zpi-proj-c' + Date.now().toString(36);
+  // The new project has no session file on disk yet (lazy persist) so it is
+  // not in state.projects → the cwd line shows the decoded fallback (encoded
+  // dashes → slashes). Accept the real path or the decoded form.
+  // decode(encode(p)): strip leading /, / → -, then - → / (lossy).
+  const cDecoded = '/' + PROJ_C.replace(/^\//, '').replace(/\//g, '-').replace(/-/g, '/');
+  await page.click('#new-session');
+  await until(page, () => !document.getElementById('new-session-menu').hidden, 3000, 'picker open (2)');
+  await page.fill('#nsm-path', PROJ_C);
+  await page.click('#nsm-create');
+  await until(page, () => document.getElementById('new-session-menu').hidden, 3000, 'picker closed (2)');
+  {
+    const t0 = Date.now();
+    for (;;) {
+      const ok = await page.evaluate((p) => {
+        const cwd = document.getElementById('cwd').textContent;
+        return cwd.includes(p.real) || cwd.includes(p.decoded);
+      }, { real: PROJ_C, decoded: cDecoded });
+      if (ok) break;
+      if (Date.now() - t0 > 15000) throw new Error('timeout: new project session');
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+  // The new project has no session file on disk yet (lazy persist), so it is
+  // not in state.projects → the cwd line shows the decoded fallback
+  // (encoded dashes → slashes). Accept either the real path or the decoded
+  // form, but NOT the raw --encoded-- form.
+  const cwdNew = await page.evaluate(() => document.getElementById('cwd').textContent);
+  check('new project session cwd is readable', cwdNew.includes(PROJ_C) || cwdNew.includes(cDecoded), JSON.stringify(cwdNew));
+  check('new project cwd is not the raw encoded form', !cwdNew.includes('--' + encodeCwd(PROJ_C) + '--'), JSON.stringify(cwdNew));
+  check('server still alive after new project', zpi.exitCode === null, zpiLog.slice(-200));
+
   const e2 = errs.filter((t) => !t.includes('favicon'));
   check('no page errors', e2.length === 0, e2.slice(0, 3).join(' | '));
 

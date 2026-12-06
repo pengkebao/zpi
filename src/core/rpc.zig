@@ -1151,6 +1151,9 @@ pub const Rpc = struct {
         // Start in the requested project (job.cwd) when given, else the
         // process cwd. This is how the GUI's "new chat in <project>" works.
         const cwd: []const u8 = job.cwd orelse self.cwd_abs;
+        // A brand-new project may not exist on disk yet — create it so the
+        // agent (git, tools) has a working directory.
+        if (job.cwd) |_| std.Io.Dir.cwd().createDirPath(self.io, cwd) catch {};
         const st = ss.Store.create(self.alloc, self.io, self.sessions_dir, cwd, .{}) catch {
             self.fail(job.id, "new_session", "create failed") catch {};
             return;
