@@ -93,20 +93,18 @@ async function boot() {
 }
 
 async function refreshAll() {
-  const [s, sess, projects, models, levels, cmds] = await Promise.all([
+  const [s, sess, projects, models, levels] = await Promise.all([
     rpc('get_state'),
     rpc('list_sessions'),
     rpc('list_projects'),
     rpc('get_available_models'),
     rpc('get_available_thinking_levels'),
-    rpc('get_commands'),
   ]);
   if (s.success) reduce(state, s);
   if (sess.success) reduce(state, sess);
   if (projects.success) reduce(state, projects);
   if (models.success) reduce(state, models);
   if (levels.success) reduce(state, levels);
-  if (cmds.success) reduce(state, cmds);
   // All sessions across projects (for restore/lookup); the sidebar itself
   // renders the project tree from state.projects.
   const allSessions = state.projects.length
@@ -241,11 +239,11 @@ input.addEventListener('compositionstart', () => { composing = true; });
 input.addEventListener('compositionend', () => { composing = false; });
 input.addEventListener('input', () => {
   autosize();
-  // `@` at the start of the line → file-mention palette (issue #16);
-  // `/` → command palette.
+  // `@` at the start of the line → file-mention palette (issue #16).
+  // (The `/` command palette was removed — model/thinking/approval live in
+  // the toolbar, and compact/clear have their own toolbar buttons.)
   const v = input.value;
   if (v.startsWith('@')) showMention(v.slice(1));
-  else if (v.startsWith('/')) showPalette(v.slice(1));
   else hidePalette();
 });
 input.addEventListener('keydown', (e) => {
@@ -255,10 +253,9 @@ input.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowUp') { e.preventDefault(); movePalette(-1); return; }
     if (e.key === 'Escape') {
       e.preventDefault();
+      // Mention palette: keep the "@…" text so the user can keep typing
+      // (just close the list).
       hidePalette();
-      // Command palette: Esc cancels the whole "/…" entry. Mention palette:
-      // keep the "@…" text so the user can keep typing (just close the list).
-      if (paletteMode === 'cmd') input.value = '';
       autosize();
       return;
     }
@@ -280,33 +277,12 @@ function autosize() {
   input.style.height = Math.min(input.scrollHeight, window.innerHeight * 0.4) + 'px';
 }
 
-// ---- command palette ------------------------------------------------------
+// ---- @file mention palette (issue #16) ------------------------------------
 
 const palette = document.getElementById('cmd-palette');
-let paletteMode = 'cmd'; // 'cmd' (slash) or 'mention' (@file)
-let mentionFiles = [];   // current @file candidates
+let paletteMode = 'mention'; // only 'mention' remains ('@file')
+let mentionFiles = [];       // current @file candidates
 function paletteOpen() { return !palette.hidden; }
-function showPalette(q) {
-  paletteMode = 'cmd';
-  const all = state.commands.length ? state.commands : [
-    { name: 'new', desc: '新会话' }, { name: 'help', desc: '帮助' },
-  ];
-  const items = all.filter((c) => !q || c.name.startsWith(q)).slice(0, 12);
-  if (!items.length) { hidePalette(); return; }
-  paletteIdx = 0;
-  palette.textContent = '';
-  items.forEach((c, i) => {
-    const d = document.createElement('div');
-    d.className = 'cmd' + (i === 0 ? ' sel' : '');
-    d.innerHTML = `<span class="n"></span><span class="d"></span>`;
-    d.querySelector('.n').textContent = '/' + c.name;
-    d.querySelector('.d').textContent = c.description || c.desc || '';
-    d.addEventListener('mousedown', (e) => { e.preventDefault(); paletteIdx = i; pickPalette(); });
-    palette.appendChild(d);
-  });
-  palette.hidden = false;
-}
-// @file mention palette (issue #16): query the backend, list up to 20 files.
 let _mentionSeq = 0;
 function showMention(q) {
   paletteMode = 'mention';
@@ -339,35 +315,24 @@ function pickPalette() {
   const el = palette.children[paletteIdx];
   if (!el) return;
   const n = el.querySelector('.n').textContent;
-  if (paletteMode === 'mention') {
-    // Replace the "@query" prefix with "@path ".
-    input.value = n + ' ';
-    hidePalette();
-    autosize();
-    input.focus();
-    return;
-  }
-  const name = n.slice(1);
-  input.value = '';
+  // Only the @file mention palette remains: replace "@query" with "@path ".
+  input.value = n + ' ';
   hidePalette();
-  runCommand(name);
+  autosize();
+  input.focus();
 }
-async function runCommand(name) {
-  switch (name) {
-    case 'new': await newSession(); return;
-    case 'help':
-      appendSystem(state, '命令：/new 新会话 · /model 切换模型（工具条）· /compact 压缩上下文 · /clear 清空显示');
-      paint(); return;
-    case 'clear': state.messages = []; paint(); return;
-    case 'compact': { const r1 = await rpc('compact'); if (!r1.success) appendSystem(state, `compact: ${r1.error || 'failed'}`); paint(); return; }
-    default: {
-      // Pass through to the agent's own slash commands (if any).
-      const r1 = await rpc('prompt', { message: '/' + name });
-      if (!r1.success) appendSystem(state, `/${name}: ${r1.error || 'unknown command'}`);
-      paint();
-    }
-  }
-}
+
+// ---- toolbar action buttons (replaces the old `/` command palette) --------
+
+document.getElementById('compact').addEventListener('click', async () => {
+  const r1 = await rpc('compact');
+  if (!r1.success) appendSystem(state, `压缩上下文：${r1.error || '失败'}`);
+  paint();
+});
+document.getElementById('clear-view').addEventListener('click', () => {
+  state.messages = [];
+  paint();
+});
 
 // ---- chrome wiring ---------------------------------------------------------
 

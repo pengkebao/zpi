@@ -1,5 +1,5 @@
 // e2e/model-command.spec.mjs — model selector (grouped), thinking-level
-// filtering, / command palette (keyboard), zero-model onboarding.
+// filtering, toolbar action buttons (compact/clear), zero-model onboarding.
 //
 // Run: node e2e/model-command.spec.mjs
 
@@ -170,33 +170,40 @@ async function run() {
   const think2 = await page.evaluate(() => { const s = document.getElementById('thinking'); return { n: [...s.options].length, disabled: s.disabled, first: s.options[0].value }; });
   check('reasoning model: full ladder, enabled', think2.n > 1 && !think2.disabled && think2.first === 'off', JSON.stringify(think2));
 
-  // ---- / command palette: keyboard only ----
-  console.log('\n[4] / command palette (keyboard)');
+  // ---- toolbar action buttons (replaced the / command palette) ----
+  console.log('\n[4] toolbar action buttons (compact + clear-view)');
+  // Both buttons exist and are visible in the composer toolbar.
+  const btns = await page.evaluate(() => ({
+    compact: !!document.getElementById('compact'),
+    clear: !!document.getElementById('clear-view'),
+  }));
+  check('compact + clear-view buttons present', btns.compact && btns.clear, JSON.stringify(btns));
+
+  // Type a message and send it (the mock accepts prompt); the user bubble
+  // appears in the transcript. Then clear-view wipes it.
   await page.click('#input');
-  await page.keyboard.type('/');
-  await until(page, () => !document.getElementById('cmd-palette').hidden, 3000, 'palette open');
-  const items = await page.evaluate(() => [...document.querySelectorAll('#cmd-palette .cmd')].map((x) => x.textContent.trim()));
-  check('palette lists commands from get_commands', items.length >= 3, JSON.stringify(items));
-  await page.keyboard.press('ArrowDown');
-  await page.keyboard.press('ArrowDown');
-  await page.keyboard.press('Enter');
-  const t_ns = Date.now();
-  while (!rpcPosts.some((p) => p.type === 'new_session')) {
-    if (Date.now() - t_ns > 4000) throw new Error('timeout: command executed');
+  await page.keyboard.type('hi');
+  await page.click('#send');
+  await until(page, () => document.querySelectorAll('.msg').length >= 1, 3000, 'message rendered');
+  await page.click('#clear-view');
+  await until(page, () => document.querySelectorAll('.msg').length === 0, 3000, 'transcript cleared');
+  check('clear-view empties the transcript', true);
+
+  // compact button fires a compact RPC.
+  await page.click('#compact');
+  const t_c = Date.now();
+  while (!rpcPosts.some((p) => p.type === 'compact')) {
+    if (Date.now() - t_c > 4000) throw new Error('timeout: compact RPC');
     await new Promise((r) => setTimeout(r, 50));
   }
-  check('ArrowDown×2 + Enter executed the 3rd command (new_session)', true);
-  await until(page, () => document.getElementById('cmd-palette').hidden, 3000, 'palette closed');
-  check('palette closed after execution', true);
-  // Esc closes.
+  check('compact button fires compact RPC', true);
+
+  // The `/` command palette is gone: typing "/" does NOT open a palette.
   await page.click('#input');
   await page.keyboard.type('/');
-  await until(page, () => !document.getElementById('cmd-palette').hidden, 3000, 'palette open (2)');
-  await page.keyboard.press('Escape');
-  await until(page, () => document.getElementById('cmd-palette').hidden, 3000, 'palette closed (esc)');
-  check('Esc closes the palette', true);
-  const leftover = await page.evaluate(() => document.getElementById('input').value);
-  check('input cleared after Esc', leftover === '', `input="${leftover}"`);
+  await new Promise((r) => setTimeout(r, 300));
+  const palHidden = await page.evaluate(() => document.getElementById('cmd-palette').hidden);
+  check('typing / no longer opens a command palette', palHidden, 'palette visible');
 
   const errs = consoleErrors.filter((t) => !t.includes('favicon'));
   check('no console errors', errs.length === 0, errs.slice(0, 3).join(' | '));

@@ -45,7 +45,7 @@
       <div class="welcome" id="welcome">
         <div class="welcome-logo" aria-hidden="true">▀▀█</div>
         <h1>zpi</h1>
-        <p>pi coding agent 的 Zig 实现。在下面输入，或用 <kbd>/</kbd> 查看命令。</p>
+        <p>pi coding agent 的 Zig 实现。在下面输入，<kbd>@</kbd> 引用文件。</p>
       </div>
     </div>
 
@@ -54,6 +54,8 @@
         <select id="model" class="select" title="模型"></select>
         <select id="thinking" class="select" title="思考等级"></select>
         <span class="spacer"></span>
+        <button class="btn ghost icon" id="compact" title="压缩上下文" aria-label="压缩上下文">≡</button>
+        <button class="btn ghost icon" id="clear-view" title="清空显示" aria-label="清空显示">✕</button>
         <label class="switch" title="工具执行前需要确认">
           <input type="checkbox" id="approval"> <span>审批</span>
         </label>
