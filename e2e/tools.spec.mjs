@@ -141,6 +141,7 @@ async function run() {
 
   // ---- session A: two tool blocks in order, both finished ----
   console.log('\n[1] two tool blocks: order + finished state');
+  await until(page, () => document.querySelectorAll('.sess').length >= 1, 5000, 'session list');
   const sess = await page.$$('.sess');
   await sess[0].click();
   await until(page, () => document.querySelectorAll('.tool').length >= 2, 5000, '2 tool blocks');

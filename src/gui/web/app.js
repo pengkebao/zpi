@@ -130,11 +130,17 @@ async function send(text) {
   // Note: NOT guarded by state.streaming — a prompt that fails after its
   // agent_start already ran must still surface its error. Double-sends are
   // impossible anyway: the composer is disabled while streaming.
-  if (!text.trim() || state.lock || state.zeroModel) return;
+  if ((!text.trim() && !state.attachments.length) || state.lock || state.zeroModel) return;
   lastPrompt = text;
   appendUser(state, text);
+  // Attach pending images (issue #16): [{data: base64, mime}].
+  const images = state.attachments.map((a) => {
+    const m = a.dataUrl.match(/^data:(image\/\w+);base64,(.*)$/);
+    return { data: m ? m[2] : '', mime: m ? m[1] : 'image/png' };
+  }).filter((a) => a.data);
+  state.attachments = [];
   paint();
-  const r = await rpc('prompt', { message: text });
+  const r = await rpc('prompt', { message: text, images });
   // The agent's own errors surface here as an RPC failure (pi emits no
   // `turn_error` event; agent_settled still closes the turn).
   if (!r.success) {
@@ -188,10 +194,16 @@ function paint() {
     r.thinkingLevels(state.thinkingLevels, state.thinking);
     r.sessions();
     r.changes();
+    r.attachments();
+    r.terminal();
     // A tool may have touched a file: if the review pane is open, re-fetch.
     if (state.changesStale) refreshChanges();
   });
 }
+r.onRemoveAttachment = (i) => {
+  state.attachments.splice(i, 1);
+  paint();
+};
 
 // Re-fetch the change set from the backend. Only worth it while the review
 // pane is actually open (git calls per tool otherwise). The response is
@@ -214,14 +226,27 @@ input.addEventListener('compositionstart', () => { composing = true; });
 input.addEventListener('compositionend', () => { composing = false; });
 input.addEventListener('input', () => {
   autosize();
-  if (input.value.startsWith('/')) showPalette(input.value.slice(1)); else hidePalette();
+  // `@` at the start of the line → file-mention palette (issue #16);
+  // `/` → command palette.
+  const v = input.value;
+  if (v.startsWith('@')) showMention(v.slice(1));
+  else if (v.startsWith('/')) showPalette(v.slice(1));
+  else hidePalette();
 });
 input.addEventListener('keydown', (e) => {
   if (composing || e.isComposing) return; // IME: Enter confirms the candidate
   if (paletteOpen()) {
     if (e.key === 'ArrowDown') { e.preventDefault(); movePalette(1); return; }
     if (e.key === 'ArrowUp') { e.preventDefault(); movePalette(-1); return; }
-    if (e.key === 'Escape') { e.preventDefault(); hidePalette(); input.value = ''; autosize(); return; }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      hidePalette();
+      // Command palette: Esc cancels the whole "/…" entry. Mention palette:
+      // keep the "@…" text so the user can keep typing (just close the list).
+      if (paletteMode === 'cmd') input.value = '';
+      autosize();
+      return;
+    }
     if (e.key === 'Enter') { e.preventDefault(); pickPalette(); return; }
   }
   if (e.key === 'Enter' && !e.shiftKey) {
@@ -243,8 +268,11 @@ function autosize() {
 // ---- command palette ------------------------------------------------------
 
 const palette = document.getElementById('cmd-palette');
+let paletteMode = 'cmd'; // 'cmd' (slash) or 'mention' (@file)
+let mentionFiles = [];   // current @file candidates
 function paletteOpen() { return !palette.hidden; }
 function showPalette(q) {
+  paletteMode = 'cmd';
   const all = state.commands.length ? state.commands : [
     { name: 'new', desc: '新会话' }, { name: 'help', desc: '帮助' },
   ];
@@ -263,6 +291,28 @@ function showPalette(q) {
   });
   palette.hidden = false;
 }
+// @file mention palette (issue #16): query the backend, list up to 20 files.
+let _mentionSeq = 0;
+function showMention(q) {
+  paletteMode = 'mention';
+  const seq = ++_mentionSeq;
+  rpc('search_files', { query: q }).then((r) => {
+    if (seq !== _mentionSeq) return; // superseded by a newer keystroke
+    mentionFiles = (r && r.success) ? (r.data?.files || []) : [];
+    if (!mentionFiles.length) { hidePalette(); return; }
+    paletteIdx = 0;
+    palette.textContent = '';
+    mentionFiles.forEach((f, i) => {
+      const d = document.createElement('div');
+      d.className = 'cmd' + (i === 0 ? ' sel' : '');
+      d.innerHTML = `<span class="n"></span>`;
+      d.querySelector('.n').textContent = '@' + f;
+      d.addEventListener('mousedown', (e) => { e.preventDefault(); paletteIdx = i; pickPalette(); });
+      palette.appendChild(d);
+    });
+    palette.hidden = false;
+  });
+}
 function hidePalette() { palette.hidden = true; palette.textContent = ''; }
 function movePalette(d) {
   const items = [...palette.children];
@@ -273,7 +323,16 @@ function movePalette(d) {
 function pickPalette() {
   const el = palette.children[paletteIdx];
   if (!el) return;
-  const name = el.querySelector('.n').textContent.slice(1);
+  const n = el.querySelector('.n').textContent;
+  if (paletteMode === 'mention') {
+    // Replace the "@query" prefix with "@path ".
+    input.value = n + ' ';
+    hidePalette();
+    autosize();
+    input.focus();
+    return;
+  }
+  const name = n.slice(1);
   input.value = '';
   hidePalette();
   runCommand(name);
@@ -335,6 +394,55 @@ document.getElementById('toggle-right').addEventListener('click', () => {
   right.hidden = !right.hidden;
   document.querySelector('.shell').classList.toggle('no-right', right.hidden);
   if (!right.hidden) refreshChanges(); // opening: load the current change set
+});
+
+// ---- image attachments (issue #16) --------------------------------------
+// Drag-and-drop / paste onto the composer → thumbnail + filename strip; sent
+// with the next prompt via the `images` field. Capped at 4 images.
+const MAX_IMAGES = 4;
+function addImageFiles(files) {
+  for (const f of files) {
+    if (!f || !/^image\//.test(f.type)) continue;
+    if (state.attachments.length >= MAX_IMAGES) {
+      appendSystem(state, `最多附带 ${MAX_IMAGES} 张图片`);
+      paint();
+      break;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      state.attachments.push({ name: f.name || 'image', mime: f.type, dataUrl: reader.result });
+      paint();
+    };
+    reader.readAsDataURL(f);
+  }
+}
+const composerEl = document.getElementById('composer');
+composerEl.addEventListener('dragover', (e) => { e.preventDefault(); composerEl.classList.add('drag'); });
+composerEl.addEventListener('dragleave', () => composerEl.classList.remove('drag'));
+composerEl.addEventListener('drop', (e) => {
+  e.preventDefault();
+  composerEl.classList.remove('drag');
+  addImageFiles([...(e.dataTransfer?.files || [])]);
+});
+input.addEventListener('paste', (e) => {
+  const files = [...(e.clipboardData?.files || [])].filter((f) => /^image\//.test(f.type));
+  if (files.length) { e.preventDefault(); addImageFiles(files); }
+});
+
+// ---- bottom terminal panel (issue #16) ----------------------------------
+const termPanel = document.getElementById('terminal-panel');
+function setTerminalOpen(open) {
+  state.terminalOpen = open;
+  termPanel.hidden = !open;
+  document.querySelector('.shell').classList.toggle('term-open', open);
+  const btn = document.getElementById('toggle-terminal');
+  if (btn) btn.classList.toggle('active', open);
+}
+document.getElementById('toggle-terminal').addEventListener('click', () => setTerminalOpen(!state.terminalOpen));
+document.getElementById('terminal-toggle').addEventListener('click', () => setTerminalOpen(false));
+document.getElementById('terminal-clear').addEventListener('click', () => {
+  state.terminal = [];
+  paint();
 });
 document.querySelector('.shell').classList.add('no-right');
 document.getElementById('side-right').hidden = true;

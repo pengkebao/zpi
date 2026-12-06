@@ -75,6 +75,7 @@ pub const Rpc = struct {
         level: ?[]const u8 = null, // thinking level
         enabled: ?bool = null, // set_auto_compaction
         exclude: bool = false, // bash excludeFromContext
+        images: ?[]const msg.ImageBlock = null, // prompt image attachments
     };
 
     pub fn init(
@@ -266,6 +267,36 @@ pub const Rpc = struct {
         self.okData(job.id, "get_changes", o.items) catch {};
     }
 
+    /// Parse the prompt's `images` field: an array of `{data, mime}` where
+    /// `data` is base64 image bytes. Returns an owned slice (null if absent /
+    /// empty). Each element's `data`/`mime` are owned dupes.
+    fn parseImages(self: *Rpc, obj: std.json.Value) !?[]const msg.ImageBlock {
+        const field = obj.object.get("images") orelse return null;
+        const arr = switch (field) {
+            .array => |a| a,
+            else => return null,
+        };
+        if (arr.items.len == 0) return null;
+        var list = std.array_list.Managed(msg.ImageBlock).init(self.alloc);
+        errdefer list.deinit();
+        for (arr.items) |item| {
+            const o = switch (item) {
+                .object => |o| o,
+                else => continue,
+            };
+            const data = o.get("data") orelse continue;
+            const mime = o.get("mime") orelse continue;
+            if (data != .string or mime != .string) continue;
+            if (data.string.len == 0) continue;
+            list.append(.{
+                .data = self.alloc.dupe(u8, data.string) catch return error.OutOfMemory,
+                .mime = self.alloc.dupe(u8, mime.string) catch return error.OutOfMemory,
+            }) catch return error.OutOfMemory;
+        }
+        if (list.items.len == 0) return null;
+        return try list.toOwnedSlice();
+    }
+
     /// Extract the "path" field from a write/edit tool-call's arguments JSON.
     /// Returns an owned dupe (the parsed tree is freed before return).
     fn toolCallPath(self: *Rpc, arguments: []const u8) ?[]u8 {
@@ -351,6 +382,106 @@ pub const Rpc = struct {
             }
         }
         return false;
+    }
+
+    /// Fuzzy subsequence match: every char of `q` appears in `s` in order
+    /// (case-insensitive). Returns the score (lower = better; -1 = no match).
+    pub fn fuzzyScore(q: []const u8, s: []const u8) i32 {
+        // A large-negative sentinel marks "no match": a prefix match can score
+        // as low as -10, so a plain -1 would be ambiguous with a good match.
+        const NO_MATCH: i32 = -1_000_000;
+        if (q.len == 0) return 0;
+        if (q.len > s.len) return NO_MATCH;
+        var qi: usize = 0;
+        var score: i32 = 0;
+        var prev: i32 = -1;
+        for (s, 0..) |c, i| {
+            if (qi < q.len and std.ascii.toLower(c) == std.ascii.toLower(q[qi])) {
+                // Penalise gaps between matched chars.
+                if (prev >= 0) score += @as(i32, @intCast(i)) - prev - 1;
+                prev = @as(i32, @intCast(i));
+                qi += 1;
+            }
+        }
+        if (qi < q.len) return NO_MATCH;
+        // Bonus for prefix matches (lowers the score = better).
+        var prefix = true;
+        for (q, 0..) |qc, i| {
+            if (std.ascii.toLower(s[i]) != std.ascii.toLower(qc)) {
+                prefix = false;
+                break;
+            }
+        }
+        if (prefix) score -= 10;
+        return score;
+    }
+
+    /// search_files: list tracked (git ls-files) + untracked (git status) files,
+    /// fuzzy-subsequence-match against the query, return the top 20 by score.
+    fn cmdSearchFiles(self: *Rpc, job: *const Job) !void {
+        const query = job.text orelse "";
+        // Collected paths are owned dupes (the git buffers they come from are
+        // freed before we score them).
+        var all = std.array_list.Managed([]u8).init(self.alloc);
+        defer {
+            for (all.items) |p| self.alloc.free(p);
+            all.deinit();
+        }
+        // 1. Tracked files.
+        const ls = self.runGit(&.{ "ls-files" });
+        if (ls.out) |out| {
+            var it = std.mem.splitScalar(u8, out, '\n');
+            while (it.next()) |line| {
+                const p = std.mem.trimEnd(u8, line, " \t\r");
+                if (p.len == 0) continue;
+                all.append(self.alloc.dupe(u8, p) catch continue) catch continue;
+            }
+        }
+        self.freeGitOut(ls.out);
+        // 2. Untracked files (status --porcelain, lines starting with "??").
+        const st = self.runGit(&.{ "status", "--porcelain" });
+        if (st.out) |out| {
+            var it = std.mem.splitScalar(u8, out, '\n');
+            while (it.next()) |line_raw| {
+                const line = std.mem.trimEnd(u8, line_raw, " \t\r");
+                if (line.len < 4 or line[0] != '?' or line[1] != '?') continue;
+                const p = std.mem.trimStart(u8, line[3..], " ");
+                if (p.len == 0) continue;
+                all.append(self.alloc.dupe(u8, p) catch continue) catch continue;
+            }
+        }
+        self.freeGitOut(st.out);
+        // 3. Score + insertion-sort by score (list is small).
+        var scored = std.array_list.Managed(struct { path: []const u8, score: i32 }).init(self.alloc);
+        defer scored.deinit();
+        for (all.items) |p| {
+            const sc = fuzzyScore(query, p);
+            if (sc == -1_000_000) continue; // no match (sentinel, not a score)
+            scored.append(.{ .path = p, .score = sc }) catch continue;
+        }
+        // Insertion sort by index (the multi-operand `for (items, 1..)` is
+        // unreliable for len<=1 in 0.17, so bound explicitly).
+        var i: usize = 1;
+        while (i < scored.items.len) : (i += 1) {
+            var j: usize = i;
+            while (j > 0) : (j -= 1) {
+                if (scored.items[j - 1].score <= scored.items[j].score) break;
+                const tmp = scored.items[j];
+                scored.items[j] = scored.items[j - 1];
+                scored.items[j - 1] = tmp;
+            }
+        }
+        // 4. Emit top 20.
+        var o = std.array_list.Managed(u8).init(self.alloc);
+        defer o.deinit();
+        try o.appendSlice("{\"files\":[");
+        const n = @min(scored.items.len, @as(usize, 20));
+        for (scored.items[0..n], 0..) |item, k| {
+            if (k > 0) try o.append(',');
+            try escape(&o, item.path); // escape adds the surrounding quotes
+        }
+        try o.appendSlice("]}");
+        self.okData(job.id, "search_files", o.items) catch {};
     }
 
     /// Tell connected clients the change set changed (they re-fetch get_changes).
@@ -676,6 +807,14 @@ pub const Rpc = struct {
             job.name = self.strField(v.value, "name");
             job.text = null;
         }
+        // prompt carries image attachments as [{data, mime}] (base64).
+        if (std.mem.eql(u8, type_raw, "prompt")) {
+            job.images = self.parseImages(v.value) catch null;
+        }
+        // search_files carries the query in `query`.
+        if (std.mem.eql(u8, type_raw, "search_files")) {
+            job.text = self.strField(v.value, "query") orelse job.text;
+        }
         job.mode = self.strField(v.value, "mode");
         job.level = self.strField(v.value, "level");
         if (obj.get("enabled")) |e| job.enabled = switch (e) {
@@ -702,7 +841,7 @@ pub const Rpc = struct {
         get_session_stats, export_html, switch_session, clone, get_entries,
         get_tree, get_last_assistant_text, set_session_name, get_messages,
         list_sessions,
-        get_commands, takeover_session, get_changes, revert_file, unknown,
+        get_commands, takeover_session, get_changes, revert_file, search_files, unknown,
     } {
         return if (std.mem.eql(u8, t, "prompt")) .prompt
         else if (std.mem.eql(u8, t, "steer")) .steer
@@ -736,6 +875,7 @@ pub const Rpc = struct {
         else if (std.mem.eql(u8, t, "takeover_session")) .takeover_session
         else if (std.mem.eql(u8, t, "get_changes")) .get_changes
         else if (std.mem.eql(u8, t, "revert_file")) .revert_file
+        else if (std.mem.eql(u8, t, "search_files")) .search_files
         else .unknown;
     }
 
@@ -753,6 +893,13 @@ pub const Rpc = struct {
             if (job.provider) |p| self.alloc.free(p);
             if (job.mode) |m| self.alloc.free(m);
             if (job.level) |l| self.alloc.free(l);
+            if (job.images) |imgs| {
+                for (imgs) |img| {
+                    self.alloc.free(img.data);
+                    self.alloc.free(img.mime);
+                }
+                self.alloc.free(imgs);
+            }
         }
         switch (cmdEnum(job.type)) {
             .prompt => {
@@ -913,6 +1060,11 @@ pub const Rpc = struct {
                 self.cmdRevertFile(&job) catch {};
 
             },
+            .search_files => {
+
+                self.cmdSearchFiles(&job) catch {};
+
+            },
             .unknown => {
                 self.fail(job.id, job.type, "unknown command") catch {};
             },
@@ -948,7 +1100,12 @@ pub const Rpc = struct {
         // agent_settled is the completion marker. The response comes AFTER
         // the turn: the caller may immediately issue the next command, and
         // its data (e.g. the last assistant text) must be stable by then.
-        _ = self.session.runPrompt(text) catch |e| {
+        // Image attachments (if any) ride on the same user message.
+        const res = if (job.images) |imgs|
+            self.session.runPromptWithImages(text, imgs)
+        else
+            self.session.runPrompt(text);
+        res catch |e| {
             if (e != error.Aborted) {
                 var eb: [64]u8 = undefined;
                 const em = std.fmt.bufPrint(&eb, "prompt failed: {s}", .{@errorName(e)}) catch "prompt failed";

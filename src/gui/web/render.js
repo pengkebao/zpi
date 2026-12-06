@@ -36,7 +36,10 @@ export class Renderer {
       sideLeft: doc.getElementById('side-left'),
       sideRight: doc.getElementById('side-right'),
       changes: doc.getElementById('changes'),
+      attachments: doc.getElementById('attachments'),
+      terminalBody: doc.getElementById('terminal-body'),
     };
+    this.onRemoveAttachment = null; // (index) => void
     this.onApprove = null;       // (callId, allow) => void
     this.onRetry = null;         // (text) => void
     this.onTakeover = null;      // () => void — session-lock takeover
@@ -443,6 +446,62 @@ export class Renderer {
       }
       host.appendChild(item);
     }
+  }
+
+  // ---- image attachments strip (issue #16) ----------------------------
+  attachments() {
+    const host = this.el.attachments;
+    if (!host) return;
+    const list = this.state.attachments || [];
+    host.hidden = list.length === 0;
+    // Rebuild only when the count changes (a removal is a count change too).
+    if (host.dataset.n !== String(list.length)) {
+      host.dataset.n = String(list.length);
+      host.textContent = '';
+      list.forEach((a, i) => {
+        const chip = this.doc.createElement('div');
+        chip.className = 'att';
+        const img = this.doc.createElement('img');
+        img.src = a.dataUrl;
+        img.alt = a.name;
+        const name = this.doc.createElement('span');
+        name.className = 'att-name';
+        name.textContent = a.name;
+        const x = this.doc.createElement('button');
+        x.className = 'att-x';
+        x.textContent = '✕';
+        x.addEventListener('click', () => this.onRemoveAttachment && this.onRemoveAttachment(i));
+        chip.appendChild(img);
+        chip.appendChild(name);
+        chip.appendChild(x);
+        host.appendChild(chip);
+      });
+    }
+  }
+
+  // ---- bottom terminal panel (issue #16) ------------------------------
+  // Appends only new lines (state.terminal is append-only between clears), so
+  // a 50-line bash output doesn't re-render the whole panel.
+  terminal() {
+    const body = this.el.terminalBody;
+    if (!body) return;
+    const s = this.state;
+    if (!s.terminalOpen) return;
+    const lines = s.terminal;
+    const shown = body.dataset.shown | 0;
+    // A clear resets `lines` to []; detect the length regression and rebuild.
+    if (shown > lines.length) {
+      body.textContent = '';
+      body.dataset.shown = '0';
+    }
+    for (let i = (body.dataset.shown | 0); i < lines.length; i++) {
+      const div = this.doc.createElement('div');
+      div.className = 'tl' + (lines[i].startsWith('$ ') ? ' cmd' : '');
+      div.textContent = lines[i];
+      body.appendChild(div);
+    }
+    body.dataset.shown = String(lines.length);
+    body.scrollTop = body.scrollHeight;
   }
 }
 

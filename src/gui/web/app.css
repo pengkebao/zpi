@@ -274,6 +274,85 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
 .change .diff span.hunk { color: var(--accent); }
 .change .diff span.meta { color: var(--dim); }
 
+/* ---- image attachments (issue #16) ---- */
+.attachments {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px 0;
+}
+.att {
+  position: relative;
+  width: 64px;
+  height: 64px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--bg-raise);
+}
+.att img { width: 100%; height: 46px; object-fit: cover; display: block; }
+.att-name {
+  font-size: 10px;
+  color: var(--muted);
+  padding: 2px 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: block;
+}
+.att-x {
+  position: absolute;
+  top: 2px; right: 2px;
+  width: 18px; height: 18px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.65);
+  color: #fff;
+  font-size: 10px;
+  cursor: pointer;
+  line-height: 18px;
+  padding: 0;
+}
+.composer.drag {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(167, 152, 215, 0.25);
+}
+
+/* ---- bottom terminal panel (issue #16) ---- */
+.terminal-panel {
+  flex-shrink: 0;
+  border-top: 1px solid var(--line);
+  background: var(--bg-term);
+  display: flex;
+  flex-direction: column;
+  height: 240px;
+}
+.terminal-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.terminal-head .t { font-weight: 600; color: var(--text); }
+.terminal-body {
+  flex: 1;
+  overflow-y: auto;
+  margin: 0;
+  padding: 8px 12px;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: var(--text);
+}
+.terminal-body .tl { display: block; }
+.terminal-body .tl.cmd { color: var(--accent); font-weight: 600; }
+
 /* ---- responsive ---- */
 @media (max-width: 900px) {
   :root { --side-w: 0px; --right-w: 0px; }
