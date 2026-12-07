@@ -242,6 +242,12 @@ fn encodeLock(
 }
 
 /// Parse the lock file. Strings are duped into `alloc`.
+/// Public read of a lock file's holder (used by Rpc.delete_session to
+/// refuse deleting a session another live process is writing).
+pub fn readHolderPub(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !Holder {
+    return readHolder(alloc, io, path);
+}
+
 fn readHolder(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !Holder {
     const data = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(4096));
     defer alloc.free(data);

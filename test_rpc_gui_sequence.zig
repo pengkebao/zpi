@@ -1,0 +1,291 @@
+//! Regression: a GUI click sequence around "清除 / 新会话 / 切换会话"
+//! must not double-free.
+//!
+//! Observed (zpi gui abort, "pointer being freed was not allocated"):
+//! after clearing the view / starting a new session and then clicking
+//! around (switch session, takeover), the process died. Driven through the
+//! REAL command path — Rpc.submit (JSON parse, like the browser's POST)
+//! followed by execJob (the job loop body) — so the Job's own allocations
+//! (type/id/text/name/cwd) are exercised exactly as in production.
+const std = @import("std");
+const agent = @import("src/core/agent.zig");
+const config = @import("src/core/config.zig");
+const rpcmod = @import("src/core/rpc.zig");
+const ss = @import("src/core/session_store.zig");
+const sl = @import("src/core/session_lock.zig");
+const tools = @import("src/tools/registry.zig");
+const aiprovider = @import("src/ai/provider.zig");
+const platform = @import("src/platform.zig");
+
+fn myPid() i64 {
+    return @intCast(platform.pid());
+}
+
+const Fixture = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    tmp: std.testing.TmpDir,
+    root: [1024]u8,
+    root_len: usize,
+    sess_dir: []u8,
+    path_a: []u8,
+    path_b: []u8,
+    lock_b: []u8,
+    foreign: sl.Lock,
+    model: config.Config.Model,
+    provider: aiprovider.AnyProvider,
+    registry: tools.Registry,
+    session: agent.Session,
+    cfg: config.Config,
+    rpc: rpcmod.Rpc,
+
+    fn rootPath(self: *Fixture) []const u8 {
+        return self.root[0..self.root_len];
+    }
+
+    fn deinit(self: *Fixture) void {
+        self.rpc.deinit();
+        if (self.session.store) |st| st.deinit();
+        self.session.deinit();
+        self.provider.deinit();
+        self.registry.deinit();
+        self.cfg.models.deinit();
+        self.foreign.deinit();
+        self.alloc.free(self.lock_b);
+        self.alloc.free(self.path_b);
+        self.alloc.free(self.path_a);
+        self.alloc.free(self.sess_dir);
+        self.alloc.free(self.model.provider);
+        self.alloc.free(self.model.id);
+        self.alloc.free(self.model.name);
+        self.alloc.free(self.model.base_url);
+        self.alloc.free(self.model.api_key);
+        self.alloc.free(self.model.api);
+        self.tmp.cleanup();
+    }
+};
+
+fn writeSession(io: std.Io, path: []const u8, cwd: []const u8, id: []const u8) !void {
+    const line = try std.fmt.allocPrint(std.testing.allocator,
+        "{{\"type\":\"session\",\"version\":3,\"id\":\"{s}\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"{s}\"}}\n" ++
+            "{{\"type\":\"message\",\"id\":\"aaaa0001\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:01.000Z\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n",
+        .{ id, cwd });
+    defer std.testing.allocator.free(line);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = line });
+}
+
+fn initFixture(alloc: std.mem.Allocator) !*Fixture {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const f = try alloc.create(Fixture);
+    errdefer alloc.destroy(f);
+    f.* = undefined;
+    f.alloc = alloc;
+    f.io = io;
+    f.tmp = std.testing.tmpDir(.{});
+    f.root_len = try f.tmp.dir.realPath(io, &f.root);
+    const root = f.rootPath();
+    f.sess_dir = try std.fmt.allocPrint(alloc, "{s}/sessions", .{root});
+    try std.Io.Dir.cwd().createDirPath(io, f.sess_dir);
+    f.path_a = try std.fmt.allocPrint(alloc, "{s}/a.jsonl", .{f.sess_dir});
+    f.path_b = try std.fmt.allocPrint(alloc, "{s}/b.jsonl", .{f.sess_dir});
+    try writeSession(io, f.path_a, root, "aaaaaaaa-0000-0000-0000-000000000001");
+    try writeSession(io, f.path_b, root, "bbbbbbbb-0000-0000-0000-000000000002");
+    f.lock_b = try sl.lockPath(alloc, f.path_b);
+    // B is held by another live process (pid 1): the "TUI has it open" case.
+    f.foreign = sl.acquireWithPid(alloc, io, f.lock_b, .tui, "mac", 1).acquired;
+
+    f.model = .{
+        .provider = try alloc.dupe(u8, "test"),
+        .id = try alloc.dupe(u8, "test-id"),
+        .name = try alloc.dupe(u8, "test-model"),
+        .base_url = try alloc.dupe(u8, "http://localhost:8080/v1"),
+        .api_key = try alloc.dupe(u8, ""),
+        .api = try alloc.dupe(u8, "openai-completions"),
+    };
+    f.provider = try aiprovider.buildFromModel(alloc, io, &f.model);
+    f.registry = tools.Registry.init(alloc);
+    try tools.registerAll(&f.registry);
+    f.session = try agent.Session.init(alloc, io, &f.model, &f.registry, f.provider, "test");
+    f.cfg = config.Config{ .base_dir = @constCast(root), .models = .init(alloc) };
+    f.rpc = rpcmod.Rpc.init(alloc, io, &f.session, &f.cfg, f.sess_dir, root, std.Io.File.stdout());
+    f.rpc.lock_pid = myPid();
+    return f;
+}
+
+/// Run one command the way the GUI does: JSON in, job loop body executes it.
+fn cmd(f: *Fixture, json: []const u8) void {
+    f.rpc.submit(json);
+    f.rpc.execJob();
+}
+
+test "gui click sequence: new_session / switch / takeover around a cleared view" {
+    const alloc = std.testing.allocator;
+    const f = try initFixture(alloc);
+    defer {
+        f.deinit();
+        alloc.destroy(f);
+    }
+    const A = f.path_a;
+    const B = f.path_b;
+    var buf: [512]u8 = undefined;
+
+    // Boot on A (the GUI restores the last session).
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"switch_session\",\"id\":\"1\",\"name\":\"{s}\"}}", .{A}));
+    // The user chatted in A → the prompt path took A's lock.
+    _ = f.rpc.acquireInitialLock();
+    try std.testing.expect(f.rpc.lock != null);
+
+    // "＋ 新会话" (what one clicks after 清除): store is replaced; the lock
+    // handle still belongs to A until the next prompt/switch drops it.
+    cmd(f, "{\"type\":\"new_session\",\"id\":\"2\"}");
+    try std.testing.expect(f.session.store != null);
+    const new_path = try alloc.dupe(u8, f.session.store.?.path);
+    defer alloc.free(new_path);
+    try std.testing.expect(!std.mem.eql(u8, new_path, A));
+
+    // Then clicking around: B is locked (read-only), back to A, new again,
+    // A again, takeover attempts on B…
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"switch_session\",\"id\":\"3\",\"name\":\"{s}\"}}", .{B}));
+    try std.testing.expect(f.rpc.lock_holder != null);
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"switch_session\",\"id\":\"4\",\"name\":\"{s}\"}}", .{A}));
+    try std.testing.expect(f.rpc.lock != null);
+    cmd(f, "{\"type\":\"new_session\",\"id\":\"5\"}");
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"switch_session\",\"id\":\"6\",\"name\":\"{s}\"}}", .{A}));
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"switch_session\",\"id\":\"7\",\"name\":\"{s}\"}}", .{B}));
+    // Takeover on the locked B: rewrites B's lock with our pid.
+    cmd(f, "{\"type\":\"takeover_session\",\"id\":\"8\"}");
+    try std.testing.expect(f.rpc.lock != null);
+    try std.testing.expect(f.rpc.lock_holder == null);
+    // Back to A, then re-select A while holding it.
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"switch_session\",\"id\":\"9\",\"name\":\"{s}\"}}", .{A}));
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"switch_session\",\"id\":\"10\",\"name\":\"{s}\"}}", .{A}));
+    // Clone / fork path also swaps the store.
+    cmd(f, "{\"type\":\"clone\",\"id\":\"11\"}");
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"switch_session\",\"id\":\"12\",\"name\":\"{s}\"}}", .{B}));
+    // Read-only commands interleaved (the page fires these after every switch).
+    cmd(f, "{\"type\":\"get_state\",\"id\":\"13\"}");
+    cmd(f, "{\"type\":\"list_sessions\",\"id\":\"14\"}");
+    cmd(f, "{\"type\":\"list_projects\",\"id\":\"15\"}");
+    cmd(f, "{\"type\":\"get_commands\",\"id\":\"16\"}");
+    cmd(f, "{\"type\":\"get_messages\",\"id\":\"17\"}");
+}
+
+test "new_session with a cwd, then switch back to the previous session" {
+    const alloc = std.testing.allocator;
+    const f = try initFixture(alloc);
+    defer {
+        f.deinit();
+        alloc.destroy(f);
+    }
+    var buf: [512]u8 = undefined;
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"switch_session\",\"id\":\"1\",\"name\":\"{s}\"}}", .{f.path_a}));
+    _ = f.rpc.acquireInitialLock();
+    // "new chat in <project>" from the sidebar: carries a cwd.
+    const proj = try std.fmt.allocPrint(alloc, "{s}/proj", .{f.rootPath()});
+    defer alloc.free(proj);
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"new_session\",\"id\":\"2\",\"cwd\":\"{s}\"}}", .{proj}));
+    try std.testing.expectEqualStrings(proj, f.session.store.?.cwd);
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"switch_session\",\"id\":\"3\",\"name\":\"{s}\"}}", .{f.path_a}));
+    try std.testing.expect(f.rpc.lock != null);
+}
+
+test "user-reported sequence: switch → locked → takeover → switch → locked → takeover → switch" {
+    const alloc = std.testing.allocator;
+    const f = try initFixture(alloc);
+    defer {
+        f.deinit();
+        alloc.destroy(f);
+    }
+    var buf: [512]u8 = undefined;
+    // Session "你好" (A, free) and the "/var/folders/…" one (B, held by pid 1).
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"switch_session\",\"id\":\"1\",\"name\":\"{s}\"}}", .{f.path_a}));
+    try std.testing.expect(f.rpc.lock != null);
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"switch_session\",\"id\":\"2\",\"name\":\"{s}\"}}", .{f.path_b}));
+    try std.testing.expect(f.rpc.lock == null);
+    try std.testing.expect(f.rpc.lock_holder != null); // "此会话正在其它窗口中使用"
+    // 接管
+    cmd(f, "{\"type\":\"takeover_session\",\"id\":\"3\"}");
+    try std.testing.expect(f.rpc.lock != null);
+    try std.testing.expect(f.rpc.lock_holder == null);
+    // back to 你好 — the user says this ALSO showed "in use"
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"switch_session\",\"id\":\"4\",\"name\":\"{s}\"}}", .{f.path_a}));
+    const a_locked = f.rpc.lock == null and f.rpc.lock_holder != null;
+    // 接管 again
+    cmd(f, "{\"type\":\"takeover_session\",\"id\":\"5\"}");
+    // then click 你好 once more
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"switch_session\",\"id\":\"6\",\"name\":\"{s}\"}}", .{f.path_a}));
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"switch_session\",\"id\":\"7\",\"name\":\"{s}\"}}", .{f.path_b}));
+    cmd(f, "{\"type\":\"takeover_session\",\"id\":\"8\"}");
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"switch_session\",\"id\":\"9\",\"name\":\"{s}\"}}", .{f.path_a}));
+    std.debug.print("\n  A locked after takeover-of-B: {}\n", .{a_locked});
+}
+
+test "ensureSessionLock: holding THIS session's lock is a no-op (no drop/re-acquire)" {
+    const alloc = std.testing.allocator;
+    const f = try initFixture(alloc);
+    defer {
+        f.deinit();
+        alloc.destroy(f);
+    }
+    var buf: [512]u8 = undefined;
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"switch_session\",\"id\":\"1\",\"name\":\"{s}\"}}", .{f.path_a}));
+    const held = f.rpc.lock.?;
+    const gen = held.generation;
+    const st = try std.Io.Dir.cwd().statFile(f.io, held.path, .{});
+    const mtime0: i128 = st.mtime.nanoseconds;
+    // The prompt path's pre-write check, twice. Must keep the SAME Lock node
+    // (the old lock-path-vs-jsonl-path comparison never matched, so every
+    // prompt dropped and re-created the lock file).
+    _ = f.rpc.acquireInitialLock();
+    _ = f.rpc.acquireInitialLock();
+    try std.testing.expect(f.rpc.lock == held);
+    try std.testing.expectEqual(gen, f.rpc.lock.?.generation);
+    const st2 = try std.Io.Dir.cwd().statFile(f.io, held.path, .{});
+    try std.testing.expectEqual(mtime0, st2.mtime.nanoseconds); // file untouched
+    // Re-selecting the session we hold must be writable, never "locked" by us.
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"switch_session\",\"id\":\"2\",\"name\":\"{s}\"}}", .{f.path_a}));
+    try std.testing.expect(f.rpc.lock != null);
+    try std.testing.expect(f.rpc.lock_holder == null);
+}
+
+test "delete_session: removes file + lock sidecar; refuses active / foreign-locked / outside paths" {
+    const alloc = std.testing.allocator;
+    const f = try initFixture(alloc);
+    defer {
+        f.deinit();
+        alloc.destroy(f);
+    }
+    var buf: [512]u8 = undefined;
+    const cwd = std.Io.Dir.cwd();
+    // Boot on A so B is not the active session.
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"switch_session\",\"id\":\"1\",\"name\":\"{s}\"}}", .{f.path_a}));
+    // A third, free session with an export next to it.
+    const path_c = try std.fmt.allocPrint(alloc, "{s}/c.jsonl", .{f.sess_dir});
+    defer alloc.free(path_c);
+    const html_c = try std.fmt.allocPrint(alloc, "{s}.html", .{path_c});
+    defer alloc.free(html_c);
+    try writeSession(f.io, path_c, f.rootPath(), "cccccccc-0000-0000-0000-000000000003");
+    try cwd.writeFile(f.io, .{ .sub_path = html_c, .data = "<html></html>" });
+    const lock_c = try sl.lockPath(alloc, path_c);
+    defer alloc.free(lock_c);
+    // Our OWN stale lock next to C (left by dropLock) must not block the delete.
+    const own_lock = try std.fmt.allocPrint(alloc, "{{\"pid\":{d},\"frontend\":\"gui\",\"host\":\"zpi\",\"acquired_at\":\"x\",\"takeover_generation\":1}}", .{myPid()});
+    defer alloc.free(own_lock);
+    try cwd.writeFile(f.io, .{ .sub_path = lock_c, .data = own_lock });
+
+    // 1. active session → refused, file intact.
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"delete_session\",\"id\":\"2\",\"name\":\"{s}\"}}", .{f.path_a}));
+    try cwd.access(f.io, f.path_a, .{}); // still there
+    // 2. outside the sessions dir → refused.
+    cmd(f, "{\"type\":\"delete_session\",\"id\":\"3\",\"name\":\"/etc/hosts\"}");
+    // 3. B is held by a live foreign pid (fixture: pid 1) → refused "locked".
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"delete_session\",\"id\":\"4\",\"name\":\"{s}\"}}", .{f.path_b}));
+    try cwd.access(f.io, f.path_b, .{}); // still there
+    // 4. C: free → deleted together with its .lock and .html.
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"delete_session\",\"id\":\"5\",\"name\":\"{s}\"}}", .{path_c}));
+    try std.testing.expectError(error.FileNotFound, cwd.access(f.io, path_c, .{}));
+    try std.testing.expectError(error.FileNotFound, cwd.access(f.io, lock_c, .{}));
+    try std.testing.expectError(error.FileNotFound, cwd.access(f.io, html_c, .{}));
+    // 5. already gone → "no such session", no crash.
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"delete_session\",\"id\":\"6\",\"name\":\"{s}\"}}", .{path_c}));
+}

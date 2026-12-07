@@ -15,6 +15,7 @@
 //! get_available_models, set_thinking_level, cycle_thinking_level,
 //! get_available_thinking_levels, set_steering_mode, set_follow_up_mode,
 //! compact, set_auto_compaction, bash, get_session_stats, export_html,
+//! delete_session,
 //! switch_session, clone, get_entries, get_tree, get_last_assistant_text,
 //! set_session_name, get_messages, get_commands.
 //!
@@ -110,6 +111,28 @@ pub const Rpc = struct {
         self.releaseLock();
         if (self.owned_provider) |p| p.deinit();
         self.owned_provider = null;
+        // Jobs still queued at shutdown (the GUI can be stopped with POSTs
+        // in flight) own their strings; free them and the queue itself.
+        for (self.jobs.items) |*job| self.freeJob(job);
+        self.jobs.deinit(self.alloc);
+    }
+
+    fn freeJob(self: *Rpc, job: *const Job) void {
+        self.alloc.free(job.type);
+        if (job.id) |i| self.alloc.free(i);
+        if (job.text) |t| self.alloc.free(t);
+        if (job.name) |n| self.alloc.free(n);
+        if (job.cwd) |c| self.alloc.free(c);
+        if (job.provider) |p| self.alloc.free(p);
+        if (job.mode) |m| self.alloc.free(m);
+        if (job.level) |l| self.alloc.free(l);
+        if (job.images) |imgs| {
+            for (imgs) |img| {
+                self.alloc.free(img.data);
+                self.alloc.free(img.mime);
+            }
+            self.alloc.free(imgs);
+        }
     }
 
     /// Identity written into session lock files (spec §5.3). The GUI sets
@@ -137,12 +160,14 @@ pub const Rpc = struct {
 
     fn releaseLock(self: *Rpc) void {
         if (self.lock) |lk| {
-            lk.release();
+            // deinit() = release() (delete the file, we are the owner) +
+            // free(path). The old code called release() directly and
+            // destroyed the node, leaking the path on every shutdown.
+            lk.deinit();
             self.alloc.destroy(lk);
             self.lock = null;
         }
-        if (self.lock_holder) |h| sl.freeHolder(self.alloc, h);
-        self.lock_holder = null;
+        self.forgetHolder();
     }
 
     /// Drop our lock handle WITHOUT deleting the file. Used when we switch
@@ -549,10 +574,18 @@ pub const Rpc = struct {
         const path = self.currentSessionPath() orelse return .no_lock_dir;
         // Still holding a lock for a DIFFERENT session: drop it first
         // (without deleting that session's lock file).
+        // `Lock.path` is the `<id>.lock` sidecar, not the jsonl — the old
+        // comparison against `path` was never equal, so the "already holding
+        // this one" shortcut never fired and every prompt dropped and
+        // re-acquired the lock (and a re-select of the session we held came
+        // back from acquire() as "locked" by our own left-over file on the
+        // races where dropLock's delete+recreate interleaved).
+        const lock_path = sl.lockPath(self.alloc, path) catch return .no_lock_dir;
+        defer self.alloc.free(lock_path);
         if (self.lock) |lk| {
-            if (!std.mem.eql(u8, lk.path, path)) {
+            if (!std.mem.eql(u8, lk.path, lock_path)) {
                 self.dropLock();
-            } else return .no_lock_dir; // already holding this path
+            } else return .no_lock_dir; // already holding this session's lock
         }
         const res = sl.acquire(self.alloc, self.io, path, self.lock_frontend, "zpi", self.lock_pid);
         switch (res) {
@@ -589,6 +622,7 @@ pub const Rpc = struct {
                     // file. Drop the handle without touching the file.
                     lk.held = false;
                     lk.deinit();
+                    self.alloc.destroy(lk);
                     self.lock = null;
                     self.emitLockState("lost", null);
                     return false;
@@ -843,12 +877,16 @@ pub const Rpc = struct {
         // swallowed into `text` by the generic "name" rule above.
         if (std.mem.eql(u8, type_raw, "switch_session")) {
             job.name = self.strField(v.value, "sessionPath") orelse self.strField(v.value, "name");
+            // `name` was duped into text by the generic rule above; release
+            // that copy instead of dropping it (it leaked ~80 B per switch).
+            if (job.text) |t| self.alloc.free(t);
             job.text = null;
         }
-        // revert_file carries the path in `name` too; don't let it leak into
-        // `text`.
-        if (std.mem.eql(u8, type_raw, "revert_file")) {
+        // revert_file / delete_session carry a path in `name` too; don't let
+        // it leak into `text`.
+        if (std.mem.eql(u8, type_raw, "revert_file") or std.mem.eql(u8, type_raw, "delete_session")) {
             job.name = self.strField(v.value, "name");
+            if (job.text) |t| self.alloc.free(t);
             job.text = null;
         }
         // prompt carries image attachments as [{data, mime}] (base64).
@@ -886,7 +924,7 @@ pub const Rpc = struct {
         get_session_stats, export_html, switch_session, clone, get_entries,
         get_tree, get_last_assistant_text, set_session_name, get_messages,
         list_sessions, list_projects,
-        get_commands, takeover_session, get_changes, revert_file, search_files, unknown,
+        get_commands, takeover_session, delete_session, get_changes, revert_file, search_files, unknown,
     } {
         return if (std.mem.eql(u8, t, "prompt")) .prompt
         else if (std.mem.eql(u8, t, "steer")) .steer
@@ -916,6 +954,7 @@ pub const Rpc = struct {
         else if (std.mem.eql(u8, t, "set_session_name")) .set_session_name
         else if (std.mem.eql(u8, t, "get_messages")) .get_messages
         else if (std.mem.eql(u8, t, "get_commands")) .get_commands
+        else if (std.mem.eql(u8, t, "delete_session")) .delete_session
         else if (std.mem.eql(u8, t, "list_sessions")) .list_sessions
         else if (std.mem.eql(u8, t, "list_projects")) .list_projects
         else if (std.mem.eql(u8, t, "takeover_session")) .takeover_session
@@ -925,29 +964,13 @@ pub const Rpc = struct {
         else .unknown;
     }
 
-    fn execJob(self: *Rpc) void {
+    pub fn execJob(self: *Rpc) void {
         const s = self.session;
         self.job_mutex.lock(self.io) catch return;
         const job = self.jobs.items[0];
         _ = self.jobs.orderedRemove(0);
         self.job_mutex.unlock(self.io);
-        defer {
-            self.alloc.free(job.type);
-            if (job.id) |i| self.alloc.free(i);
-            if (job.text) |t| self.alloc.free(t);
-            if (job.name) |n| self.alloc.free(n);
-            if (job.cwd) |c| self.alloc.free(c);
-            if (job.provider) |p| self.alloc.free(p);
-            if (job.mode) |m| self.alloc.free(m);
-            if (job.level) |l| self.alloc.free(l);
-            if (job.images) |imgs| {
-                for (imgs) |img| {
-                    self.alloc.free(img.data);
-                    self.alloc.free(img.mime);
-                }
-                self.alloc.free(imgs);
-            }
-        }
+        defer self.freeJob(&job);
         switch (cmdEnum(job.type)) {
             .prompt => {
 
@@ -1080,6 +1103,11 @@ pub const Rpc = struct {
             .get_messages => {
 
                 self.cmdGetMessages(&job) catch {};
+
+            },
+            .delete_session => {
+
+                self.cmdDeleteSession(&job) catch {};
 
             },
             .get_commands => {
@@ -1292,6 +1320,8 @@ pub const Rpc = struct {
         if (s.store) |st| {
             try o.appendSlice(",\"sessionFile\":");
             try escape(&o, st.path);
+            try o.appendSlice(",\"cwd\":");
+            try escape(&o, self.sessionCwd());
             try o.appendSlice(",\"sessionId\":");
             try escape(&o, st.id);
             if (st.name) |n| {
@@ -1935,7 +1965,13 @@ pub const Rpc = struct {
                         // parseable. (The old code parsed and then wrote
                         // NOTHING on success — `"arguments":}` broke every
                         // get_messages response that carried a tool call.)
-                        if (std.json.parseFromSlice(std.json.Value, self.alloc, tc.arguments, .{})) |_| {
+                        // Validate only — the Parsed tree must be released
+                        // (the old code discarded it with `|_|`, leaking the
+                        // whole parse per tool-call message on every
+                        // get_messages, i.e. on every session switch).
+                        if (std.json.parseFromSlice(std.json.Value, self.alloc, tc.arguments, .{})) |parsed| {
+                            var p = parsed;
+                            p.deinit();
                             try o.appendSlice(tc.arguments);
                         } else |_| {
                             try escape(&o, tc.arguments);
@@ -1962,6 +1998,75 @@ pub const Rpc = struct {
         }
         try o.appendSlice("]}");
         self.okData(job.id, "get_messages", o.items) catch {};
+    }
+
+    /// Delete a session file (GUI sidebar "删除"). pi has no RPC for this;
+    /// the TUI's /resume picker does it with Ctrl+D. Rules:
+    ///   - `name` = the session path (same field as switch_session)
+    ///   - the CURRENT session cannot be deleted while it is the active one
+    ///     (the store is in use): switch away first. The GUI does that for
+    ///     the user by starting a fresh session when they delete the open one.
+    ///   - a session another live process holds is refused (its .lock names
+    ///     a live pid): deleting under a writer corrupts what it is writing.
+    ///   - the `.lock` sidecar and the `.html` export go with it.
+    fn cmdDeleteSession(self: *Rpc, job: *const Job) !void {
+        const path = job.name orelse {
+            self.fail(job.id, "delete_session", "missing \"name\" (session path)") catch {};
+            return;
+        };
+        // Only files inside the sessions dir, and only .jsonl: never let a
+        // crafted request delete arbitrary files.
+        const abs = if (std.fs.path.isAbsolute(path)) path else blk: {
+            const p2 = std.fs.path.join(self.alloc, &.{ self.cwd_abs, path }) catch {
+                self.fail(job.id, "delete_session", "bad path") catch {};
+                return;
+            };
+            break :blk p2;
+        };
+        defer if (!std.mem.eql(u8, abs, path)) self.alloc.free(@constCast(abs));
+        if (!std.mem.startsWith(u8, abs, self.sessions_dir) or !std.mem.endsWith(u8, abs, ".jsonl")) {
+            self.fail(job.id, "delete_session", "not a session file") catch {};
+            return;
+        }
+        if (self.currentSessionPath()) |cur| {
+            if (std.mem.eql(u8, cur, abs)) {
+                self.fail(job.id, "delete_session", "session is active") catch {};
+                return;
+            }
+        }
+        // Another live writer? (Our own left-over lock file is fine: a
+        // process can't contend with itself, and we are not using it.)
+        const lp = sl.lockPath(self.alloc, abs) catch {
+            self.fail(job.id, "delete_session", "cannot derive lock path") catch {};
+            return;
+        };
+        defer self.alloc.free(lp);
+        if (sl.readHolderPub(self.alloc, self.io, lp)) |h| {
+            defer sl.freeHolder(self.alloc, h);
+            if (h.pid != self.lock_pid and sl.processAlive(h.pid)) {
+                var hbuf: [holder_json_buf_len]u8 = undefined;
+                self.failData(job.id, "delete_session", "locked", writeHolderJson(&hbuf, h)) catch {};
+                return;
+            }
+        } else |_| {}
+        const cwd_dir = std.Io.Dir.cwd();
+        const before = cwd_dir.access(self.io, abs, .{}) catch {
+            self.fail(job.id, "delete_session", "no such session") catch {};
+            return;
+        };
+        _ = before;
+        cwd_dir.deleteFile(self.io, abs) catch {
+            self.fail(job.id, "delete_session", "cannot delete") catch {};
+            return;
+        };
+        cwd_dir.deleteFile(self.io, lp) catch {};
+        // `<id>.jsonl.html` (export_html) — best effort.
+        const html = std.fmt.allocPrint(self.alloc, "{s}.html", .{abs}) catch null;
+        if (html) |h| {
+            defer self.alloc.free(h);
+            cwd_dir.deleteFile(self.io, h) catch {};
+        }
+        self.ok(job.id, "delete_session") catch {};
     }
 
     fn cmdGetCommands(self: *Rpc, job: *const Job) !void {
