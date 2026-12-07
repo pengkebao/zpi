@@ -1968,6 +1968,14 @@ pub fn main(init: std.process.Init) !void {
         break :blk sessions_dir_alloc.?;
     };
 
+    // One-time migration of legacy (lossy '-') session subdirectories to the
+    // lossless percent-encoding. Non-fatal: failures are reported as skipped
+    // dirs and never block startup.
+    const mig = ss.migrateLegacyDirs(alloc, io, sessions_dir) catch .{ .migrated = 0, .skipped = 0 };
+    if (mig.migrated > 0 or mig.skipped > 0) {
+        std.debug.print("zpi: migrated {d} session dir(s) to lossless encoding ({d} skipped)\n", .{ mig.migrated, mig.skipped });
+    }
+
     if (list_sessions) {
         const list = try ss.listForCwd(alloc, io, sessions_dir, cwd_abs);
         defer ss.freeSessionInfos(alloc, list);

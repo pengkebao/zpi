@@ -6,7 +6,7 @@ test "listForCwd: all SessionInfo fields free cleanly (first_message regression)
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     // Absolute fixture dir (listForCwd opens sessions_dir absolutely).
-    const sdir = "/tmp/rpi_ss_list_test/--tmp-fixture--";
+    const sdir = "/tmp/rpi_ss_list_test/--tmp%2Ffixture--";
     std.Io.Dir.cwd().createDirPath(io, sdir) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, "/tmp/rpi_ss_list_test") catch {};
     const body =
@@ -87,7 +87,7 @@ test "lazy persist: empty store never writes a file; first message flushes" {
 test "listForCwd: skill block first message collapses to args / skill name" {
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const sdir = "/tmp/rpi_ss_list_skill/--tmp-fixture-skill--";
+    const sdir = "/tmp/rpi_ss_list_skill/--tmp%2Ffixture-skill--";
     std.Io.Dir.cwd().createDirPath(io, sdir) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, "/tmp/rpi_ss_list_skill") catch {};
 
@@ -123,7 +123,7 @@ test "listForCwd: skill block first message collapses to args / skill name" {
 test "listForCwd: header-only legacy files are invisible" {
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const sdir = "/tmp/rpi_ss_list_test2/--tmp-fixture2--";
+    const sdir = "/tmp/rpi_ss_list_test2/--tmp%2Ffixture2--";
     std.Io.Dir.cwd().createDirPath(io, sdir) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, "/tmp/rpi_ss_list_test2") catch {};
     // Legacy eager-create junk: header only.
