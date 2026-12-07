@@ -3,21 +3,27 @@
    tool calls as single expandable rows. Mono carries the identity. */
 
 :root {
+  /* Base tokens: these are the EXACT names the backend emits in get_state.theme
+     (issue #19) and that Renderer.applyTheme sets as inline custom properties
+     on <html> (issue #20). They must match 1:1 or the UI never re-colors. */
   --bg: #0f1113;
-  --bg-term: #0b0d0e;
-  --bg-raise: #15181a;
-  --bg-hover: #1b1f22;
-  --line: #262b2e;
-  --text: #dee0e1;
-  --muted: #9da5a9;
-  --dim: #7e888e;
+  --text: #dee0e1;        /* theme.text */
+  --muted: #9da5a9;       /* theme.muted */
+  --dim: #7e888e;         /* theme.dim */
   --accent: #a798d7;      /* theme.accent */
-  --accent-dim: #5a4e7a;
   --border: #5fa8cc;      /* theme.border */
-  --user-bg: #213b49;     /* theme.userMessageBg */
-  --ok: #68b78d;          /* theme.success */
-  --err: #ea7f81;         /* theme.error */
-  --warn: #cd9a22;        /* theme.warning */
+  --userMessageBg: #213b49; /* theme.userMessageBg */
+  --success: #68b78d;     /* theme.success */
+  --error: #ea7f81;       /* theme.error */
+  --warning: #cd9a22;     /* theme.warning */
+  /* Derived tokens: not emitted by the backend, so they're computed from the
+     base tokens via color-mix. When a theme overrides a base token, these
+     follow automatically (no second place to update). */
+  --bg-term: color-mix(in srgb, var(--bg) 85%, black);
+  --bg-raise: color-mix(in srgb, var(--bg) 88%, white);
+  --bg-hover: color-mix(in srgb, var(--bg) 80%, white);
+  --line: color-mix(in srgb, var(--border) 35%, var(--bg));
+  --accent-dim: color-mix(in srgb, var(--accent) 50%, var(--bg));
   --mono: "JetBrains Mono", "SF Mono", Menlo, Consolas, "Noto Sans Mono CJK SC", "PingFang SC", "Microsoft YaHei", monospace;
   --sans: -apple-system, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", "Segoe UI", sans-serif;
   --side-w: 260px;
@@ -38,7 +44,7 @@ button, select, textarea, input { font: inherit; color: inherit; }
 
 /* ---- banner (remote + cleartext) ---- */
 .banner {
-  background: #3a2e0a; color: #f3d68a; border-bottom: 1px solid var(--warn);
+  background: #3a2e0a; color: #f3d68a; border-bottom: 1px solid var(--warning);
   padding: 6px 16px; font-size: 13px; text-align: center;
 }
 
@@ -49,7 +55,7 @@ button, select, textarea, input { font: inherit; color: inherit; }
 /* session lock — read-only banner over the transcript (spec §5.3) */
 .lock-banner {
   display: flex; align-items: center; gap: 10px;
-  background: #2a1f0a; color: #f3d68a; border-bottom: 1px solid var(--warn);
+  background: #2a1f0a; color: #f3d68a; border-bottom: 1px solid var(--warning);
   padding: 7px 16px; font-family: var(--mono); font-size: 12.5px;
 }
 .lock-banner .btn { white-space: nowrap; }
@@ -136,8 +142,8 @@ button, select, textarea, input { font: inherit; color: inherit; }
 .proj ~ .sess { padding-left: 22px; }
 .side-foot { padding: 6px 12px; border-top: 1px solid var(--line); font-family: var(--mono); font-size: 11px; }
 .side-foot .ver { color: var(--dim); margin-right: 10px; }
-.conn[data-state="ok"] { color: var(--ok); }
-.conn[data-state="connecting"], .conn[data-state="down"] { color: var(--warn); }
+.conn[data-state="ok"] { color: var(--success); }
+.conn[data-state="connecting"], .conn[data-state="down"] { color: var(--warning); }
 .empty { padding: 16px 12px; color: var(--dim); font-size: 13px; }
 
 /* ---- chat ---- */
@@ -164,7 +170,7 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
 .msg { position: relative; }
 .msg.user {
   /* pi: full-width colour block, blank rows above/below */
-  background: var(--user-bg);
+  background: var(--userMessageBg);
   padding: 10px 24px; margin: 6px 0;
   white-space: pre-wrap; word-break: break-word;
 }
@@ -191,12 +197,12 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
 .msg.system { padding: 4px 24px; color: var(--dim); font-size: 12.5px; font-family: var(--mono); }
 .msg.error { padding: 8px 24px; }
 .msg.error .box {
-  border-left: 3px solid var(--err); background: #2a1719; color: var(--text);
+  border-left: 3px solid var(--error); background: #2a1719; color: var(--text);
   padding: 8px 12px; border-radius: 0 4px 4px 0; max-width: 72ch;
 }
-.msg.error .box .lbl { color: var(--err); font-family: var(--mono); font-size: 12px; margin-right: 8px; }
+.msg.error .box .lbl { color: var(--error); font-family: var(--mono); font-size: 12px; margin-right: 8px; }
 .msg.error .box button { margin-left: 12px; }
-.msg .flag-aborted { color: var(--warn); font-family: var(--mono); font-size: 12px; margin-left: 8px; }
+.msg .flag-aborted { color: var(--warning); font-family: var(--mono); font-size: 12px; margin-left: 8px; }
 .cursor { display: inline-block; width: 0.55em; height: 1.1em; background: var(--accent); vertical-align: -0.15em; animation: blink 1s steps(1) infinite; }
 @keyframes blink { 50% { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .cursor { animation: none; } }
@@ -204,8 +210,8 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
 /* tool call: one row, expandable (pi's tool block) */
 .tool { margin: 2px 24px; max-width: 72ch; font-family: var(--mono); font-size: 12.5px; border-left: 2px solid var(--line); }
 .tool.running { border-left-color: var(--accent); }
-.tool.pending { border-left-color: var(--warn); }
-.tool.failed { border-left-color: var(--err); }
+.tool.pending { border-left-color: var(--warning); }
+.tool.failed { border-left-color: var(--error); }
 .tool-head {
   display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
   background: none; border: 0; padding: 5px 10px; cursor: pointer; color: var(--muted);
@@ -217,9 +223,9 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
 .tool-head .dur { color: var(--dim); font-size: 11px; }
 .tool-head .st { font-size: 11px; }
 .tool.running .st { color: var(--accent); }
-.tool.pending .st { color: var(--warn); }
-.tool.failed .st { color: var(--err); }
-.tool.done .st { color: var(--ok); }
+.tool.pending .st { color: var(--warning); }
+.tool.failed .st { color: var(--error); }
+.tool.done .st { color: var(--success); }
 .spin { display: inline-block; animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
@@ -261,7 +267,7 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
   width: 34px; height: 34px; cursor: pointer; font-size: 15px; display: grid; place-items: center;
 }
 .send:hover { filter: brightness(1.08); }
-.send.stop { background: var(--warn); }
+.send.stop { background: var(--warning); }
 .composer.disabled { opacity: 0.6; }
 .composer.disabled textarea { cursor: not-allowed; }
 
@@ -289,7 +295,7 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
 .btn.ghost:hover { color: var(--text); background: var(--bg-hover); }
 .btn.icon { padding: 2px 8px; font-size: 14px; }
 .btn.primary { background: var(--accent); color: #0f1113; border-color: var(--accent); }
-.btn.danger { color: var(--err); border-color: var(--err); }
+.btn.danger { color: var(--error); border-color: var(--error); }
 
 /* ---- zero-model onboarding ---- */
 .onboard { max-width: 72ch; margin: 10vh auto 0; padding: 0 24px; }
@@ -300,7 +306,7 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
 /* ---- lock / notice strip ---- */
 .strip {
   display: flex; align-items: center; gap: 10px; padding: 6px 16px;
-  background: #2a2416; color: #e6cf8a; border-bottom: 1px solid var(--warn); font-size: 13px;
+  background: #2a2416; color: #e6cf8a; border-bottom: 1px solid var(--warning); font-size: 13px;
 }
 .strip .btn { margin-left: auto; }
 
@@ -310,14 +316,14 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
 .changes-head .t { font-size: 12px; color: var(--dim); letter-spacing: .04em; }
 .changes-head .n { font-size: 11px; color: var(--dim); font-family: var(--mono); }
 .changes-head .revert-all { margin-left: 10px; font-size: 11px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 3px; background: var(--bg-raise); color: var(--muted); cursor: pointer; font-family: var(--sans); }
-.changes-head .revert-all:hover { color: var(--err); border-color: var(--err); }
+.changes-head .revert-all:hover { color: var(--error); border-color: var(--error); }
 .change { border-bottom: 1px solid var(--line); }
 .change-head { display: flex; align-items: center; gap: 8px; padding: 7px 10px; }
 .change-head .path { font-family: var(--mono); font-size: 12px; color: var(--text); flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .change .badge { font-size: 10px; padding: 1px 5px; border-radius: 3px; font-family: var(--mono); letter-spacing: .03em; flex: none; }
 .change .badge.M { background: #241f33; color: var(--accent); }
-.change .badge.A { background: #14251d; color: var(--ok); }
-.change .badge.D { background: #2a1a1b; color: var(--err); }
+.change .badge.A { background: #14251d; color: var(--success); }
+.change .badge.D { background: #2a1a1b; color: var(--error); }
 .change .revert { flex: none; font-size: 11px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 3px; background: var(--bg-raise); color: var(--muted); cursor: pointer; font-family: var(--sans); }
 .change .revert:hover { color: var(--text); border-color: var(--accent-dim); }
 .change .revert:disabled { opacity: .4; cursor: not-allowed; }

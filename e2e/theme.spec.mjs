@@ -127,6 +127,26 @@ async function run() {
     check('--text = #112233', vars.text === '#112233', vars.text);
     // body background should be rgb(245, 245, 245) — computed from --bg.
     check('body background follows --bg', /rgb\(\s*245,\s*245,\s*245\s*\)/.test(vars.bodyBg), vars.bodyBg);
+    // Regression guard (issue #20 bug): the UI must actually re-color, not just
+    // set inline vars on <html>. We probe the REAL CSS classes (not raw var()
+    // refs — those would resolve to the inline var regardless of whether
+    // app.css uses the matching name). Before the fix, app.css used --ok / --err
+    // / --user-bg while the backend set --success / --error / --userMessageBg,
+    // so .msg.user / .conn[data-state=ok] fell back to the :root defaults and
+    // never showed the theme's colors.
+    const probed = await h.page.evaluate(() => {
+      const user = document.createElement('div'); user.className = 'msg user';
+      const conn = document.createElement('span'); conn.className = 'conn'; conn.dataset.state = 'ok';
+      document.body.appendChild(user); document.body.appendChild(conn);
+      const out = { userBg: getComputedStyle(user).backgroundColor,
+                    connColor: getComputedStyle(conn).color };
+      user.remove(); conn.remove();
+      return out;
+    });
+    // .msg.user background = theme userMessageBg #0a0b0c (default is #213b49).
+    check('.msg.user re-colors to theme userMessageBg', /rgb\(\s*10,\s*11,\s*12\s*\)/.test(probed.userBg), probed.userBg);
+    // .conn[data-state=ok] color = theme success #11aa22 (default is #68b78d).
+    check('.conn[ok] re-colors to theme success', /rgb\(\s*17,\s*170,\s*34\s*\)/.test(probed.connColor), probed.connColor);
     check('data-theme=light set', await h.page.evaluate(() => document.documentElement.getAttribute('data-theme') === 'light'));
     // No JS errors while applying the theme.
     check('no console errors (custom)', h.errs.length === 0, h.errs.slice(0, 3).join(' | '));
