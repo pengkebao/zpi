@@ -9695,28 +9695,24 @@ pub const TUI = struct {
     /// skill's SKILL.md body is wrapped in a `<skill>` block and (optionally)
     /// followed by the args as a user request. Returns an owned slice, or null
     /// when the skill is unknown (caller passes the input through unchanged).
+    /// (Shared with Rpc's prompt path — see skills.expandCommand.)
     fn expandSkillCommand(self: *TUI, text: []const u8) ?[]u8 {
-        if (!std.mem.startsWith(u8, text, "/skill:")) return null;
-        const rest = text[7..];
-        const space = std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len;
-        const skill_name = rest[0..space];
-        const args = if (space < rest.len) std.mem.trim(u8, rest[space + 1 ..], " ") else "";
-        var list_result = skills.discover(self.alloc, self.io, self.agent_dir_for_templates(), self.cwd_abs, self.home_dir, self.project_trusted) catch return null;
-        defer list_result.deinit(self.alloc);
-        const list = list_result.skills;
-        for (list) |s| {
-            if (!std.mem.eql(u8, s.name, skill_name)) continue;
-            const body = skills.loadBody(self.alloc, self.io, s.file_path) orelse return null;
-            defer self.alloc.free(body);
-            const block = std.fmt.allocPrint(self.alloc, "<skill name=\"{s}\" location=\"{s}\">\nReferences are relative to {s}.\n\n{s}\n</skill>", .{ s.name, s.file_path, s.base_dir, body }) catch return null;
-            defer self.alloc.free(block);
-            if (args.len > 0) {
-                const final = std.mem.concat(self.alloc, u8, &.{ block, "\n\n", args }) catch return null;
-                return final;
-            }
-            return self.alloc.dupe(u8, block) catch null;
+        const r = skills.expandCommand(
+            self.alloc,
+            self.io,
+            text,
+            self.agent_dir_for_templates(),
+            self.cwd_abs,
+            self.home_dir,
+            self.project_trusted,
+        );
+        switch (r) {
+            .expanded => |e| return e,
+            else => {
+                skills.freeExpand(self.alloc, r);
+                return null;
+            },
         }
-        return null; // unknown skill: pass through
     }
 
     /// Re-discover skills and rebuild the system prompt (pi `/reload`). Reports

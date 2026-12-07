@@ -628,6 +628,8 @@ fn runGui(
     opts: gui_server.Options,
     no_browser: bool,
     init_environ: std.process.Environ,
+    home_dir: ?[]const u8,
+    project_trusted: bool,
 ) void {
     gui_server.build_version = @import("build_info").version;
     gui_server.build_commit = @import("build_info").commit;
@@ -641,6 +643,9 @@ fn runGui(
     // One writer per session (spec §5.3): the GUI takes the session lock on
     // new/switch and re-checks it before every prompt; takeover rewrites it.
     rpc.configureLock(@import("src/core/session_lock.zig").Frontend.gui, @as(i64, platform.pid()));
+    // `/skill:name` on the prompt path discovers skills with the same
+    // trust/home context the TUI uses.
+    rpc.configureSkills(home_dir, project_trusted);
     var server = gui_server.GuiServer.init(alloc, io, opts, rpc);
     // ZPI_GUI_TOKEN pins the token for long-running services (docs/remote.md).
     // Malformed values are ignored with a warning — never a weaker token.
@@ -2161,7 +2166,7 @@ pub fn main(init: std.process.Init) !void {
         // The GUI is non-interactive on this terminal and needs the MCP
         // handshake finished before the first prompt (same as print mode).
         if (mcp_connect) |*mc| mc.finish();
-        runGui(alloc, io, &session, &cfg, sessions_dir, cwd_abs, gui_opts, gui_no_browser, init.minimal.environ);
+        runGui(alloc, io, &session, &cfg, sessions_dir, cwd_abs, gui_opts, gui_no_browser, init.minimal.environ, home_dir, project_trusted);
         return;
     }
     if (print_mode) {

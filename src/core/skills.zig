@@ -308,6 +308,75 @@ pub fn loadBody(alloc: std.mem.Allocator, io: std.Io, file_path: []const u8) ?[]
     return alloc.dupe(u8, fm.body) catch null;
 }
 
+/// Result of expanding a `/skill:name [args]` submission.
+pub const ExpandResult = union(enum) {
+    /// Not a `/skill:` command at all — the caller sends the text as-is.
+    not_a_skill,
+    /// `/skill:` with no name (`/skill:` alone), or the name is unknown.
+    /// `name` is owned.
+    unknown: []u8,
+    /// The expanded prompt: the SKILL.md body in a `<skill>` block,
+    /// followed by the args (if any). Owned.
+    expanded: []u8,
+};
+
+/// Expand a `/skill:name [args]` submission (pi _expandSkillCommand). The
+/// skill's SKILL.md body is wrapped in a `<skill>` block and (optionally)
+/// followed by the args as a user request.
+///
+/// Shared by the TUI's slash-command path and Rpc's `prompt` (the GUI has no
+/// slash layer of its own: the browser posts the raw text, so `/skill:x`
+/// used to reach the model as literal text).
+pub fn expandCommand(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    text: []const u8,
+    agent_dir: []const u8,
+    cwd: []const u8,
+    home_dir: ?[]const u8,
+    include_project: bool,
+) ExpandResult {
+    if (!std.mem.startsWith(u8, text, "/skill:")) return .not_a_skill;
+    const rest = text["/skill:".len..];
+    const space = std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len;
+    const skill_name = std.mem.trim(u8, rest[0..space], " \t");
+    const args = if (space < rest.len) std.mem.trim(u8, rest[space + 1 ..], " \t") else "";
+    if (skill_name.len == 0) {
+        return .{ .unknown = alloc.dupe(u8, "") catch return .not_a_skill };
+    }
+    var list_result = discover(alloc, io, agent_dir, cwd, home_dir, include_project) catch
+        return .{ .unknown = alloc.dupe(u8, skill_name) catch return .not_a_skill };
+    defer list_result.deinit(alloc);
+    for (list_result.skills) |s| {
+        if (!std.mem.eql(u8, s.name, skill_name)) continue;
+        const body = loadBody(alloc, io, s.file_path) orelse
+            return .{ .unknown = alloc.dupe(u8, skill_name) catch return .not_a_skill };
+        defer alloc.free(body);
+        const block = std.fmt.allocPrint(
+            alloc,
+            "<skill name=\"{s}\" location=\"{s}\">\nReferences are relative to {s}.\n\n{s}\n</skill>",
+            .{ s.name, s.file_path, s.base_dir, body },
+        ) catch return .{ .unknown = alloc.dupe(u8, skill_name) catch return .not_a_skill };
+        if (args.len > 0) {
+            defer alloc.free(block);
+            const final = std.mem.concat(alloc, u8, &.{ block, "\n\n", args }) catch
+                return .{ .unknown = alloc.dupe(u8, skill_name) catch return .not_a_skill };
+            return .{ .expanded = final };
+        }
+        return .{ .expanded = block };
+    }
+    return .{ .unknown = alloc.dupe(u8, skill_name) catch return .not_a_skill }; // unknown skill
+}
+
+/// Free an ExpandResult's payload.
+pub fn freeExpand(alloc: std.mem.Allocator, r: ExpandResult) void {
+    switch (r) {
+        .not_a_skill => {},
+        .unknown => |n| alloc.free(n),
+        .expanded => |e| alloc.free(e),
+    }
+}
+
 /// Format the `<available_skills>` block (pi formatSkillsForPrompt). Returns an
 /// owned slice, or null when there are no visible (non-disabled) skills.
 pub fn formatForPrompt(alloc: std.mem.Allocator, skills: []const Skill) !?[]u8 {

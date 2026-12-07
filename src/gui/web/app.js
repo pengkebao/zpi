@@ -224,18 +224,22 @@ function registerSW() {
 }
 
 async function refreshAll() {
-  const [s, sess, projects, models, levels] = await Promise.all([
+  const [s, sess, projects, models, levels, cmds] = await Promise.all([
     rpc('get_state'),
     rpc('list_sessions'),
     rpc('list_projects'),
     rpc('get_available_models'),
     rpc('get_available_thinking_levels'),
+    rpc('get_commands'),
   ]);
   if (s.success) reduce(state, s);
   if (sess.success) reduce(state, sess);
   if (projects.success) reduce(state, projects);
   if (models.success) reduce(state, models);
   if (levels.success) reduce(state, levels);
+  // Slash commands incl. the discovered `/skill:<name>` entries (the "/"
+  // palette). Failure is harmless: the palette just stays empty.
+  if (cmds.success) reduce(state, cmds);
   // All sessions across projects (for restore/lookup); the sidebar itself
   // renders the project tree from state.projects.
   const allSessions = state.projects.length
@@ -385,6 +389,7 @@ input.addEventListener('input', () => {
   // the toolbar, and compact/clear have their own toolbar buttons.)
   const v = input.value;
   if (v.startsWith('@')) showMention(v.slice(1));
+  else if (v.startsWith('/')) showSlash(v.slice(1));
   else hidePalette();
 });
 input.addEventListener('keydown', (e) => {
@@ -421,9 +426,40 @@ function autosize() {
 // ---- @file mention palette (issue #16) ------------------------------------
 
 const palette = document.getElementById('cmd-palette');
-let paletteMode = 'mention'; // only 'mention' remains ('@file')
+let paletteMode = 'mention'; // 'mention' (@file) | 'slash' (/skill:name)
 let mentionFiles = [];       // current @file candidates
 function paletteOpen() { return !palette.hidden; }
+
+// `/skill:<name>` palette: lists the skills the backend discovered
+// (get_commands → state.commands). Picking one fills `/skill:<name> ` so the
+// user can append args; the server expands it on send (Rpc cmdPrompt).
+function showSlash(q) {
+  const ql = q.toLowerCase();
+  const items = state.commands
+    .map((c) => ({ name: c.name, desc: c.desc || '' }))
+    .filter((c) => c.name.startsWith('/skill:') && (!ql || c.name.slice(1).toLowerCase().startsWith(ql) || c.name.toLowerCase().includes(ql)));
+  if (!items.length) { hidePalette(); return; }
+  paletteMode = 'slash';
+  paletteIdx = 0;
+  palette.textContent = '';
+  items.forEach((c, i) => {
+    const d = document.createElement('div');
+    d.className = 'cmd' + (i === 0 ? ' sel' : '');
+    const n = document.createElement('span');
+    n.className = 'n';
+    n.textContent = c.name;
+    d.appendChild(n);
+    if (c.desc) {
+      const ds = document.createElement('span');
+      ds.className = 'd';
+      ds.textContent = c.desc;
+      d.appendChild(ds);
+    }
+    d.addEventListener('mousedown', (e) => { e.preventDefault(); paletteIdx = i; pickPalette(); });
+    palette.appendChild(d);
+  });
+  palette.hidden = false;
+}
 let _mentionSeq = 0;
 function showMention(q) {
   paletteMode = 'mention';
@@ -456,7 +492,7 @@ function pickPalette() {
   const el = palette.children[paletteIdx];
   if (!el) return;
   const n = el.querySelector('.n').textContent;
-  // Only the @file mention palette remains: replace "@query" with "@path ".
+  // Replace the typed "@query" / "/query" with the picked item + a space.
   input.value = n + ' ';
   hidePalette();
   autosize();

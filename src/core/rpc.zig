@@ -34,6 +34,7 @@ const config = @import("config.zig");
 const aiprovider = @import("../ai/provider.zig");
 const shell = @import("../tools/shell.zig");
 const sl = @import("session_lock.zig");
+const skills = @import("skills.zig");
 const ui_theme = @import("../ui/theme.zig");
 
 pub const Rpc = struct {
@@ -58,6 +59,11 @@ pub const Rpc = struct {
     lock_holder: ?sl.Holder = null,
     lock_frontend: sl.Frontend = .gui,
     lock_pid: i64 = 0,
+
+    /// Skill discovery context for `/skill:name` expansion on `prompt`
+    /// (see configureSkills). Borrowed.
+    home_dir: ?[]const u8 = null,
+    project_trusted: bool = true,
 
     out_mutex: std.Io.Mutex = std.Io.Mutex.init,
     jobs: std.ArrayListUnmanaged(Job) = .empty,
@@ -111,6 +117,13 @@ pub const Rpc = struct {
     pub fn configureLock(self: *Rpc, frontend: sl.Frontend, pid: i64) void {
         self.lock_frontend = frontend;
         self.lock_pid = pid;
+    }
+
+    /// Where `/skill:name` expansion (prompt path) discovers skills. Both
+    /// borrowed for the Rpc's lifetime, like cfg/cwd_abs.
+    pub fn configureSkills(self: *Rpc, home_dir: ?[]const u8, project_trusted: bool) void {
+        self.home_dir = home_dir;
+        self.project_trusted = project_trusted;
     }
 
     /// Take the lock for the session that is already active at startup
@@ -1111,9 +1124,33 @@ pub const Rpc = struct {
     }
 
     fn cmdPrompt(self: *Rpc, job: *const Job) !void {
-        const text = job.text orelse {
+        const text_in = job.text orelse {
             self.fail(job.id, "prompt", "missing \"message\"") catch {};
             return;
+        };
+        // `/skill:name [args]` (pi _expandSkillCommand): force-load a skill by
+        // wrapping its SKILL.md body in a <skill> block. The GUI has no slash
+        // layer — the browser posts the raw text — so this is the only place
+        // the web client can invoke a skill. Unknown skill → error, never
+        // send the literal "/skill:..." to the model.
+        var skill_text: ?[]u8 = null;
+        defer if (skill_text) |st| self.alloc.free(st);
+        const text = blk: {
+            const r = skills.expandCommand(self.alloc, self.io, text_in, self.cfg.base_dir, self.session.exec_ctx.cwd, self.home_dir, self.project_trusted);
+            switch (r) {
+                .not_a_skill => break :blk text_in,
+                .expanded => |e| {
+                    skill_text = e;
+                    break :blk e;
+                },
+                .unknown => |name| {
+                    defer self.alloc.free(name);
+                    const em = std.fmt.allocPrint(self.alloc, "unknown skill: {s}", .{name}) catch "unknown skill";
+                    defer self.alloc.free(em);
+                    self.fail(job.id, "prompt", em) catch {};
+                    return;
+                },
+            }
         };
         // One writer per session (spec §5.3): re-check the lock before
         // every write. Lost → read-only; never owned → try to acquire.
@@ -1944,6 +1981,21 @@ pub const Rpc = struct {
             try o.appendSlice("{\"name\":\"/");
             try o.appendSlice(c);
             try o.appendSlice("\"}");
+        }
+        // Discovered skills as `/skill:<name>` (pi lists skills among the
+        // slash commands). The GUI has no slash layer, so this is how the web
+        // client learns which skills exist — `prompt` expands `/skill:name`.
+        var disc = skills.discover(self.alloc, self.io, self.cfg.base_dir, self.cwd_abs, self.home_dir, self.project_trusted) catch null;
+        defer if (disc) |*d| d.deinit(self.alloc);
+        if (disc) |*d| {
+            for (d.skills) |sk| {
+                try o.appendSlice(",{\"name\":");
+                var nb: [80]u8 = undefined;
+                try escape(&o, std.fmt.bufPrint(&nb, "/skill:{s}", .{sk.name}) catch sk.name);
+                try o.appendSlice(",\"desc\":");
+                try escape(&o, sk.description);
+                try o.append('}');
+            }
         }
         try o.appendSlice("]}");
         self.okData(job.id, "get_commands", o.items) catch {};
