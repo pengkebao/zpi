@@ -34,6 +34,7 @@ const config = @import("config.zig");
 const aiprovider = @import("../ai/provider.zig");
 const shell = @import("../tools/shell.zig");
 const sl = @import("session_lock.zig");
+const ui_theme = @import("../ui/theme.zig");
 
 pub const Rpc = struct {
     alloc: std.mem.Allocator,
@@ -1168,6 +1169,56 @@ pub const Rpc = struct {
         self.ok(job.id, "new_session") catch {};
     }
 
+    /// Resolve the active pi theme to the GUI's CSS-colour JSON (owned), or
+    /// null on any failure. The theme NAME is re-read from settings.json on
+    /// every call (not the in-memory cfg snapshot) so a theme change made in
+    /// the TUI — a different process — is picked up on the GUI's next
+    /// get_state. "dark"/"light" are the builtins; anything else is a custom
+    /// file in `<base_dir>/themes/`.
+    fn themeJson(self: *Rpc, alloc: std.mem.Allocator) ?[]u8 {
+        var name_owned: ?[]u8 = null;
+        defer if (name_owned) |n| alloc.free(n);
+        const name: []const u8 = blk: {
+            if (self.settingsThemeName(alloc)) |n| {
+                name_owned = n;
+                break :blk n;
+            }
+            break :blk self.cfg.theme_name orelse "dark";
+        };
+        if (std.mem.eql(u8, name, "dark")) {
+            return ui_theme.builtin_dark.guiJson(alloc) catch null;
+        }
+        if (std.mem.eql(u8, name, "light")) {
+            return ui_theme.builtin_light.guiJson(alloc) catch null;
+        }
+        const themes_dir = std.fmt.allocPrint(alloc, "{s}/themes", .{self.cfg.base_dir}) catch return null;
+        defer alloc.free(themes_dir);
+        const custom = ui_theme.loadCustomTheme(alloc, self.io, themes_dir, name) orelse return null;
+        defer ui_theme.deinit(custom, alloc);
+        return custom.guiJson(alloc) catch null;
+    }
+
+    /// Read the "theme" key of `~/.pi/agent/settings.json` (owned dupe), or
+    /// null when the file/key is absent or unreadable.
+    fn settingsThemeName(self: *Rpc, alloc: std.mem.Allocator) ?[]u8 {
+        const path = std.fmt.allocPrint(alloc, "{s}/settings.json", .{self.cfg.base_dir}) catch return null;
+        defer alloc.free(path);
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, path, alloc, .limited(1 << 20)) catch return null;
+        defer alloc.free(bytes);
+        var tree = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch return null;
+        defer tree.deinit();
+        const obj = switch (tree.value) {
+            .object => |o| o,
+            else => return null,
+        };
+        const v = obj.get("theme") orelse return null;
+        const s = switch (v) {
+            .string => |s| s,
+            else => return null,
+        };
+        return alloc.dupe(u8, s) catch null;
+    }
+
     fn cmdGetState(self: *Rpc, job: *const Job) !void {
         const s = self.session;
         var o = std.array_list.Managed(u8).init(self.alloc);
@@ -1207,9 +1258,20 @@ pub const Rpc = struct {
         const p1 = std.fmt.allocPrint(self.alloc, ",\"messageCount\":{d}", .{s.context.messages.items.len}) catch return;
         defer self.alloc.free(p1);
         try o.appendSlice(p1);
-        const p2 = std.fmt.allocPrint(self.alloc, ",\"pendingMessageCount\":{d}{s}", .{ s.queuedPeekLen() + s.followUpCount(), "}" }) catch return;
+        const p2 = std.fmt.allocPrint(self.alloc, ",\"pendingMessageCount\":{d}", .{s.queuedPeekLen() + s.followUpCount()}) catch return;
         defer self.alloc.free(p2);
         try o.appendSlice(p2);
+        // Theme for the GUI (US-003): the active pi theme, resolved to CSS
+        // colours. Reloaded from disk on every get_state so a theme change in
+        // the TUI (or a new pi config) is picked up on the GUI's next
+        // get_state. Silently omitted on any load failure — the frontend
+        // keeps its built-in dark defaults.
+        if (self.themeJson(self.alloc)) |tj| {
+            defer self.alloc.free(tj);
+            try o.appendSlice(",\"theme\":");
+            try o.appendSlice(tj);
+        }
+        try o.append('}');
         self.okData(job.id, "get_state", o.items) catch {};
     }
 

@@ -98,6 +98,10 @@ pub const Value = union(enum) {
 pub const Theme = struct {
     name: []const u8,
     values: [@typeInfo(Token).@"enum".field_names.len]Value,
+    /// "dark" or "light" — used by the GUI to derive tokens pi does not
+    /// define (e.g. the page background). Defaults to dark so a custom
+    /// theme without the key still gets a sane background.
+    appearance: []const u8 = "dark",
 
     pub fn get(self: *const Theme, t: Token) Value {
         return self.values[@intFromEnum(t)];
@@ -116,6 +120,39 @@ pub const Theme = struct {
     }
 
     pub const RESET = "\x1b[0m";
+
+    /// Serialize the theme for the GUI: `{"name":..., "appearance":...,
+    /// "tokens":{...}}`. Only tokens that resolve to a concrete colour are
+    /// emitted; the rest are omitted so the frontend keeps its CSS defaults.
+    /// `bg` is derived from `appearance` (dark → #0f1113, light → #f5f5f5).
+    pub fn guiJson(self: *const Theme, alloc: std.mem.Allocator) ![]u8 {
+        var o = std.array_list.Managed(u8).init(alloc);
+        errdefer o.deinit();
+        try o.appendSlice("{\"name\":");
+        try jsonEscape(&o, self.name);
+        try o.appendSlice(",\"appearance\":");
+        try o.appendSlice(if (std.mem.eql(u8, self.appearance, "light")) "\"light\"" else "\"dark\"");
+        try o.appendSlice(",\"tokens\":{");
+        var first = true;
+        for (guiTokenKeys) |pair| {
+            const v = self.get(pair.tok);
+            if (!hasCssColor(v)) continue;
+            if (!first) try o.append(',');
+            first = false;
+            try o.appendSlice("\"");
+            try o.appendSlice(pair.key);
+            try o.appendSlice("\":\"");
+            _ = try appendCssColor(&o, v);
+            try o.append('"');
+        }
+        // bg: derived from appearance (pi has no page-background token).
+        if (!first) try o.append(',');
+        const bgc = if (std.mem.eql(u8, self.appearance, "light")) "#f5f5f5" else "#0f1113";
+        try o.appendSlice("\"bg\":\"");
+        try o.appendSlice(bgc);
+        try o.appendSlice("\"}}");
+        return o.toOwnedSlice();
+    }
 };
 
 /// Append a decimal value (0-255) to buf at position `pos`, returning the new
@@ -442,14 +479,106 @@ pub fn fromJson(alloc: std.mem.Allocator, json: std.json.Value) !*Theme {
     }
 
     const owned_name = try alloc.dupe(u8, name);
+    var appearance: []const u8 = "dark";
+    if (obj.get("appearance")) |a| {
+        switch (a) {
+            .string => |s| appearance = s,
+            else => {},
+        }
+    }
+    const owned_appearance = try alloc.dupe(u8, appearance);
     const t = try alloc.create(Theme);
-    t.* = .{ .name = owned_name, .values = values };
+    t.* = .{ .name = owned_name, .values = values, .appearance = owned_appearance };
     return t;
 }
 
 pub fn deinit(self: *Theme, alloc: std.mem.Allocator) void {
     alloc.free(self.name);
+    // Only heap-allocated (fromJson) themes are deinit'd; the builtin consts
+    // are global and never freed. fromJson always dupes `appearance`, so it
+    // is always owned here.
+    alloc.free(self.appearance);
     alloc.destroy(self);
+}
+
+/// The 10 tokens the GUI maps onto CSS variables, in (token, css-key) order.
+/// The GUI derives `bg` from `appearance` (pi has no page-background token),
+/// so it is NOT in this list — see `guiTokens` below.
+const guiTokenKeys = [_]struct { tok: Token, key: []const u8 } {
+    .{ .tok = .accent, .key = "accent" },
+    .{ .tok = .text, .key = "text" },
+    .{ .tok = .userMessageBg, .key = "userMessageBg" },
+    .{ .tok = .border, .key = "border" },
+    .{ .tok = .success, .key = "success" },
+    .{ .tok = .@"error", .key = "error" },
+    .{ .tok = .warning, .key = "warning" },
+    .{ .tok = .muted, .key = "muted" },
+    .{ .tok = .dim, .key = "dim" },
+};
+
+/// The standard 16 ANSI colours, as CSS hex — used when a theme value is
+/// `.indexed` (a 0-255 palette index in the low-16 range).
+const ansi16 = [_][]const u8{
+    "#000000", "#cd3131", "#0dbc79", "#e5e510",
+    "#2472c8", "#bc3fbc", "#11a8cd", "#e5e5e5",
+    "#666666", "#f14c4c", "#23d18b", "#f5f543",
+    "#3b8eea", "#d670d6", "#29b8db", "#ffffff",
+};
+
+/// True when the value resolves to a concrete CSS colour (rgb or a low-16
+/// palette index). `.terminal` and high indices have no CSS equivalent and
+/// are omitted so the GUI keeps its default.
+fn hasCssColor(v: Value) bool {
+    return switch (v) {
+        .rgb => true,
+        .indexed => |i| i < 16,
+        .terminal => false,
+    };
+}
+
+/// Append a colour value to `o` as a CSS string. Call only after
+/// `hasCssColor(v)` is true.
+fn appendCssColor(o: *std.array_list.Managed(u8), v: Value) !bool {
+    return switch (v) {
+        .rgb => |c| {
+            var buf: [8]u8 = undefined;
+            const s = std.fmt.bufPrint(&buf, "#{x:0>2}{x:0>2}{x:0>2}", .{ c.r, c.g, c.b }) catch return false;
+            try o.appendSlice(s);
+            return true;
+        },
+        .indexed => |i| {
+            if (i < 16) {
+                try o.appendSlice(ansi16[i]);
+                return true;
+            }
+            return false;
+        },
+        .terminal => return false,
+    };
+}
+
+/// Minimal JSON string escaper (quotes, backslash, control chars).
+fn jsonEscape(o: *std.array_list.Managed(u8), s: []const u8) !void {
+    try o.append('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try o.appendSlice("\\\""),
+            '\\' => try o.appendSlice("\\\\"),
+            '\n' => try o.appendSlice("\\n"),
+            '\r' => try o.appendSlice("\\r"),
+            '\t' => try o.appendSlice("\\t"),
+            else => {
+                if (c < 0x20) {
+                    var buf: [8]u8 = undefined;
+                    const e = std.fmt.bufPrint(&buf, "\\u{X:0>4}", .{c}) catch break;
+                    try o.appendSlice(e);
+                } else {
+                    try o.append(c);
+                }
+            },
+        }
+    }
+    try o.append('"');
 }
 
 // ---------------------------------------------------------------------------
@@ -517,7 +646,7 @@ fn builtinDark() Theme {
         .{ .rgb = .{ .r = 254, .g = 84, .b = 98 } }, // thinkingMax
         .{ .rgb = .{ .r = 94, .g = 178, .b = 134 } }, // bashMode
     };
-    return .{ .name = "dark", .values = d };
+    return .{ .name = "dark", .values = d, .appearance = "dark" };
 }
 
 fn builtinLight() Theme {
@@ -579,7 +708,7 @@ fn builtinLight() Theme {
         .{ .rgb = .{ .r = 254, .g = 116, .b = 121 } }, // thinkingMax
         .{ .rgb = .{ .r = 64, .g = 151, .b = 108 } }, // bashMode
     };
-    return .{ .name = "light", .values = l };
+    return .{ .name = "light", .values = l, .appearance = "light" };
 }
 
 pub const builtin_dark = builtinDark();
