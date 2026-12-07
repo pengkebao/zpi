@@ -62,6 +62,7 @@ function connect() {
     try { ev = JSON.parse(e.data); } catch { return; }
     const inner = ev.event || ev;
     reduce(state, inner);
+    onEvent(inner); // US-005: notifications on turn-end / approval
     if (inner.type === 'response') resolvePending(inner);
     if (state.needsResync) { state.needsResync = false; resync(); }
     paint();
@@ -76,6 +77,119 @@ async function resync() {
   const r2 = await rpc('get_messages');
   if (r2.success) reduce(state, r2);
   paint();
+}
+
+// ---- US-005: turn / approval notifications ------------------------------
+//
+// A system notification fires when the agent finishes a turn (agent_end) or
+// when a tool is waiting for approval, BUT ONLY while the page is hidden
+// (document.hidden) — that's the whole point (phone locked / tab in the
+// background). While visible, the user already sees it, so nothing fires.
+//
+// Dedup: agent_start resets the "notified this turn" flag; agent_end fires at
+// most once per turn. Approvals fire per pending tool (keyed by callId) and
+// are cleared once that tool is approved/rejected (its callId leaves
+// state.pendingApprovals).
+//
+// Graceful degradation: no Notification API or permission != granted → the
+// approval wait falls back to an in-page yellow banner (reusing the lock
+// banner slot). Environments without the API never throw.
+
+let turnNotified = false;          // one completion notification per turn
+let approvalNotified = new Set();  // callIds already notified (avoid repeats)
+let approvalBannerShown = false;   // in-page fallback banner state
+
+function notifAvailable() {
+  return typeof Notification !== 'undefined' && Notification.permission === 'granted';
+}
+
+// Request permission once, the first time the user sends a message (the
+// browser only allows a permission prompt from a user gesture).
+let permRequested = false;
+export function requestNotifPermission() {
+  if (permRequested) return;
+  permRequested = true;
+  if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+    Notification.requestPermission().catch(() => {}); // silent
+  }
+}
+
+// The last assistant text (for the "回合完成" body), truncated to 80 chars.
+function lastAssistantText() {
+  for (let i = state.messages.length - 1; i >= 0; i--) {
+    const m = state.messages[i];
+    if (m.kind === 'assistant' && m.text) return m.text.slice(0, 80);
+  }
+  return '';
+}
+
+function focusAndScroll() {
+  if (document.hidden) window.focus();
+  const t = document.getElementById('transcript');
+  if (t) t.scrollTop = t.scrollHeight;
+}
+
+function fireNotification(title, body) {
+  if (!notifAvailable()) return false;
+  try {
+    const n = new Notification(title, { body: body || undefined, icon: '/icons/192.png', tag: 'zpi-' + title });
+    n.onclick = () => { focusAndScroll(); n.close(); };
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// In-page fallback for approval waits when system notifications are off.
+function showApprovalFallbackBanner(toolName) {
+  if (approvalBannerShown) return;
+  approvalBannerShown = true;
+  const el = document.getElementById('approval-banner');
+  if (!el) return;
+  el.textContent = 'zpi 等待审批：' + toolName;
+  el.hidden = false;
+}
+function hideApprovalFallbackBanner() {
+  if (!approvalBannerShown) return;
+  approvalBannerShown = false;
+  const el = document.getElementById('approval-banner');
+  if (el) el.hidden = true;
+}
+
+function onEvent(ev) {
+  switch (ev.type) {
+    case 'agent_start':
+      turnNotified = false; // a new turn may notify once on completion
+      return;
+    case 'agent_end': {
+      if (turnNotified) return;
+      if (!document.hidden) return; // visible → user sees it live
+      turnNotified = true;
+      fireNotification('zpi 回合完成', lastAssistantText());
+      return;
+    }
+    case 'approval_required': {
+      const callId = ev.callId;
+      if (approvalNotified.has(callId)) return;
+      if (!document.hidden) return; // visible → user sees the inline prompt
+      approvalNotified.add(callId);
+      const fired = fireNotification('zpi 等待审批：' + (ev.name || '工具'), '');
+      if (!fired) showApprovalFallbackBanner(ev.name || '工具');
+      return;
+    }
+    // A tool was approved/rejected: it leaves state.pendingApprovals. Clear
+    // the dedup set and the fallback banner when no approval is pending.
+    case 'message_end': {
+      if (ev.message?.role === 'toolResult') {
+        const cid = ev.message.toolCallId;
+        if (cid && !state.pendingApprovals[cid]) approvalNotified.delete(cid);
+      }
+      if (Object.keys(state.pendingApprovals).length === 0) hideApprovalFallbackBanner();
+      return;
+    }
+    default:
+      return;
+  }
 }
 
 // ---- boot ---------------------------------------------------------------
@@ -147,6 +261,7 @@ async function send(text) {
   // agent_start already ran must still surface its error. Double-sends are
   // impossible anyway: the composer is disabled while streaming.
   if ((!text.trim() && !state.attachments.length) || state.lock || state.zeroModel) return;
+  requestNotifPermission(); // US-005: first send is a user gesture → ask once
   lastPrompt = text;
   appendUser(state, text);
   // Attach pending images (issue #16): [{data: base64, mime}].
