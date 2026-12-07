@@ -60,7 +60,7 @@
   // reply, status line, footer. Classes match style.css (.u .a .t .o .g .k).
   var COLS = 86;
   var script = [
-    { t: 0,    s: 'zpi  v0.1.1\n', c: 'g' },
+    { t: 0,    s: 'zpi  v0.2.0\n', c: 'g' },
     { t: 0,    s: 'esc interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more\n\n', c: 'k' },
 
     // pi's user block: no border — a blank row, the text rows, a blank
@@ -70,7 +70,7 @@
     { t: 0,    s: '\n\n', c: 'u' },
 
     { t: 900,  s: ' $ find . -name \'*.zig\' -not -path \'./.zig-cache/*\' | wc -l\n', c: 't' },
-    { t: 1200, s: ' 75\n', c: 'o' },
+    { t: 1200, s: ' 90\n', c: 'o' },
     { t: 0,    s: ' Took 0.0s\n\n', c: 'g' },
 
     { t: 700,  s: ' $ ls src\n', c: 't' },
@@ -78,7 +78,7 @@
     { t: 0,    s: ' Took 0.0s\n\n', c: 'g' },
 
     { t: 800,  s: '这个仓库有 ', c: 'a', type: 14 },
-    { t: 0,    s: '75 个 .zig 文件', c: 'g', type: 14 },
+    { t: 0,    s: '90 个 .zig 文件', c: 'g', type: 14 },
     { t: 0,    s: '，是一个纯 Zig 从零实现的终端编程智能体（pi 1.7.0 的行为级重实现）。特点是零第三方依赖、单二进制、跨平台，代码分布在 src（ai / core / tools / ui）、build.zig、main.zig 及大量测试和基准文件中。', c: 'a', type: 10 },
 
     { t: 1400, s: '\n\n── ⠋ Working ──────────────────────────────────────────────\n', c: 'k' },
