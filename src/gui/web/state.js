@@ -31,6 +31,7 @@ export const initialState = () => ({
   terminalOpen: false,
   projects: [],            // [{cwd, name, sessions:[...]}] from list_projects
   openProjects: {},        // cwd -> true when expanded (sidebar tree)
+  theme: null,             // {name, appearance, tokens:{...}} from get_state
 });
 
 // ---- transcript item constructors --------------------------------------
@@ -354,6 +355,7 @@ function applyResponse(state, ev) {
       state.thinking = data.thinkingLevel || 'off';
       state.approvalEnabled = !!data.approvalEnabled;
       state.zeroModel = !data.model;
+      state.theme = data.theme || null; // null → keep built-in CSS defaults
       if (data.sessionId) state.session = { id: data.sessionId, path: data.sessionFile || null, name: data.sessionName || null };
       // Lock state (spec §5.3): the server is authoritative on who writes.
       if (data.lock === 'locked') state.lock = { holder: data.lockHolder || null, state: 'locked' };

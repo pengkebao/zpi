@@ -196,11 +196,20 @@ async function setModel(ref) {
 // ---- paint ---------------------------------------------------------------
 
 let scheduled = false;
+let appliedThemeName = undefined; // last theme actually applied to the DOM
 function paint() {
   if (scheduled) return;
   scheduled = true;
   requestAnimationFrame(() => {
     scheduled = false;
+    // US-003: re-apply the pi theme only when the backend reports a new one
+    // (get_state arrives on boot / reconnect / transition). applyTheme is
+    // idempotent but resets 10 custom properties, so we skip it per-frame.
+    const tname = state.theme ? state.theme.name : null;
+    if (tname !== appliedThemeName) {
+      appliedThemeName = tname;
+      r.applyTheme(state.theme);
+    }
     r.transcript();
     r.chrome();
     r.models(state.models, state.model);

@@ -48,6 +48,26 @@ export class Renderer {
     this.onToggleRight = null;   // () => void — open/close the review pane
   }
 
+  // US-003: apply the pi theme from get_state.theme. The backend serializes
+  // the active theme's 10 tokens to CSS #hex (omitting any it couldn't map,
+  // so we only set what's present and clear the rest to fall back to the
+  // built-in CSS defaults in app.css). `null`/missing theme → clear all.
+  applyTheme(theme) {
+    const root = this.doc.documentElement;
+    const tokens = (theme && theme.tokens) || {};
+    // Always reset to defaults first so a theme that drops a token we set
+    // earlier reverts cleanly (e.g. dark→light, or a sparse custom theme).
+    for (const k of ['accent','text','userMessageBg','border','success','error','warning','muted','dim','bg']) {
+      root.style.removeProperty('--' + k);
+    }
+    for (const [k, v] of Object.entries(tokens)) {
+      if (typeof v === 'string' && v) root.style.setProperty('--' + k, v);
+    }
+    // data-theme drives anything that needs a coarse dark/light switch.
+    if (theme && theme.appearance) root.setAttribute('data-theme', theme.appearance);
+    else root.removeAttribute('data-theme');
+  }
+
   // ---- full pass (cheap: diff by id) ----------------------------------
 
   transcript() {
