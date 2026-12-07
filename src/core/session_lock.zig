@@ -148,6 +148,16 @@ pub fn acquireWithPid(
                     std.Io.Dir.cwd().deleteFile(io, path) catch {};
                     continue;
                 };
+                // Our OWN pid in the file: a handle we dropped earlier (dropLock
+                // keeps the file so a rival's generation can't regress). A
+                // process can't contend with itself, so treat it as stale and
+                // re-create — otherwise re-selecting a session we had open
+                // reported "locked" to the very process holding it.
+                if (h.pid == pid) {
+                    freeHolder(alloc, h);
+                    std.Io.Dir.cwd().deleteFile(io, path) catch {};
+                    continue;
+                }
                 if (processAlive(h.pid)) {
                     // h stays owned by the caller (copy fields, keep strings).
                     return .{ .locked = h };

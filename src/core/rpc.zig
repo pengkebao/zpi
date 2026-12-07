@@ -141,6 +141,10 @@ pub const Rpc = struct {
         if (self.lock) |lk| {
             lk.held = false; // do not delete the file
             lk.deinit();
+            // deinit() only frees the path; the node itself is ours
+            // (releaseLock destroys it, this path used to leak 64 B per
+            // session switch).
+            self.alloc.destroy(lk);
             self.lock = null;
         }
     }
@@ -502,10 +506,11 @@ pub const Rpc = struct {
 
     /// Emit a GUI `lock_state` event (spec §4.2).
     fn emitLockState(self: *Rpc, state: []const u8, holder: ?sl.Holder) void {
+        var hbuf: [holder_json_buf_len]u8 = undefined;
         const line = if (holder) |h| std.fmt.allocPrint(
             self.alloc,
             "{{\"type\":\"lock_state\",\"state\":\"{s}\",\"holder\":{s}}}",
-            .{ state, self.holderJson(h) orelse "{}" },
+            .{ state, writeHolderJson(&hbuf, h) },
         ) catch return else std.fmt.allocPrint(self.alloc, "{{\"type\":\"lock_state\",\"state\":\"{s}\"}}", .{state}) catch return;
         defer self.alloc.free(line);
         self.emit(line);
@@ -515,6 +520,14 @@ pub const Rpc = struct {
     fn rememberHolder(self: *Rpc, h: sl.Holder) void {
         if (self.lock_holder) |old| sl.freeHolder(self.alloc, old);
         self.lock_holder = h;
+    }
+
+    /// Drop the remembered holder (we now own the lock, so there is nobody
+    /// to report). Frees its strings — the three `lock_holder = null` sites
+    /// used to leak them (~50 B per locked→acquired transition).
+    fn forgetHolder(self: *Rpc) void {
+        if (self.lock_holder) |old| sl.freeHolder(self.alloc, old);
+        self.lock_holder = null;
     }
 
     /// Try to hold the lock for the current session. Returns the acquire
@@ -538,7 +551,7 @@ pub const Rpc = struct {
                 };
                 node.* = lkv;
                 self.lock = node;
-                self.lock_holder = null;
+                self.forgetHolder();
                 self.emitLockState("acquired", null);
             },
             .locked => |h| {
@@ -572,10 +585,17 @@ pub const Rpc = struct {
         return true;
     }
 
-    /// Serialize a holder to a JSON object (for error data payloads).
-    fn holderJson(self: *Rpc, h: sl.Holder) ?[]u8 {
-        return std.fmt.allocPrint(self.alloc, "{{\"frontend\":\"{s}\",\"pid\":{d}}}", .{ h.frontend.name(), h.pid }) catch null;
+    /// Serialize a holder to a compact JSON object (for error data
+    /// payloads), written into the caller's buffer. No heap allocation:
+    /// the previous version returned an owned string that every call site
+    /// let leak (~50 B per locked prompt/switch).
+    pub fn writeHolderJson(buf: []u8, h: sl.Holder) []const u8 {
+        return std.fmt.bufPrint(buf, "{{\"frontend\":\"{s}\",\"pid\":{d}}}", .{ h.frontend.name(), h.pid }) catch "{}";
     }
+
+    /// Stack buffer large enough for writeHolderJson (longest frontend name
+    /// + a full-width i64).
+    const holder_json_buf_len = 80;
 
     /// Response with success:false + error + data (used for locked + holder).
     fn failData(self: *Rpc, id: ?[]const u8, command: []const u8, message: []const u8, data: []const u8) !void {
@@ -1101,16 +1121,16 @@ pub const Rpc = struct {
             const res = self.ensureSessionLock();
             if (res == .locked) {
                 const h = self.lock_holder orelse sl.Holder{};
-                const hj = self.holderJson(h) orelse "{}";
-                self.failData(job.id, "prompt", "locked", hj) catch {};
+                var hbuf: [holder_json_buf_len]u8 = undefined;
+                self.failData(job.id, "prompt", "locked", writeHolderJson(&hbuf, h)) catch {};
                 return;
             }
         } else if (self.lock == null and self.currentSessionPath() != null) {
             const res = self.ensureSessionLock();
             if (res == .locked) {
                 const h = self.lock_holder orelse sl.Holder{};
-                const hj = self.holderJson(h) orelse "{}";
-                self.failData(job.id, "prompt", "locked", hj) catch {};
+                var hbuf: [holder_json_buf_len]u8 = undefined;
+                self.failData(job.id, "prompt", "locked", writeHolderJson(&hbuf, h)) catch {};
                 return;
             }
         }
@@ -1248,8 +1268,8 @@ pub const Rpc = struct {
             try o.appendSlice(",\"lock\":\"acquired\"");
         } else if (self.lock_holder) |h| {
             try o.appendSlice(",\"lock\":\"locked\",\"lockHolder\":");
-            const hj = self.holderJson(h) orelse "{}";
-            try o.appendSlice(hj);
+            var hbuf: [holder_json_buf_len]u8 = undefined;
+            try o.appendSlice(writeHolderJson(&hbuf, h));
         } else {
             try o.appendSlice(",\"lock\":\"none\"");
         }
@@ -1551,7 +1571,7 @@ pub const Rpc = struct {
         self.okData(job.id, "export_html", o.items) catch {};
     }
 
-    fn cmdSwitchSession(self: *Rpc, job: *const Job) !void {
+    pub fn cmdSwitchSession(self: *Rpc, job: *const Job) !void {
         const path = job.name orelse {
             self.fail(job.id, "switch_session", "missing \"name\" (session path)") catch {};
             return;
@@ -1562,9 +1582,17 @@ pub const Rpc = struct {
         // adopt the store so the UI shows that session (read-only) and a
         // later takeover targets the right file.
         var locked_holder: ?sl.Holder = null;
+        // acquire() treats our own pid in a left-over lock file as stale
+        // (session_lock.acquireWithPid), so re-selecting a session we had
+        // open is simply re-acquired — no special case here.
         const res = sl.acquire(self.alloc, self.io, path, self.lock_frontend, "zpi", self.lock_pid);
         switch (res) {
             .locked => |h| {
+                // We are LEAVING the previous session regardless of whether
+                // the new one is writable: drop the old lock handle (its
+                // file stays, see dropLock). Previously this happened only
+                // on the acquired path, so a stale handle survived.
+                self.dropLock();
                 locked_holder = h;
             },
             .acquired => |lkv| {
@@ -1592,13 +1620,19 @@ pub const Rpc = struct {
         if (old) |o| o.deinit();
         self.emitHeader(new_st);
         if (locked_holder) |h| {
+            // rememberHolder takes ownership of h's strings (they live in
+            // self.lock_holder until the next rememberHolder / deinit frees
+            // them). Do NOT freeHolder(h) here as well: that was a double
+            // free — the very next switch into a locked session, or Rpc
+            // teardown, re-freed the dangling host/acquired_at and malloc
+            // aborted the whole gui process ("pointer being freed was not
+            // allocated").
             self.rememberHolder(h);
             self.emitLockState("locked", h);
-            const hj = self.holderJson(h) orelse "{}";
-            self.failData(job.id, "switch_session", "locked", hj) catch {};
-            sl.freeHolder(self.alloc, h);
+            var hbuf: [holder_json_buf_len]u8 = undefined;
+            self.failData(job.id, "switch_session", "locked", writeHolderJson(&hbuf, h)) catch {};
         } else {
-            self.lock_holder = null;
+            self.forgetHolder();
             self.emitLockState("acquired", null);
             self.ok(job.id, "switch_session") catch {};
         }
@@ -1628,7 +1662,7 @@ pub const Rpc = struct {
         };
         node.* = lk;
         self.lock = node;
-        self.lock_holder = null;
+        self.forgetHolder();
         self.emitLockState("acquired", null);
         self.ok(job.id, "takeover_session") catch {};
     }

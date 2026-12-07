@@ -33,22 +33,46 @@ test "acquire: fresh → acquired; file has pid/frontend/generation" {
     try std.testing.expect(std.mem.indexOf(u8, body, "\"takeover_generation\":1") != null);
 }
 
-test "acquire: held by a live pid → locked with the holder's identity" {
+test "acquire: held by a live FOREIGN pid → locked with the holder's identity" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
     const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/s.lock", .{tmp.sub_path});
     defer std.testing.allocator.free(path);
 
-    // Our own pid is alive by definition.
-    var first = lock.acquireWithPid(std.testing.allocator, io, path, .tui, "mac", myPid()).acquired;
+    // pid 1 (launchd/init) is always alive and never us — the real "another
+    // process has this session" case. (Our OWN pid is special-cased as a
+    // stale leftover, see the next test.)
+    const foreign: i64 = 1;
+    var first = lock.acquireWithPid(std.testing.allocator, io, path, .tui, "mac", foreign).acquired;
     const second = lock.acquireWithPid(std.testing.allocator, io, path, .gui, "mac", myPid());
     try std.testing.expect(second == .locked);
     const h = second.locked;
-    try std.testing.expectEqual(myPid(), h.pid);
+    try std.testing.expectEqual(foreign, h.pid);
     try std.testing.expectEqual(lock.Frontend.tui, h.frontend);
     lock.freeHolder(std.testing.allocator, h);
     first.deinit();
+}
+
+test "acquire: our OWN pid in the lock file → stale, re-acquired (not locked)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/s.lock", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+
+    // Rpc.dropLock keeps the file (generation protection) after dropping
+    // the handle. Re-selecting that session must re-acquire it: a process
+    // cannot contend with itself. Before the own-pid rule this came back
+    // .locked and the GUI showed the user's own session as read-only.
+    var first = lock.acquireWithPid(std.testing.allocator, io, path, .gui, "zpi", myPid()).acquired;
+    first.held = false; // dropLock semantics: release the handle, keep the file
+    first.deinit();
+    const again = lock.acquireWithPid(std.testing.allocator, io, path, .gui, "zpi", myPid());
+    try std.testing.expect(again == .acquired);
+    var second = again.acquired;
+    defer second.deinit();
+    try std.testing.expectEqual(@as(u64, 1), second.generation);
 }
 
 test "acquire: held by a dead pid → stale lock reclaimed" {
