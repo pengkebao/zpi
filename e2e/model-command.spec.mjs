@@ -130,7 +130,9 @@ async function run() {
   });
   await new Promise((r) => mock.listen(PORT, r));
 
-  const page = await (await browser.newContext()).newPage();
+  const page_ctx = await browser.newContext();
+  await page_ctx.addInitScript(() => { Object.defineProperty(navigator, 'serviceWorker', { value: { register: () => Promise.reject(new Error('sw disabled in e2e')) } }); });
+  const page = await page_ctx.newPage();
   const consoleErrors = [];
   page.on('console', (m) => { if (m.type() === 'error') consoleErrors.push(m.text()); });
   page.on('pageerror', (e) => consoleErrors.push(String(e)));
@@ -220,7 +222,9 @@ async function run() {
     cwd: root, env: { ...process.env, HOME: zhome, ZPI_GUI_TOKEN: TOKEN }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   await new Promise((r) => setTimeout(r, 1500));
-  const page0 = await (await browser.newContext()).newPage();
+  const page0_ctx = await browser.newContext();
+  await page0_ctx.addInitScript(() => { Object.defineProperty(navigator, 'serviceWorker', { value: { register: () => Promise.reject(new Error('sw disabled in e2e')) } }); });
+  const page0 = await page0_ctx.newPage();
   const errs0 = [];
   page0.on('pageerror', (e) => errs0.push(String(e)));
   await page0.goto(`http://127.0.0.1:${Z0}/?token=${TOKEN}`);

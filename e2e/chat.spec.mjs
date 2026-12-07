@@ -150,7 +150,9 @@ async function run() {
   });
   await new Promise((r) => mock.listen(PORT, r));
 
-  const page = await (await browser.newContext()).newPage();
+  const page_ctx = await browser.newContext();
+  await page_ctx.addInitScript(() => { Object.defineProperty(navigator, 'serviceWorker', { value: { register: () => Promise.reject(new Error('sw disabled in e2e')) } }); });
+  const page = await page_ctx.newPage();
   const consoleErrors = [];
   page.on('console', (m) => { if (m.type() === 'error') consoleErrors.push(m.text()); });
   page.on('pageerror', (e) => consoleErrors.push(String(e)));

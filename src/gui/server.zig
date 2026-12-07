@@ -48,6 +48,8 @@ pub const Options = struct {
 const Asset = struct { path: []const u8, mime: []const u8, body: []const u8 };
 const JS = "text/javascript; charset=utf-8";
 const CSS = "text/css; charset=utf-8";
+const PNG = "image/png";
+const MANIFEST = "application/manifest+json";
 const assets = [_]Asset{
     .{ .path = "/", .mime = "text/html; charset=utf-8", .body = @embedFile("web/index.html") },
     .{ .path = "/app.css", .mime = CSS, .body = @embedFile("web/app.css") },
@@ -55,6 +57,12 @@ const assets = [_]Asset{
     .{ .path = "/state.js", .mime = JS, .body = @embedFile("web/state.js") },
     .{ .path = "/render.js", .mime = JS, .body = @embedFile("web/render.js") },
     .{ .path = "/markdown.js", .mime = JS, .body = @embedFile("web/markdown.js") },
+    // PWA (issue #21): manifest + service worker + icons. The SW does ALL
+    // caching (the server still sends no-store on these, matching the rest).
+    .{ .path = "/manifest.webmanifest", .mime = MANIFEST, .body = @embedFile("web/manifest.webmanifest") },
+    .{ .path = "/sw.js", .mime = JS, .body = @embedFile("web/sw.js") },
+    .{ .path = "/icons/192.png", .mime = PNG, .body = @embedFile("web/icons/192.png") },
+    .{ .path = "/icons/512.png", .mime = PNG, .body = @embedFile("web/icons/512.png") },
 };
 
 pub fn assets_count() usize {
@@ -276,9 +284,17 @@ pub const GuiServer = struct {
         const method = req.head.method;
 
         // Auth (spec §7): Host always; Origin in remote mode; token for
-        // everything except /api/health; `?token=` on a GET trades for a cookie.
+        // everything except /api/health and the PWA shell files; `?token=` on
+        // a GET trades for a cookie. /sw.js + /manifest.webmanifest are fetched
+        // by the browser BEFORE the user has the token cookie (SW registration
+        // runs at page load on the unauthenticated redirect), so they must be
+        // token-exempt — they contain no secrets (just an icon cache manifest
+        // and a cache script), matching /api/health's public treatment.
         if (!self.opts.no_auth) {
-            switch (auth.decide(self.auth_cfg, parseAuthRequest(req), !std.mem.eql(u8, target, "/api/health"))) {
+            const needs_auth = !std.mem.eql(u8, target, "/api/health") and
+                !std.mem.eql(u8, target, "/sw.js") and
+                !std.mem.eql(u8, target, "/manifest.webmanifest");
+            switch (auth.decide(self.auth_cfg, parseAuthRequest(req), needs_auth)) {
                 .allow => {},
                 .unauthorized => {
                     try req.respond("{\"error\":\"unauthorized\"}", .{

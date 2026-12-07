@@ -121,7 +121,9 @@ async function run() {
   process.on('SIGTERM', () => { killZpi(); process.exit(143); });
   await new Promise((r) => setTimeout(r, 2000));
 
-  const page = await (await browser.newContext()).newPage();
+  const page_ctx = await browser.newContext();
+  await page_ctx.addInitScript(() => { Object.defineProperty(navigator, 'serviceWorker', { value: { register: () => Promise.reject(new Error('sw disabled in e2e')) } }); });
+  const page = await page_ctx.newPage();
   const errs = [];
   page.on('pageerror', (e) => errs.push(String(e)));
   await page.goto(`http://127.0.0.1:${zpiPort}/?token=${TOKEN}`);

@@ -116,7 +116,9 @@ async function run() {
   zpi.stdout.on('data', (d) => (zpiLog += d));
   await new Promise((r) => setTimeout(r, 2000));
 
-  const page = await (await browser.newContext()).newPage();
+  const page_ctx = await browser.newContext();
+  await page_ctx.addInitScript(() => { Object.defineProperty(navigator, 'serviceWorker', { value: { register: () => Promise.reject(new Error('sw disabled in e2e')) } }); });
+  const page = await page_ctx.newPage();
   const errs = [];
   page.on('pageerror', (e) => errs.push(String(e)));
   await page.goto(`http://127.0.0.1:${PORT}/?token=${TOKEN}`);
@@ -280,7 +282,9 @@ async function run() {
 
   // ---- 7. mobile viewport (390px): chat column + composer not collapsed ----
   console.log('\n[7] mobile viewport (390px)');
-  const mob = await (await browser.newContext({ viewport: { width: 390, height: 844 } })).newPage();
+  const mob_ctx = await browser.newContext(({ viewport: { width: 390, height: 844 } }));
+  await mob_ctx.addInitScript(() => { Object.defineProperty(navigator, 'serviceWorker', { value: { register: () => Promise.reject(new Error('sw disabled in e2e')) } }); });
+  const mob = await mob_ctx.newPage();
   await mob.goto(`http://127.0.0.1:${PORT}/?token=${TOKEN}`);
   await until(mob, () => document.getElementById('conn')?.textContent === '已连接', 8000, 'mobile connected');
   const mw = await mob.evaluate(() => ({

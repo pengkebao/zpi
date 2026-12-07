@@ -94,7 +94,9 @@ async function bootAndPaint(pw, port) {
   zpi.stdout.on('data', (d) => (zpiLog += d));
   process.on('exit', () => { try { zpi.kill('SIGKILL'); } catch {} });
   await new Promise((r) => setTimeout(r, 2000));
-  const page = await (await browser.newContext()).newPage();
+  const page_ctx = await browser.newContext();
+  await page_ctx.addInitScript(() => { Object.defineProperty(navigator, 'serviceWorker', { value: { register: () => Promise.reject(new Error('sw disabled in e2e')) } }); });
+  const page = await page_ctx.newPage();
   const errs = [];
   page.on('pageerror', (e) => errs.push(String(e)));
   page.on('console', (m) => { if (m.type() === 'error') errs.push(m.text()); });

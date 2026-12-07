@@ -73,7 +73,9 @@ async function run() {
   await new Promise((r) => setTimeout(r, 2000));
 
   // A's session path (A owns its lock at startup).
-  const pageA = await (await browser.newContext()).newPage();
+  const pageA_ctx = await browser.newContext();
+  await pageA_ctx.addInitScript(() => { Object.defineProperty(navigator, 'serviceWorker', { value: { register: () => Promise.reject(new Error('sw disabled in e2e')) } }); });
+  const pageA = await pageA_ctx.newPage();
   const errsA = [];
   pageA.on('pageerror', (e) => errsA.push(String(e)));
   await pageA.goto(`http://127.0.0.1:${PORT_A}/?token=${TOKEN}`);
@@ -87,7 +89,9 @@ async function run() {
   await pageA.evaluate(doRpc, { type: 'prompt', params: { message: 'seed' } });
   await new Promise((r) => setTimeout(r, 400));
 
-  const pageB = await (await browser.newContext()).newPage();
+  const pageB_ctx = await browser.newContext();
+  await pageB_ctx.addInitScript(() => { Object.defineProperty(navigator, 'serviceWorker', { value: { register: () => Promise.reject(new Error('sw disabled in e2e')) } }); });
+  const pageB = await pageB_ctx.newPage();
   const errsB = [];
   pageB.on('pageerror', (e) => errsB.push(String(e)));
   await pageB.goto(`http://127.0.0.1:${PORT_B}/?token=${TOKEN}`);

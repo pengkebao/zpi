@@ -90,6 +90,17 @@ async function boot() {
   } catch { /* offline */ }
   paint();
   connect();
+  registerSW();
+}
+
+// PWA (issue #21): register the offline-shell service worker. Only in a
+// secure context (https or localhost) — a plain-HTTP remote host can't run a
+// SW, so we skip silently there. (The e2e specs disable SW via addInitScript
+// so a stale cache never shadows a freshly-built binary.)
+function registerSW() {
+  if (!('serviceWorker' in navigator)) return;
+  if (!window.isSecureContext) return; // plain HTTP remote → no SW
+  navigator.serviceWorker.register('/sw.js').catch(() => {}); // silent
 }
 
 async function refreshAll() {
