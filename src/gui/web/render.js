@@ -279,17 +279,17 @@ export class Renderer {
     let cwdText = location.hostname;
     if (s.session?.path) {
       const enc = s.session.path.replace(/^.*sessions\//, '').split('/')[0]; // "--xxx--"
-      const found = (s.projects || []).find((p) => {
-        let e = p.cwd.replace(/^[\/\\]+/, '');
-        e = e.replace(/[/\\:]/g, '-');
-        return '--' + e + '--' === enc;
-      });
+      // Replicate Store.encodeCwd (lossless percent-encoding): strip
+      // leading / and \, then % → %25, / → %2F, \ → %5C, : → %3A.
+      const encCwd = (cwd) =>
+        cwd.replace(/^[\/\\]+/, '').replace(/%/g, '%25').replace(/\//g, '%2F').replace(/\\/g, '%5C').replace(/:/g, '%3A');
+      const found = (s.projects || []).find((p) => '--' + encCwd(p.cwd) + '--' === enc);
       if (found) cwdText = found.cwd;
       else {
         // Project not in the list yet (fresh session, no file on disk):
-        // decode the encoded dir as a readable approximation.
+        // the encoding is lossless, so decoding it gives the exact cwd.
         const inner = enc.replace(/^-+/, '').replace(/-+$/, '');
-        cwdText = '/' + inner.replace(/-/g, '/');
+        cwdText = '/' + decodeURIComponent(inner);
       }
     }
     this.el.cwd.textContent = cwdText;

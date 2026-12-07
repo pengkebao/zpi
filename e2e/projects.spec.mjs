@@ -40,10 +40,10 @@ function check(name, cond, extra) {
   if (cond) { passed++; console.log(`  ok   ${name}`); }
   else { failed++; console.log(`  FAIL ${name}${extra ? ' — ' + extra : ''}`); }
 }
-async function until(page, fn, ms = 10000, label = 'condition') {
+async function until(page, fn, ms = 10000, label = 'condition', arg) {
   const t0 = Date.now();
   for (;;) {
-    const v = await page.evaluate(fn);
+    const v = arg === undefined ? await page.evaluate(fn) : await page.evaluate(fn, arg);
     if (v) return v;
     if (Date.now() - t0 > ms) throw new Error(`timeout: ${label}`);
     await new Promise((r) => setTimeout(r, 60));
@@ -52,8 +52,15 @@ async function until(page, fn, ms = 10000, label = 'condition') {
 
 // A session file: header line (type=session, with the REAL cwd) + a couple of
 // messages. The sidebar's project grouping reads the cwd from this header.
-// Replicates Store.encodeCwd: strip leading / and \\, then map / \\ : to -.
+// Replicates Store.encodeCwd (lossless percent-encoding): strip leading /
+// and \\, then % → %25, / → %2F, \\ → %5C, : → %3A.
 function encodeCwd(cwd) {
+  let s = cwd;
+  while (s.startsWith('/') || s.startsWith('\\')) s = s.slice(1);
+  return s.replace(/%/g, '%25').replace(/\//g, '%2F').replace(/\\/g, '%5C').replace(/:/g, '%3A');
+}
+// Legacy (pre-0.2.0) encoding: / \ : → '-'.
+function encodeCwdLegacy(cwd) {
   let s = cwd;
   while (s.startsWith('/') || s.startsWith('\\')) s = s.slice(1);
   return s.replace(/[/\\:]/g, '-');
@@ -79,6 +86,18 @@ async function run() {
   mkdirSync(PROJ_B, { recursive: true });
   seedSession(AGENT_DIR, 'aaaa1111', '2026-01-01T10:00:00Z', PROJ_A, 'hello A');
   seedSession(AGENT_DIR, 'bbbb2222', '2026-01-02T11:00:00Z', PROJ_B, 'hello B');
+
+  // Legacy-encoded dir for a third project: pre-0.2.0 sessions must be
+  // migrated to the lossless encoding at startup (rename), then listed.
+  const PROJ_MIG = '/tmp/zpi-proj-mig' + Date.now().toString(36);
+  const legacySub = AGENT_DIR + '/sessions/--' + encodeCwdLegacy(PROJ_MIG) + '--';
+  const newSub = AGENT_DIR + '/sessions/--' + encodeCwd(PROJ_MIG) + '--';
+  mkdirSync(legacySub, { recursive: true });
+  const legacyFile = '2026-01-03T09-00-00-000Z_cccc3333.jsonl';
+  writeFileSync(path.join(legacySub, legacyFile), [
+    JSON.stringify({ type: 'session', version: 3, id: 'cccc3333', timestamp: '2026-01-03T09:00:00Z', cwd: PROJ_MIG }),
+    JSON.stringify({ type: 'message', id: 'm1', parentId: null, timestamp: '2026-01-03T09:00:00Z', message: { role: 'user', content: 'legacy session' } }),
+  ].join('\n') + '\n');
 
   const pw = loadPlaywright();
   const launchOpts = { headless: true };
@@ -123,6 +142,18 @@ async function run() {
   check('projA header carries its cwd', a?.cwd === PROJ_A, JSON.stringify(a));
   check('projB header carries its cwd', b?.cwd === PROJ_B, JSON.stringify(b));
   check('projB count is 1', b?.count === '1', JSON.stringify(b));
+
+  // ---- 1b. legacy dir was migrated at startup ----
+  console.log('\n[1b] legacy-encoded dir migrated to lossless encoding');
+  const migName = path.basename(PROJ_MIG);
+  await until(page, (nm) =>
+    [...document.querySelectorAll('.proj .t')].some((t) => t.textContent === nm), 8000, 'migrated project listed', migName);
+  const mig = (await page.evaluate(() =>
+    [...document.querySelectorAll('.proj')].map((p) => ({ name: p.querySelector('.t').textContent, cwd: p.title })),
+  )).find((p) => p.name === migName);
+  check('migrated project listed with real cwd', mig?.cwd === PROJ_MIG, JSON.stringify(mig));
+  check('legacy dir renamed away', !existsSync(legacySub));
+  check('new-encoding dir exists with the session', existsSync(path.join(newSub, legacyFile)));
 
   // ---- 2. expanding a project reveals its sessions ----
   console.log('\n[2] expanding projB reveals its session');
@@ -218,10 +249,9 @@ async function run() {
   console.log('\n[6] picker create → brand-new project');
   const PROJ_C = '/tmp/zpi-proj-c' + Date.now().toString(36);
   // The new project has no session file on disk yet (lazy persist) so it is
-  // not in state.projects → the cwd line shows the decoded fallback (encoded
-  // dashes → slashes). Accept the real path or the decoded form.
-  // decode(encode(p)): strip leading /, / → -, then - → / (lossy).
-  const cDecoded = '/' + PROJ_C.replace(/^\//, '').replace(/\//g, '-').replace(/-/g, '/');
+  // not in state.projects → the cwd line shows the decoded fallback. The
+  // encoding is now lossless, so decode(encode(p)) === p exactly.
+  const cDecoded = '/' + decodeURIComponent(encodeCwd(PROJ_C));
   await page.click('#new-session');
   await until(page, () => !document.getElementById('new-session-menu').hidden, 3000, 'picker open (2)');
   await page.fill('#nsm-path', PROJ_C);

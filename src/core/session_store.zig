@@ -840,7 +840,13 @@ pub const Store = struct {
         self.alloc.destroy(self);
     }
 
-    /// Encode cwd for the sessions subdir: strip leading '/', replace /\: with '-'.
+    /// Encode cwd for the sessions subdir. Lossless (injective): strip
+    /// leading '/' and '\\', then percent-encode '%' → %25 (first, so the
+    /// escape is unambiguous), '/' → %2F, '\\' → %5C, ':' → %3A; all other
+    /// characters are kept verbatim. Any two distinct absolute paths encode
+    /// to distinct directory names. (Unlike the legacy scheme, '/' is not
+    /// collapsed to '-', so existing directories are migrated once at
+    /// startup — see migrateLegacyDirs.)
     pub fn encodeCwd(alloc: std.mem.Allocator, cwd: []const u8) ![]u8 {
         var out = std.array_list.Managed(u8).init(alloc);
         errdefer out.deinit();
@@ -848,7 +854,10 @@ pub const Store = struct {
         while (s.len > 0 and (s[0] == '/' or s[0] == '\\')) s = s[1..];
         for (s) |c| {
             switch (c) {
-                '/', '\\', ':' => try out.append('-'),
+                '%' => { try out.appendSlice("%25"); },
+                '/' => { try out.appendSlice("%2F"); },
+                '\\' => { try out.appendSlice("%5C"); },
+                ':' => { try out.appendSlice("%3A"); },
                 else => try out.append(c),
             }
         }
@@ -2058,6 +2067,115 @@ pub fn freeProjects(alloc: std.mem.Allocator, list: []Project) void {
         freeSessionInfos(alloc, p.sessions);
     }
     alloc.free(list);
+}
+
+/// One-time migration of legacy (lossy '-') session subdirectories to the
+/// lossless percent-encoding. Called at startup, before any listing.
+///
+/// A directory is a migration candidate when its name (inside the `--`)
+/// contains no '%' (already new encoding) AND contains '-' (old encoding
+/// signature — the legacy scheme collapsed '/' to '-'). Candidate dirs
+/// whose sessions agree on a single header cwd are renamed to the new
+/// encoding; ambiguous dirs (mixed or missing cwds) are left untouched and
+/// reported via `skipped`. Idempotent: new names of paths containing '/'
+/// always contain '%', so a second pass finds nothing.
+///
+/// All failures are non-fatal: a dir that cannot be migrated keeps its old
+/// name and is listed as-is.
+pub fn migrateLegacyDirs(alloc: std.mem.Allocator, io: std.Io, sessions_dir: []const u8) !struct { migrated: u32, skipped: u32 } {
+    var migrated: u32 = 0;
+    var skipped: u32 = 0;
+    var sdir = std.Io.Dir.openDirAbsolute(io, sessions_dir, .{ .iterate = true }) catch return .{ .migrated = migrated, .skipped = skipped };
+    defer sdir.close(io);
+    var it = sdir.iterateAssumeFirstIteration();
+    while (true) {
+        const e = it.next(io) catch break orelse break;
+        if (e.kind != .directory) continue;
+        if (e.name.len < 4 or e.name[0] != '-' or e.name[1] != '-' or !std.mem.endsWith(u8, e.name, "--")) continue;
+        const inner = e.name[2 .. e.name.len - 2];
+        // New encoding always contains '%' when it differs from legacy;
+        // legacy names never contain '%'. Names without '-' are identical
+        // under both schemes — nothing to do.
+        if (std.mem.indexOfScalar(u8, inner, '%') != null) continue;
+        if (std.mem.indexOfScalar(u8, inner, '-') == null) continue;
+        const sub = std.fmt.allocPrint(alloc, "{s}/{s}", .{ sessions_dir, e.name }) catch continue;
+        // Collect the set of distinct header cwds in this dir.
+        var d1: ?[]u8 = null;
+        var ambiguous = false;
+        var sdir2 = std.Io.Dir.openDirAbsolute(io, sub, .{ .iterate = true }) catch {
+            alloc.free(sub);
+            continue;
+        };
+        var it2 = sdir2.iterateAssumeFirstIteration();
+        while (true) {
+            const f = it2.next(io) catch break orelse break;
+            if (f.kind != .file) continue;
+            const fpath = std.fmt.allocPrint(alloc, "{s}/{s}", .{ sub, f.name }) catch break;
+            if (headerCwd(alloc, io, fpath)) |c| {
+                if (d1 == null) {
+                    d1 = c;
+                } else if (!std.mem.eql(u8, d1.?, c)) {
+                    ambiguous = true;
+                    alloc.free(c);
+                } else {
+                    alloc.free(c);
+                }
+            }
+            alloc.free(fpath);
+            if (ambiguous) break;
+        }
+        sdir2.close(io);
+        if (ambiguous or d1 == null) {
+            skipped += 1;
+            if (d1) |c| alloc.free(c);
+            alloc.free(sub);
+            continue;
+        }
+        const enc = Store.encodeCwd(alloc, d1.?) catch {
+            alloc.free(d1.?);
+            alloc.free(sub);
+            continue;
+        };
+        const newname = std.fmt.allocPrint(alloc, "--{s}--", .{enc}) catch {
+            alloc.free(enc);
+            alloc.free(d1.?);
+            alloc.free(sub);
+            continue;
+        };
+        if (std.mem.eql(u8, newname, e.name)) {
+            // Encodings coincide (e.g. a cwd with '-' but no '/'): nothing
+            // to do, and this must not count as a skip on every startup.
+            alloc.free(newname);
+            alloc.free(enc);
+            alloc.free(d1.?);
+            alloc.free(sub);
+            continue;
+        }
+        const dest = std.fmt.allocPrint(alloc, "{s}/{s}", .{ sessions_dir, newname }) catch {
+            alloc.free(newname);
+            alloc.free(enc);
+            alloc.free(d1.?);
+            alloc.free(sub);
+            continue;
+        };
+        if (std.Io.Dir.accessAbsolute(io, dest, .{})) |_| {
+            // Target already exists (shouldn't happen — encodings are
+            // injective and the old name differs): keep the old dir.
+            skipped += 1;
+        } else |_| {
+            if (std.Io.Dir.renameAbsolute(sub, dest, io)) |_| {
+                migrated += 1;
+            } else |_| {
+                skipped += 1;
+            }
+        }
+        alloc.free(dest);
+        alloc.free(newname);
+        alloc.free(enc);
+        alloc.free(d1.?);
+        alloc.free(sub);
+    }
+    return .{ .migrated = migrated, .skipped = skipped };
 }
 
 /// List ALL projects under `sessions_dir` (every `--{enc}--` subdirectory),
