@@ -76,6 +76,12 @@ async function resync() {
   if (r1.success) reduce(state, r1);
   const r2 = await rpc('get_messages');
   if (r2.success) reduce(state, r2);
+  // A notice queued alongside the resync (compaction outcome) survives the
+  // transcript replacement: append it to the freshly loaded history.
+  if (state.pendingNotice) {
+    appendSystem(state, state.pendingNotice);
+    state.pendingNotice = null;
+  }
   paint();
 }
 
@@ -460,9 +466,16 @@ function pickPalette() {
 // ---- toolbar action buttons (replaces the old `/` command palette) --------
 
 document.getElementById('compact').addEventListener('click', async () => {
+  if (state.compacting) return; // already running (button is disabled too)
+  // The response arrives when the summary is done (LLM round-trip). The
+  // compaction_start/end events toggle state.compacting; the reducer writes
+  // the outcome line on the `compact` response.
   const r1 = await rpc('compact');
-  if (!r1.success) appendSystem(state, `压缩上下文：${r1.error || '失败'}`);
-  paint();
+  if (!r1.success && r1.error !== 'locked') {
+    appendSystem(state, `压缩上下文：${r1.error || '失败'}`);
+    state.compacting = false;
+    paint();
+  }
 });
 document.getElementById('clear-view').addEventListener('click', () => {
   state.messages = [];

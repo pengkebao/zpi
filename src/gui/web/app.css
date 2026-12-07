@@ -443,3 +443,15 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
   .msg.user { padding-left: 12px; padding-right: 12px; }
   .composer-wrap { padding-left: 12px; padding-right: 12px; }
 }
+
+/* Compaction in progress (state.compacting): the ≡ button pulses and is
+   disabled — a manual compaction is an LLM round-trip, not instant. */
+.btn.icon.busy {
+  animation: zpi-pulse 1s ease-in-out infinite;
+  opacity: .55;
+  cursor: progress;
+}
+@keyframes zpi-pulse {
+  0%, 100% { opacity: .35; }
+  50% { opacity: .85; }
+}

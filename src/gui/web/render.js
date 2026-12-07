@@ -29,6 +29,7 @@ export class Renderer {
       input: doc.getElementById('input'),
       send: doc.getElementById('send'),
       composer: doc.getElementById('composer'),
+      compact: doc.getElementById('compact'),
       banner: doc.getElementById('banner'),
       lockBanner: doc.getElementById('lock-banner'),
       lockText: doc.getElementById('lock-text'),
@@ -320,10 +321,19 @@ export class Renderer {
     this.el.send.textContent = s.streaming ? '■' : '➤';
     this.el.send.className = s.streaming ? 'send stop' : 'send';
     this.el.send.title = s.streaming ? '停止' : '发送';
+    // Compaction runs an LLM summary round-trip: reflect it on the button
+    // (and block a second click) so the toolbar is never a dead control.
+    if (this.el.compact) {
+      const busy = !!s.compacting;
+      this.el.compact.disabled = busy;
+      this.el.compact.classList.toggle('busy', busy);
+      this.el.compact.title = busy ? '正在压缩上下文…' : '压缩上下文';
+      this.el.compact.setAttribute('aria-busy', busy ? 'true' : 'false');
+    }
     const locked = !!s.lock;
     this.el.composer.classList.toggle('disabled', locked || s.zeroModel);
     this.el.input.disabled = locked || s.zeroModel;
-    this.el.input.placeholder = locked ? '此会话正在其它窗口中使用' : (s.zeroModel ? '还没有配置模型' : '输入消息…  Shift+Enter 换行');
+    this.el.input.placeholder = locked ? '此会话正在其它窗口中使用' : (s.zeroModel ? '还没有配置模型' : '输入消息…  @ 引用文件 · / 调用 skill · Shift+Enter 换行');
     // Session lock banner (spec §5.3): read-only + a takeover button.
     if (locked) {
       const h = s.lock.holder;

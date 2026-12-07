@@ -877,11 +877,34 @@ pub const Session = struct {
         return cut;
     }
 
+    /// Cut point for a MANUAL compaction (pi /compact): ignore
+    /// keep_recent_tokens and summarize everything before the last user
+    /// turn, so the user's explicit request always does something as long
+    /// as there is more than one turn. Returns 0 when there is no earlier
+    /// turn to cut at.
+    fn findCutIndexManual(self: *Session) usize {
+        const msgs = self.context.messages.items;
+        // Index of the last user message.
+        var last_user: ?usize = null;
+        for (msgs, 0..) |m, i| {
+            if (m.role == .user) last_user = i;
+        }
+        const lu = last_user orelse return 0;
+        // The earliest user turn at or after... we want the cut AT the last
+        // user message — but only if something precedes it that is worth
+        // summarizing (an earlier user/assistant turn).
+        var has_earlier = false;
+        for (msgs[0..lu]) |m| {
+            if (m.role == .user or m.role == .assistant) has_earlier = true;
+        }
+        return if (has_earlier) lu else 0;
+    }
+
     /// Run (or force) a compaction. Returns its display data (tokens before
     /// it + the summarization usage), or null when nothing was compacted.
     /// `custom` optionally focuses the summary.
     pub fn runCompaction(self: *Session, custom: ?[]const u8) !?ss.CompactionInfo {
-        return self.runCompactionReasoned(custom, "threshold");
+        return self.runCompactionReasoned(custom, "manual");
     }
 
     pub fn runCompactionReasoned(self: *Session, custom: ?[]const u8, reason: []const u8) !?ss.CompactionInfo {
@@ -903,7 +926,12 @@ pub const Session = struct {
         defer if (previous_summary) |ps| self.alloc.free(ps);
         const boundary: usize = if (previous_summary != null) 1 else 0;
 
-        const cut = self.findCutIndex();
+        // A manual compaction ("manual": the user hit /compact or the GUI
+        // button) ignores keep_recent_tokens — otherwise a short conversation
+        // answered "nothing to compact" to an explicit request. Threshold /
+        // overflow / length triggers keep the token-based cut.
+        const manual = std.mem.eql(u8, reason, "manual");
+        const cut = if (manual) self.findCutIndexManual() else self.findCutIndex();
         if (cut <= boundary) return null; // nothing to summarize
 
         // Map the first kept context message to its store entry id. The

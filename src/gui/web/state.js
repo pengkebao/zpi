@@ -32,6 +32,8 @@ export const initialState = () => ({
   projects: [],            // [{cwd, name, sessions:[...]}] from list_projects
   openProjects: {},        // cwd -> true when expanded (sidebar tree)
   theme: null,             // {name, appearance, tokens:{...}} from get_state
+  compacting: false,       // a compaction is running (summary generation)
+  pendingNotice: null,     // system line to append after the next resync
 });
 
 // ---- transcript item constructors --------------------------------------
@@ -314,6 +316,16 @@ export function reduce(state, ev) {
       appendError(state, ev.error?.message || ev.message || JSON.stringify(ev), null);
       return;
 
+    case 'compaction_start':
+      // Manual or automatic compaction is summarizing (an LLM round-trip,
+      // seconds to tens of seconds): show the busy indicator.
+      state.compacting = true;
+      return;
+
+    case 'compaction_end':
+      state.compacting = false;
+      return;
+
     case 'approval_required':
       setToolPending(state, ev.callId, ev.name, ev.argsJson);
       return;
@@ -363,6 +375,21 @@ function applyResponse(state, ev) {
       return;
     case 'set_approval':
       state.approvalEnabled = !!data?.approvalEnabled;
+      return;
+    case 'compact':
+      state.compacting = false;
+      // data = {tokensBefore} when something was compacted, {} when there was
+      // too little to summarize. Never silent: the user clicked a button.
+      if (data && data.tokensBefore != null) {
+        // The active branch now starts with the summary: reload the transcript
+        // so the view matches what the model will see, THEN show the outcome
+        // (a resync replaces state.messages, so the line is deferred — see
+        // app.js resync()).
+        state.pendingNotice = `已压缩上下文（压缩前约 ${data.tokensBefore} tokens）`;
+        state.needsResync = true;
+      } else {
+        appendSystem(state, '上下文较少，无需压缩');
+      }
       return;
     case 'set_model':
       state.model = ev.modelId || state.model;
