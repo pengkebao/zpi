@@ -2069,6 +2069,89 @@ pub fn freeProjects(alloc: std.mem.Allocator, list: []Project) void {
     alloc.free(list);
 }
 
+/// Outcome of merging one legacy dir into its lossless target.
+pub const MergeResult = struct {
+    moved: u32 = 0,
+    stayed: u32 = 0,
+
+    /// Nothing was left behind in the source dir.
+    pub fn complete(self: MergeResult) bool {
+        return self.stayed == 0;
+    }
+};
+
+/// Move every file from `src_dir` into `dst_dir` (both absolute), never
+/// overwriting: a file whose name already exists in `dst_dir` is kept where
+/// it is (counted as `stayed`). When nothing stayed the (now empty) source
+/// dir is removed. Sub-directories are not touched — session dirs are flat
+/// by construction, so anything else in there is foreign and left alone.
+fn mergeDirInto(alloc: std.mem.Allocator, io: std.Io, src_dir: []const u8, dst_dir: []const u8) MergeResult {
+    var r = MergeResult{};
+    var sdir = std.Io.Dir.openDirAbsolute(io, src_dir, .{ .iterate = true }) catch {
+        r.stayed = 1;
+        return r;
+    };
+    var names = std.array_list.Managed([]u8).init(alloc);
+    defer {
+        for (names.items) |n| alloc.free(n);
+        names.deinit();
+    }
+    {
+        var it = sdir.iterateAssumeFirstIteration();
+        while (true) {
+            const e = it.next(io) catch break orelse break;
+            // Only regular files move; keep the name (snapshot: renaming
+            // while iterating the same dir is undefined on some platforms).
+            if (e.kind != .file) {
+                if (e.kind != .unknown) r.stayed += 1;
+                continue;
+            }
+            const n = alloc.dupe(u8, e.name) catch {
+                r.stayed += 1;
+                continue;
+            };
+            names.append(n) catch {
+                alloc.free(n);
+                r.stayed += 1;
+            };
+        }
+    }
+    sdir.close(io);
+
+    for (names.items) |n| {
+        const target = std.fmt.allocPrint(alloc, "{s}/{s}", .{ dst_dir, n }) catch {
+            r.stayed += 1;
+            continue;
+        };
+        defer alloc.free(target);
+        const exists = if (std.Io.Dir.accessAbsolute(io, target, .{})) |_| true else |_| false;
+        if (exists) {
+            // Same session already lives in the target: never clobber it.
+            r.stayed += 1;
+            continue;
+        }
+        const src_path = std.fmt.allocPrint(alloc, "{s}/{s}", .{ src_dir, n }) catch {
+            r.stayed += 1;
+            continue;
+        };
+        defer alloc.free(src_path);
+        if (std.Io.Dir.renameAbsolute(src_path, target, io)) |_| {
+            r.moved += 1;
+        } else |_| {
+            r.stayed += 1;
+        }
+    }
+
+    // Only prune when nothing was left behind; a dir with foreign entries
+    // or name collisions stays (and is re-reported by the caller).
+    if (r.stayed == 0) {
+        std.Io.Dir.deleteDirAbsolute(io, src_dir) catch {
+            r.stayed += 1;
+        };
+    }
+    return r;
+}
+
 /// One-time migration of legacy (lossy '-') session subdirectories to the
 /// lossless percent-encoding. Called at startup, before any listing.
 ///
@@ -2079,6 +2162,14 @@ pub fn freeProjects(alloc: std.mem.Allocator, list: []Project) void {
 /// encoding; ambiguous dirs (mixed or missing cwds) are left untouched and
 /// reported via `skipped`. Idempotent: new names of paths containing '/'
 /// always contain '%', so a second pass finds nothing.
+///
+/// When the lossless target dir ALREADY exists (the common upgrade path:
+/// a new-encoding binary ran before the migration, or the user bounced
+/// between builds), the legacy dir is MERGED into it file by file instead of
+/// being skipped: every file without a same-named counterpart in the target
+/// is renamed over, a same-named one is left alone (same session — never
+/// clobber), and the legacy dir is removed once it is empty. A non-empty
+/// remainder (name collisions) keeps the dir and counts as skipped.
 ///
 /// All failures are non-fatal: a dir that cannot be migrated keeps its old
 /// name and is listed as-is.
@@ -2159,9 +2250,22 @@ pub fn migrateLegacyDirs(alloc: std.mem.Allocator, io: std.Io, sessions_dir: []c
             continue;
         };
         if (std.Io.Dir.accessAbsolute(io, dest, .{})) |_| {
-            // Target already exists (shouldn't happen — encodings are
-            // injective and the old name differs): keep the old dir.
-            skipped += 1;
+            // Target already exists: both encodings were in use side by side
+            // (observed: a pre-migration binary kept writing to the legacy
+            // dir while a post-migration one wrote to the new dir). Merge
+            // the legacy files into the target; never overwrite.
+            const merged = mergeDirInto(alloc, io, sub, dest);
+            if (merged.complete()) {
+                // Nothing left behind: the legacy dir is gone (or empty).
+                migrated += 1;
+            } else if (merged.moved > 0) {
+                // Partial merge (name collisions stayed): report it so the
+                // standing warning surfaces, but it IS progress.
+                migrated += 1;
+                skipped += 1;
+            } else {
+                skipped += 1;
+            }
         } else |_| {
             if (std.Io.Dir.renameAbsolute(sub, dest, io)) |_| {
                 migrated += 1;

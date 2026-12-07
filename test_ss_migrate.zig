@@ -55,6 +55,10 @@ test "encodeCwd: injective for tricky paths" {
 fn dirExists(io: std.Io, p: []const u8) bool {
     return if (std.Io.Dir.accessAbsolute(io, p, .{})) |_| true else |_| false;
 }
+fn fileExists(io: std.Io, p: []const u8) bool {
+    return dirExists(io, p);
+}
+
 test "migrateLegacyDirs: renames unambiguous legacy dirs, idempotent" {
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -135,6 +139,145 @@ test "migrateLegacyDirs: renames unambiguous legacy dirs, idempotent" {
     const m2 = try ss.migrateLegacyDirs(alloc, io, sdir);
     try std.testing.expectEqual(@as(u32, 0), m2.migrated);
     try std.testing.expectEqual(@as(u32, 2), m2.skipped);
+}
+
+test "migrateLegacyDirs: target dir already exists → merge instead of skip" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [1024]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+    const cwd = std.Io.Dir.cwd();
+    const sdir = try std.fmt.allocPrint(alloc, "{s}/sessions", .{root});
+    defer alloc.free(sdir);
+
+    // The observed failure: a pre-migration binary kept writing to the
+    // legacy dir while a post-migration binary had already created the
+    // lossless one. The legacy dir holds the NEWEST session (+ its lock
+    // files), the lossless dir the OLDER ones.
+    const cwd_abs = try std.fmt.allocPrint(alloc, "{s}/x/y", .{root});
+    defer alloc.free(cwd_abs);
+    const enc = try Store.encodeCwd(alloc, cwd_abs);
+    defer alloc.free(enc);
+    const legacy = try std.fmt.allocPrint(alloc, "{s}/--x-y--", .{sdir});
+    defer alloc.free(legacy);
+    const target = try std.fmt.allocPrint(alloc, "{s}/--{s}--", .{ sdir, enc });
+    defer alloc.free(target);
+    try cwd.createDirPath(io, legacy);
+    try cwd.createDirPath(io, target);
+
+    const hdr = headerFile(cwd_abs);
+    defer alloc.free(hdr);
+    const old_sess = try std.fmt.allocPrint(alloc, "{s}/2026-01-01T00-00-00-000Z_old.jsonl", .{target});
+    defer alloc.free(old_sess);
+    const new_sess = try std.fmt.allocPrint(alloc, "{s}/2026-01-02T00-00-00-000Z_new.jsonl", .{legacy});
+    defer alloc.free(new_sess);
+    const lock = try std.fmt.allocPrint(alloc, "{s}/2026-01-02T00-00-00-000Z_new.lock", .{legacy});
+    defer alloc.free(lock);
+    // Same-named file on BOTH sides: must never be clobbered.
+    const twin_target = try std.fmt.allocPrint(alloc, "{s}/2026-01-01T12-00-00-000Z_twin.jsonl", .{target});
+    defer alloc.free(twin_target);
+    const twin_legacy = try std.fmt.allocPrint(alloc, "{s}/2026-01-01T12-00-00-000Z_twin.jsonl", .{legacy});
+    defer alloc.free(twin_legacy);
+
+    try cwd.writeFile(io, .{ .sub_path = old_sess, .data = hdr });
+    try cwd.writeFile(io, .{ .sub_path = twin_target, .data = "TARGET\n" });
+    try cwd.writeFile(io, .{ .sub_path = new_sess, .data = hdr });
+    try cwd.writeFile(io, .{ .sub_path = lock, .data = "{\"pid\":1}\n" });
+    try cwd.writeFile(io, .{ .sub_path = twin_legacy, .data = "LEGACY\n" });
+
+    const m = try ss.migrateLegacyDirs(alloc, io, sdir);
+    // Partial merge: real progress (moved) AND a standing skip (the twin
+    // collision could not move, so the dir survives to be re-reported).
+    try std.testing.expectEqual(@as(u32, 1), m.migrated);
+    try std.testing.expectEqual(@as(u32, 1), m.skipped);
+
+    // The newest session and its lock file moved into the target dir.
+    const moved_sess = try std.fmt.allocPrint(alloc, "{s}/2026-01-02T00-00-00-000Z_new.jsonl", .{target});
+    defer alloc.free(moved_sess);
+    const moved_lock = try std.fmt.allocPrint(alloc, "{s}/2026-01-02T00-00-00-000Z_new.lock", .{target});
+    defer alloc.free(moved_lock);
+    try std.testing.expect(fileExists(io, moved_sess));
+    try std.testing.expect(fileExists(io, moved_lock));
+    try std.testing.expect(!fileExists(io, new_sess));
+    // The pre-existing target files are untouched.
+    {
+        const d = try cwd.readFileAlloc(io, twin_target, alloc, .unlimited);
+        defer alloc.free(d);
+        try std.testing.expectEqualStrings("TARGET\n", d);
+    }
+    // The colliding legacy twin stayed in the legacy dir, which survives.
+    {
+        const d = try cwd.readFileAlloc(io, twin_legacy, alloc, .unlimited);
+        defer alloc.free(d);
+        try std.testing.expectEqualStrings("LEGACY\n", d);
+    }
+    try std.testing.expect(dirExists(io, legacy));
+
+    // Idempotency: the remainder is a pure collision (nothing more to move)
+    // → no migration progress, reported as skipped on every startup.
+    const m2 = try ss.migrateLegacyDirs(alloc, io, sdir);
+    try std.testing.expectEqual(@as(u32, 0), m2.migrated);
+    try std.testing.expectEqual(@as(u32, 1), m2.skipped);
+    {
+        const d = try cwd.readFileAlloc(io, twin_legacy, alloc, .unlimited);
+        defer alloc.free(d);
+        try std.testing.expectEqualStrings("LEGACY\n", d);
+    }
+    {
+        const d = try cwd.readFileAlloc(io, twin_target, alloc, .unlimited);
+        defer alloc.free(d);
+        try std.testing.expectEqualStrings("TARGET\n", d);
+    }
+}
+
+test "migrateLegacyDirs: target dir exists, no collisions → full merge, legacy dir removed" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [1024]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+    const cwd = std.Io.Dir.cwd();
+    const sdir = try std.fmt.allocPrint(alloc, "{s}/sessions", .{root});
+    defer alloc.free(sdir);
+
+    const cwd_abs = try std.fmt.allocPrint(alloc, "{s}/x/y", .{root});
+    defer alloc.free(cwd_abs);
+    const enc = try Store.encodeCwd(alloc, cwd_abs);
+    defer alloc.free(enc);
+    const legacy = try std.fmt.allocPrint(alloc, "{s}/--x-y--", .{sdir});
+    defer alloc.free(legacy);
+    const target = try std.fmt.allocPrint(alloc, "{s}/--{s}--", .{ sdir, enc });
+    defer alloc.free(target);
+    try cwd.createDirPath(io, legacy);
+    try cwd.createDirPath(io, target);
+    const hdr = headerFile(cwd_abs);
+    defer alloc.free(hdr);
+    const old_sess = try std.fmt.allocPrint(alloc, "{s}/2026-01-01T00-00-00-000Z_old.jsonl", .{target});
+    defer alloc.free(old_sess);
+    const new_sess = try std.fmt.allocPrint(alloc, "{s}/2026-01-02T00-00-00-000Z_new.jsonl", .{legacy});
+    defer alloc.free(new_sess);
+    try cwd.writeFile(io, .{ .sub_path = old_sess, .data = hdr });
+    try cwd.writeFile(io, .{ .sub_path = new_sess, .data = hdr });
+
+    const m = try ss.migrateLegacyDirs(alloc, io, sdir);
+    try std.testing.expectEqual(@as(u32, 1), m.migrated);
+    try std.testing.expectEqual(@as(u32, 0), m.skipped);
+    // Legacy dir is gone, its session lives in the target.
+    try std.testing.expect(!dirExists(io, legacy));
+    const moved = try std.fmt.allocPrint(alloc, "{s}/2026-01-02T00-00-00-000Z_new.jsonl", .{target});
+    defer alloc.free(moved);
+    try std.testing.expect(fileExists(io, moved));
+    try std.testing.expect(fileExists(io, old_sess));
+
+    // Fully idempotent: nothing left to report.
+    const m2 = try ss.migrateLegacyDirs(alloc, io, sdir);
+    try std.testing.expectEqual(@as(u32, 0), m2.migrated);
+    try std.testing.expectEqual(@as(u32, 0), m2.skipped);
 }
 
 test "migrateLegacyDirs: missing sessions dir is a no-op, not an error" {
