@@ -14,9 +14,25 @@
 <body>
 <div id="banner" class="banner" hidden></div>
 
+<!-- Confirm dialog (native <dialog>: focus trap, Esc, backdrop for free).
+     Used by the sidebar "删除会话" action in place of window.confirm(). -->
+<dialog class="modal" id="confirm-dialog" aria-labelledby="confirm-title">
+  <form method="dialog" class="modal-card">
+    <div class="modal-icon" id="confirm-icon" aria-hidden="true"></div>
+    <h2 class="modal-title" id="confirm-title"></h2>
+    <p class="modal-body" id="confirm-body"></p>
+    <div class="modal-meta" id="confirm-meta" hidden></div>
+    <div class="modal-actions">
+      <button type="button" class="btn ghost" id="confirm-cancel" value="cancel">取消</button>
+      <button type="button" class="btn danger" id="confirm-ok" value="ok"></button>
+    </div>
+  </form>
+</dialog>
+
 <div class="shell">
   <!-- ── left: sessions ─────────────────────────────────────────── -->
   <aside class="side left" id="side-left">
+    <div class="resize-handle left" id="resize-left" title="拖动调整宽度"></div>
     <header class="side-head">
       <span class="brand"><span class="brand-logo" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16"><rect x="1" y="1" width="22" height="22" rx="6" style="fill: var(--accent)"/><path d="M7 8h10l-6.5 7.5H17V18H7l6.5-7.5H7z" fill="#0f1113"/></svg></span>zpi</span>
       <button class="btn ghost" id="new-session" title="新会话">＋ 新会话</button>
@@ -70,7 +86,7 @@
         <select id="thinking" class="select" title="思考等级"></select>
         <span class="spacer"></span>
         <button class="btn ghost icon" id="compact" title="压缩上下文" aria-label="压缩上下文">≡</button>
-        <button class="btn ghost icon" id="clear-view" title="清空显示" aria-label="清空显示">✕</button>
+        <button class="btn ghost" id="new-chat" title="新建对话（当前项目，⌘⇧O）">＋ 对话</button>
         <label class="switch" title="工具执行前需要确认">
           <input type="checkbox" id="approval"> <span>审批</span>
         </label>
@@ -97,6 +113,7 @@
 
   <!-- ── right: review (issue #15) ─────────────────────────────── -->
   <aside class="side right" id="side-right" hidden>
+    <div class="resize-handle right" id="resize-right" title="拖动调整宽度"></div>
     <header class="side-head"><span>变更审查</span></header>
     <div class="changes" id="changes"></div>
   </aside>

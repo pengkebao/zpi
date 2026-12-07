@@ -47,6 +47,7 @@ export class Renderer {
     this.onRevert = null;        // (path) => void — review-pane revert
     this.onRevertAll = null;     // () => void — review-pane revert-all (confirm)
     this.onToggleRight = null;   // () => void — open/close the review pane
+    this.onDeleteSession = null; // (session) => void — sidebar "删除"
   }
 
   // US-003: apply the pi theme from get_state.theme. The backend serializes
@@ -425,15 +426,41 @@ export class Renderer {
     nav.dataset.key = key;
     nav.textContent = '';
 
+    // One sidebar row. A <div> wrapper: the row body (select) and the
+    // hover-revealed "删除" are two separate buttons (a <button> cannot nest
+    // another <button>).
     const sessionBtn = (x) => {
-      const b = this.doc.createElement('button');
-      b.className = 'sess' + (x.id === s.session?.id ? ' active' : '');
+      const d = this.doc;
+      const row = d.createElement('div');
+      row.className = 'sess' + (x.id === s.session?.id ? ' active' : '');
       const title = x.name || x.firstMessage || x.id.slice(0, 8);
+      const b = d.createElement('button');
+      b.type = 'button';
+      b.className = 'sess-main';
+      b.title = title;
       b.innerHTML = `<span class="t"></span><span class="m"></span>`;
       b.querySelector('.t').textContent = title;
       b.querySelector('.m').textContent = `${x.messageCount} 条 · ${x.timestamp?.slice(5, 16).replace('T', ' ')}`;
       b.addEventListener('click', () => this.onSelectSession && this.onSelectSession(x));
-      return b;
+      row.appendChild(b);
+      // A click anywhere else on the row (padding, a programmatic row.click())
+      // selects too — the row used to BE the button, keep that contract.
+      const del = d.createElement('button');
+      del.type = 'button';
+      del.className = 'sess-del';
+      del.title = '删除此会话';
+      del.setAttribute('aria-label', '删除会话 ' + title);
+      del.textContent = '×';
+      del.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.onDeleteSession && this.onDeleteSession(x);
+      });
+      row.appendChild(del);
+      row.addEventListener('click', (e) => {
+        if (e.target.closest('button')) return; // main / delete handle themselves
+        this.onSelectSession && this.onSelectSession(x);
+      });
+      return row;
     };
 
     if (!projects) {

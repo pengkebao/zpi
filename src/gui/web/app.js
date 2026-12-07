@@ -513,14 +513,155 @@ document.getElementById('compact').addEventListener('click', async () => {
     paint();
   }
 });
-document.getElementById('clear-view').addEventListener('click', () => {
-  state.messages = [];
-  paint();
+// "＋ 对话": start a fresh session in the CURRENT session's project (not the
+// process cwd — after a cross-project switch the new chat must land in the
+// project the user is looking at). Replaces the old "清空显示" button, which
+// only blanked the right pane while the model still held the whole history
+// and the session stayed in the sidebar — everyone read ✕ as "delete/clear
+// this session" and clicked on confused.
+function newChatHere() {
+  // Prefer the project entry the sidebar already has for this session: its
+  // cwd is the exact string list_projects reported, so the new session lands
+  // in the SAME project bucket (a header cwd that merely points at the same
+  // directory via another spelling — a symlink, a trailing slash — would
+  // show up as a duplicate project).
+  const proj = (state.projects || []).find((p) => p.sessions?.some((x) => x.id === state.session?.id));
+  const cwd = proj?.cwd || state.session?.cwd;
+  // A draft typed for the old conversation must not survive into the new one.
+  input.value = '';
+  autosize();
+  hidePalette();
+  newSession(cwd || undefined);
+}
+document.getElementById('new-chat').addEventListener('click', newChatHere);
+window.addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'o') { e.preventDefault(); newChatHere(); }
 });
+
+// ---- resizable sidebars -----------------------------------------------------
+// The grid reads --side-w / --right-w on :root. Drag the edge handle to
+// change them; persist so the layout sticks across reloads. Clamp so the
+// chat column can't be squeezed to nothing (the ≤900px bug we had once).
+(function setupResize() {
+  const root = document.documentElement;
+  const MIN = 160, MAX = () => Math.max(MIN, Math.floor(window.innerWidth * 0.5));
+  const clamp = (v) => Math.min(Math.max(v, MIN), MAX());
+  const apply = (key, cssVar, v) => { root.style.setProperty(cssVar, v + 'px'); localStorage.setItem(key, String(v)); };
+  const saved = localStorage.getItem('zpi.sideW'); if (saved) root.style.setProperty('--side-w', clamp(+saved) + 'px');
+  const savedR = localStorage.getItem('zpi.rightW'); if (savedR) root.style.setProperty('--right-w', clamp(+savedR) + 'px');
+  window.addEventListener('resize', () => { // the window may have shrunk
+    const a = root.style.getPropertyValue('--side-w'); if (a) root.style.setProperty('--side-w', clamp(parseInt(a, 10) || MIN) + 'px');
+    const b = root.style.getPropertyValue('--right-w'); if (b) root.style.setProperty('--right-w', clamp(parseInt(b, 10) || MIN) + 'px');
+  });
+  const bind = (id, cssVar, key, fromRight) => {
+    const h = document.getElementById(id);
+    if (!h) return;
+    h.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      h.setPointerCapture(e.pointerId);
+      h.classList.add('dragging');
+      document.body.classList.add('resizing');
+      const move = (ev) => {
+        const v = fromRight ? window.innerWidth - ev.clientX : ev.clientX;
+        apply(key, cssVar, clamp(v));
+      };
+      const up = () => {
+        h.classList.remove('dragging');
+        document.body.classList.remove('resizing');
+        h.removeEventListener('pointermove', move);
+        h.removeEventListener('pointerup', up);
+        h.removeEventListener('pointercancel', up);
+      };
+      h.addEventListener('pointermove', move);
+      h.addEventListener('pointerup', up);
+      h.addEventListener('pointercancel', up);
+    });
+  };
+  bind('resize-left', '--side-w', 'zpi.sideW', false);
+  bind('resize-right', '--right-w', 'zpi.rightW', true);
+})();
 
 // ---- chrome wiring ---------------------------------------------------------
 
 r.onSelectSession = (x) => selectSession(x);
+// Styled confirm() built on <dialog #confirm-dialog>. Resolves true when the
+// user confirmed. `opts`: { title, message (may contain <b>…</b>), okText,
+// danger, icon (a glyph for the chip), meta ([{k,v}] rows shown under the
+// message, e.g. the file path being removed) }.
+function escapeHtml(s) { return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+function confirmDialog(opts) {
+  const dlg = document.getElementById('confirm-dialog');
+  const icon = document.getElementById('confirm-icon');
+  const title = document.getElementById('confirm-title');
+  const body = document.getElementById('confirm-body');
+  const meta = document.getElementById('confirm-meta');
+  const ok = document.getElementById('confirm-ok');
+  const cancel = document.getElementById('confirm-cancel');
+  dlg.classList.toggle('danger', !!opts.danger);
+  icon.textContent = opts.icon || (opts.danger ? '!' : '?');
+  title.textContent = opts.title || '确认';
+  body.innerHTML = opts.message || '';
+  ok.textContent = opts.okText || '确定';
+  ok.classList.toggle('solid', !!opts.danger);
+  if (opts.meta?.length) {
+    meta.hidden = false;
+    meta.textContent = '';
+    for (const row of opts.meta) {
+      const d = document.createElement('div');
+      const k = document.createElement('span'); k.className = 'k'; k.textContent = row.k + '  ';
+      const v = document.createElement('span'); v.className = 'v'; v.textContent = row.v;
+      d.appendChild(k); d.appendChild(v); meta.appendChild(d);
+    }
+  } else meta.hidden = true;
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (val) => { if (done) return; done = true; dlg.close(); resolve(val); };
+    ok.onclick = () => finish(true);
+    cancel.onclick = () => finish(false);
+    dlg.oncancel = (e) => { e.preventDefault(); finish(false); };   // Esc
+    dlg.onclick = (e) => { if (e.target === dlg) finish(false); };  // backdrop
+    dlg.showModal();
+    ok.focus();
+  });
+}
+
+// Sidebar "×": delete a session. The server refuses the ACTIVE session and
+// one another live process holds; both come back as errors. Deleting the
+// session that is open would leave the page on a dead store, so we start a
+// fresh chat in the same project first and delete afterwards.
+r.onDeleteSession = async (x) => {
+  const title = (x.name || x.firstMessage || x.firstMessage || x.id.slice(0, 8)).slice(0, 60);
+  const when = x.timestamp ? x.timestamp.slice(0, 16).replace('T', ' ') : '';
+  const okGo = await confirmDialog({
+    title: '删除这个会话？',
+    message: `会话 <b>${escapeHtml(title)}</b> 将被永久删除，对话记录无法恢复。`,
+    okText: '删除',
+    danger: true,
+    icon: '×',
+    meta: [
+      { k: '消息', v: `${x.messageCount ?? 0} 条` },
+      ...(when ? [{ k: '时间', v: when }] : []),
+      ...(x.path ? [{ k: '文件', v: x.path.split('/').pop() }] : []),
+    ],
+  });
+  if (!okGo) return;
+  const isActive = state.session?.id === x.id;
+  if (isActive) await newChatHere();
+  const r1 = await rpc('delete_session', { name: x.path });
+  if (!r1.success) {
+    appendSystem(state, r1.error === 'locked' ? '无法删除：此会话正在其它窗口中使用' : `删除失败：${r1.error || ''}`);
+    paint();
+    return;
+  }
+  // Drop it from the local view immediately (list_* refresh follows).
+  for (const p of state.projects || []) p.sessions = p.sessions.filter((y) => y.id !== x.id);
+  state.sessions = (state.sessions || []).filter((y) => y.id !== x.id);
+  const [r2, r3] = await Promise.all([rpc('list_sessions'), rpc('list_projects')]);
+  if (r2.success) reduce(state, r2);
+  if (r3.success) reduce(state, r3);
+  appendSystem(state, `已删除会话「${title}」`);
+  paint();
+};
 r.onToggleProject = (cwd) => {
   if (state.openProjects[cwd]) delete state.openProjects[cwd];
   else state.openProjects[cwd] = true;

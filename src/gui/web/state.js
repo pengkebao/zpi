@@ -368,7 +368,7 @@ function applyResponse(state, ev) {
       state.approvalEnabled = !!data.approvalEnabled;
       state.zeroModel = !data.model;
       state.theme = data.theme || null; // null → keep built-in CSS defaults
-      if (data.sessionId) state.session = { id: data.sessionId, path: data.sessionFile || null, name: data.sessionName || null };
+      if (data.sessionId) state.session = { id: data.sessionId, path: data.sessionFile || null, name: data.sessionName || null, cwd: data.cwd || null };
       // Lock state (spec §5.3): the server is authoritative on who writes.
       if (data.lock === 'locked') state.lock = { holder: data.lockHolder || null, state: 'locked' };
       else if (data.lock === 'acquired') state.lock = null;

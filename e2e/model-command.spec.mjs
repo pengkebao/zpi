@@ -173,23 +173,29 @@ async function run() {
   check('reasoning model: full ladder, enabled', think2.n > 1 && !think2.disabled && think2.first === 'off', JSON.stringify(think2));
 
   // ---- toolbar action buttons (replaced the / command palette) ----
-  console.log('\n[4] toolbar action buttons (compact + clear-view)');
-  // Both buttons exist and are visible in the composer toolbar.
+  console.log('\n[4] toolbar action buttons (compact + ＋ 对话)');
+  // The composer toolbar: compact, and "＋ 对话" (which replaced the old
+  // "清空显示" ✕ — it only blanked the pane while the session stayed).
   const btns = await page.evaluate(() => ({
     compact: !!document.getElementById('compact'),
-    clear: !!document.getElementById('clear-view'),
+    newChat: !!document.getElementById('new-chat'),
+    oldClear: !!document.getElementById('clear-view'),
   }));
-  check('compact + clear-view buttons present', btns.compact && btns.clear, JSON.stringify(btns));
+  check('compact + new-chat buttons present (old clear-view gone)', btns.compact && btns.newChat && !btns.oldClear, JSON.stringify(btns));
 
-  // Type a message and send it (the mock accepts prompt); the user bubble
-  // appears in the transcript. Then clear-view wipes it.
+  // A draft typed for the current conversation must not leak into the new one,
+  // and the click must start a fresh session (new_session RPC, no cwd = the
+  // process cwd / current project).
   await page.click('#input');
-  await page.keyboard.type('hi');
-  await page.click('#send');
-  await until(page, () => document.querySelectorAll('.msg').length >= 1, 3000, 'message rendered');
-  await page.click('#clear-view');
-  await until(page, () => document.querySelectorAll('.msg').length === 0, 3000, 'transcript cleared');
-  check('clear-view empties the transcript', true);
+  await page.keyboard.type('draft for the old chat');
+  const nNew = rpcPosts.filter((p) => p.type === 'new_session').length;
+  await page.click('#new-chat');
+  await until(page, () => document.getElementById('welcome') && !document.getElementById('welcome').hidden, 3000, 'welcome (fresh chat)');
+  await until(() => {}, 1, 'x').catch(() => {});
+  const posts = rpcPosts.filter((p) => p.type === 'new_session').length;
+  check('＋ 对话 sends new_session', posts === nNew + 1, `${nNew} → ${posts}`);
+  check('draft is cleared with the old conversation', (await page.inputValue('#input')) === '');
+  check('Cmd/Ctrl+Shift+O also starts a new chat', await (async () => { const n = rpcPosts.filter((p) => p.type === 'new_session').length; await page.keyboard.press('Control+Shift+O'); await new Promise((r) => setTimeout(r, 400)); return rpcPosts.filter((p) => p.type === 'new_session').length === n + 1; })());
 
   // compact button fires a compact RPC.
   await page.click('#compact');
