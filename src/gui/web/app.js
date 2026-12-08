@@ -338,7 +338,7 @@ async function send(text) {
   if ((!text.trim() && !state.attachments.length) || state.lock || state.zeroModel) return;
   requestNotifPermission(); // US-005: first send is a user gesture → ask once
   lastPrompt = text;
-  appendUser(state, text);
+  appendUser(state, text, state.attachments.map((a) => ({ mime: a.mime, dataUrl: a.dataUrl })));
   // Attach pending images (issue #16): [{data: base64, mime}].
   const images = state.attachments.map((a) => {
     const m = a.dataUrl.match(/^data:(image\/\w+);base64,(.*)$/);

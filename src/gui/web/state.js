@@ -50,8 +50,10 @@ export const initialState = () => ({
 let seq = 0;
 export const nid = () => `n${++seq}`;
 
-export function appendUser(state, text) {
-  state.messages.push({ id: nid(), kind: 'user', text });
+export function appendUser(state, text, images = []) {
+  // images: [{mime, dataUrl}] snapshots for the bubble's thumbnail strip
+  // (the wire format keeps {mime, data}; the UI only needs the dataUrl).
+  state.messages.push({ id: nid(), kind: 'user', text, images });
 }
 export function appendSystem(state, text) {
   state.messages.push({ id: nid(), kind: 'system', text });
@@ -562,7 +564,10 @@ function fromHistory(messages) {
   for (const m of messages) {
     if (m.role === 'user') {
       const text = (m.blocks || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n');
-      out.push({ id: nid(), kind: 'user', text });
+      const images = (m.blocks || []).filter((b) => b.type === 'image')
+        .map((b) => ({ mime: b.mime || 'image/png', dataUrl: `data:${b.mime || 'image/png'};base64,${b.data || ''}` }))
+        .filter((b) => b.dataUrl.length > 30); // skip mime-only placeholders
+      out.push({ id: nid(), kind: 'user', text, images });
     } else if (m.role === 'assistant') {
       const thinking = (m.blocks || []).find((b) => b.type === 'thinking');
       if (thinking) out.push({ id: nid(), kind: 'thinking', text: thinking.thinking || '', open: false });

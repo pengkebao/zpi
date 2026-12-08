@@ -2192,8 +2192,12 @@ pub const Rpc = struct {
                         try o.append('}');
                     },
                     .image => |img| {
+                        // data included: the frontend renders thumbnails from
+                        // it (and the model needs it on the next request).
                         try o.appendSlice("{\"type\":\"image\",\"mime\":");
                         try escape(&o, img.mime);
+                        try o.appendSlice(",\"data\":");
+                        try escape(&o, img.data);
                         try o.append('}');
                     },
                 }
@@ -2271,8 +2275,12 @@ pub const Rpc = struct {
                         try o.append('}');
                     },
                     .image => |img| {
+                        // data included: the frontend renders thumbnails from
+                        // it (and the model needs it on the next request).
                         try o.appendSlice("{\"type\":\"image\",\"mime\":");
                         try escape(&o, img.mime);
+                        try o.appendSlice(",\"data\":");
+                        try escape(&o, img.data);
                         try o.append('}');
                     },
                 }

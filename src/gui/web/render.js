@@ -129,6 +129,7 @@ export class Renderer {
       case 'user': {
         const el = d.createElement('div');
         el.className = 'msg user';
+        el.innerHTML = '<div class="imgs"></div><div class="body"></div>';
         return el;
       }
       case 'assistant': {
@@ -185,7 +186,27 @@ export class Renderer {
   patch(item, node) {
     const last = this.renderedText.get(item.id);
     switch (item.kind) {
-      case 'user':
+      case 'user': {
+        // Image thumbnails (data URLs) — render once, text below.
+        const imgs = node.querySelector('.imgs');
+        const sig = (item.images || []).map((i) => i.dataUrl.length).join(',');
+        if (imgs.dataset.sig !== sig) {
+          imgs.dataset.sig = sig;
+          imgs.textContent = '';
+          for (const im of item.images || []) {
+            const img = this.doc.createElement('img');
+            img.src = im.dataUrl;
+            img.alt = im.mime || 'image';
+            imgs.appendChild(img);
+          }
+          imgs.hidden = !(item.images || []).length;
+        }
+        if (last !== item.text) {
+          node.querySelector('.body').textContent = item.text;
+          this.renderedText.set(item.id, item.text);
+        }
+        return;
+      }
       case 'system':
         if (last !== item.text) {
           node.textContent = item.text;
