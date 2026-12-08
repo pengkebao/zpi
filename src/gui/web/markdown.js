@@ -56,6 +56,22 @@ export function renderMarkdown(src) {
       continue;
     }
 
+    // table (GFM): a header row, a |---|---| separator, then body rows.
+    if (/^\s*\|.*\|\s*$/.test(line) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|?\s*$/.test(lines[i + 1])) {
+      flushPara();
+      const cells = (row) => row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+      const header = cells(line);
+      i += 2; // header + separator
+      const body = [];
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) body.push(cells(lines[i++]));
+      const th = header.map((c) => `<th>${inline(c)}</th>`).join('');
+      const trs = body.map((r) => `<tr>${r.map((c) => `<td>${inline(c)}</td>`).join('')}</tr>`).join('');
+      // Column count mismatch (ragged rows): pad/truncate is unnecessary —
+      // browsers render short rows fine and extra cells overflow visibly.
+      out.push(`<div class="tbl-wrap"><table><thead><tr>${th}</tr></thead><tbody>${trs}</tbody></table></div>`);
+      continue;
+    }
+
     // blank
     if (line.trim() === '') {
       flushPara();
