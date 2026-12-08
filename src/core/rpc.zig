@@ -949,6 +949,13 @@ pub const Rpc = struct {
         // prompt carries image attachments as [{data, mime}] (base64).
         if (std.mem.eql(u8, type_raw, "prompt")) {
             job.images = self.parseImages(v.value) catch null;
+            // An image-only prompt (message: "") is legal — "look at this".
+            // strField treats the empty string as absent (every other
+            // command wants that), which rejected the whole prompt with
+            // `missing "message"` before the images were even parsed.
+            if (job.text == null and job.images != null) {
+                job.text = self.alloc.dupe(u8, "") catch null;
+            }
         }
         // search_files carries the query in `query`.
         if (std.mem.eql(u8, type_raw, "search_files")) {

@@ -9,6 +9,7 @@
 //! (type/id/text/name/cwd) are exercised exactly as in production.
 const std = @import("std");
 const agent = @import("src/core/agent.zig");
+const msgmod = @import("src/core/message.zig");
 const config = @import("src/core/config.zig");
 const rpcmod = @import("src/core/rpc.zig");
 const ss = @import("src/core/session_store.zig");
@@ -413,4 +414,25 @@ test "per-session abort: the session flag stops only its own turn" {
     session.requestAbort();
     try std.testing.expect(session.exec_ctx.abort_check.?(session.exec_ctx.abort_ctx));
     session.clearAbort();
+}
+
+test "image-only prompt: empty message + images is legal" {
+    const alloc = std.testing.allocator;
+    const f = try initFixture(alloc);
+    defer {
+        f.deinit();
+        alloc.destroy(f);
+    }
+    // 纯图片提问（message 为空串）曾被 strField 的空串=absent 规则拒绝：
+    // missing "message"。图片随 prompt 落盘，必须放行。
+    f.rpc.submit("{\"type\":\"prompt\",\"id\":\"1\",\"message\":\"\",\"images\":[{\"data\":\"aGVsbG8=\",\"mime\":\"image/png\"}]}");
+    f.rpc.execJob();
+    try std.testing.expect(f.session.context.messages.items.len > 0);
+    const last = f.session.context.messages.items[f.session.context.messages.items.len - 1];
+    try std.testing.expectEqual(msgmod.Role.user, last.role);
+    var has_image = false;
+    for (last.blocks.items) |b| {
+        if (b == .image) has_image = true;
+    }
+    try std.testing.expect(has_image);
 }

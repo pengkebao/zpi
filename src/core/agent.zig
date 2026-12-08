@@ -354,6 +354,7 @@ pub const Session = struct {
         for (self.followup_queue.items) |t| self.alloc.free(t);
         self.followup_queue.deinit(self.alloc);
         if (self.cwd_owned) self.alloc.free(self.exec_ctx.cwd);
+        if (self.last_error_message) |m| self.alloc.free(m);
     }
 
     /// pi restoreQueuedMessagesToEditor: take EVERY queued message
