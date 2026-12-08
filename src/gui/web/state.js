@@ -185,7 +185,7 @@ export function reduce(state, ev) {
   switch (ev.type) {
 
     case 'tab_opened': {
-      // Server-confirmed new tab: {tag, name}
+      // Server-confirmed new tab: {tag, name, session?}
       state.tabs.push({ tag: ev.tag, name: ev.name || ('会话 ' + ev.tag) });
       state.activeTag = ev.tag;
       state.messages = [];
@@ -195,15 +195,20 @@ export function reduce(state, ev) {
     }
 
     case 'tab_closed': {
+      // Remove the tab; if it was active, fall back to the LAST remaining
+      // tab (tag 0 usually) and force a transcript reload.
       state.tabs = state.tabs.filter((t) => t.tag !== ev.tag);
       delete state.tabBusy[ev.tag];
       if (state.activeTag === ev.tag) {
         const last = state.tabs[state.tabs.length - 1];
         state.activeTag = last ? last.tag : 0;
-        state.needsTabSwitch = state.activeTag;
+        state.messages = [];
+        state.preview = null;
+        state.needsResync = true; // reload the now-active tab's transcript
       }
       return;
     }
+
     case 'session':
       state.session = { id: ev.id, path: null, name: null };
       return;

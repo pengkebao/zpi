@@ -724,7 +724,9 @@ pub const GuiServer = struct {
         // Report: tag + the session the tab landed on (header event already
         // flowed via the sink with the tag wrapper).
         const sid = if (session.store) |st| st.id else "";
-        const out = try std.fmt.allocPrint(self.alloc, "{{\"type\":\"response\",\"id\":\"{s}\",\"command\":\"open_tab\",\"success\":true,\"data\":{{\"tag\":{d},\"opened\":\"{s}\",\"sessionId\":\"{s}\"}}}}", .{ id, tag, opened, sid });
+        const sfile = if (session.store) |st| st.path else "";
+        const scwd = session.exec_ctx.cwd;
+        const out = try std.fmt.allocPrint(self.alloc, "{{\"type\":\"response\",\"id\":\"{s}\",\"command\":\"open_tab\",\"success\":true,\"data\":{{\"tag\":{d},\"opened\":\"{s}\",\"sessionId\":\"{s}\",\"sessionFile\":{s},\"cwd\":{s}}}}}", .{ id, tag, opened, sid, jsonEscapePtr(self.alloc, sfile) catch "\"\"", jsonEscapePtr(self.alloc, scwd) catch "\"\"" });
         defer self.alloc.free(out);
         self.hub.publish(self.io, out);
     }
@@ -759,6 +761,24 @@ pub const GuiServer = struct {
     /// Job-loop thread body for tabs (mirrors main.zig's rpcThread).
     fn rpcThreadPub(rpc: *rpcmod.Rpc) void {
         rpc.runJobs();
+    }
+
+    /// Escape + quote: returns `"<escaped>"` (owned). null/empty → `""`.
+    fn jsonEscapePtr(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
+        if (s.len == 0) return alloc.dupe(u8, "\"\"");
+        var o: std.ArrayList(u8) = .empty;
+        errdefer o.deinit(alloc);
+        try o.append(alloc, '"');
+        for (s) |c| switch (c) {
+            '"' => try o.appendSlice(alloc, "\\\""),
+            '\\' => try o.appendSlice(alloc, "\\\\"),
+            '\n' => try o.appendSlice(alloc, "\\n"),
+            '\r' => try o.appendSlice(alloc, "\\r"),
+            '\t' => try o.appendSlice(alloc, "\\t"),
+            else => try o.append(alloc, c),
+        };
+        try o.append(alloc, '"');
+        return o.toOwnedSlice(alloc);
     }
 
     fn jsonEscape(alloc: std.mem.Allocator, s: []const u8) ![]u8 {

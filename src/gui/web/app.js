@@ -52,8 +52,12 @@ async function openTab(opts) {
     });
   });
   if (!r.success) { appendSystem(state, `打开会话失败：${r.error || '?'}`); paint(); return; }
-  const name = opts.path ? (opts.path.split('/').pop() || '').replace(/\.jsonl$/, '').slice(0, 20) : (opts.cwd ? opts.cwd.split('/').pop() : '新会话');
-  reduce(state, { type: 'tab_opened', tag: r.data.tag, name, session: null });
+  // Tab name = the session's PROJECT name (from cwd's basename), falling
+  // back to the file-derived name. The filename timestamp meant every tab
+  // read as "2026-12-08T00-…".
+  const cwd = r.data.cwd || opts.cwd || '';
+  const name = cwd ? cwd.split('/').filter(Boolean).pop() : (opts.path ? (opts.path.split('/').pop() || '').replace(/\.jsonl$/, '').slice(0, 20) : '新会话');
+  reduce(state, { type: 'tab_opened', tag: r.data.tag, name, session: { id: r.data.sessionId, path: r.data.sessionFile || null, cwd } });
   // Load the tab's transcript (tagged get_messages on the new tab).
   const r2 = await rpc('get_messages');
   if (r2.success) reduce(state, r2);
@@ -77,6 +81,12 @@ async function switchTab(tag) {
   if (r2.success) reduce(state, r2);
   const r3 = await rpc('get_state');
   if (r3.success) reduce(state, r3);
+  // The header 工作中 indicator is the ACTIVE tab's: restore it from the
+  // per-tab busy map (get_state resets state.streaming unconditionally —
+  // switching away from a streaming tab used to show stale/spurious busy).
+  const busy = !!state.tabBusy[tag];
+  if (busy && !state.streaming) { state.streaming = true; state.workStartedAt = Date.now(); }
+  else if (!busy && state.streaming) { state.streaming = false; state.workStartedAt = null; }
   paint();
 }
 
