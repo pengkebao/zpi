@@ -908,6 +908,20 @@ pub const Rpc = struct {
             .bool => |b| b,
             else => false,
         };
+        // Control commands bypass the job queue. The queue is drained by ONE
+        // thread, and a prompt holds it for the whole turn — an `abort`
+        // queued behind a running prompt only executed after the prompt had
+        // already finished, so the GUI's ■ never stopped anything (the TUI
+        // calls requestAbort() straight from its keyboard thread). Both of
+        // these are a single atomic / mutex-guarded flag and are safe to run
+        // right here on the HTTP thread; answer immediately on the stream.
+        if (std.mem.eql(u8, type_raw, "abort")) {
+            agent.requestAbort();
+            if (self.session.queuedPeekLen() > 0) _ = self.session.clearQueue();
+            self.ok(job.id, "abort") catch {};
+            self.freeJob(&job);
+            return;
+        }
         self.job_mutex.lock(self.io) catch return;
         defer self.job_mutex.unlock(self.io);
         self.jobs.append(self.alloc, job) catch return;

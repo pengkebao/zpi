@@ -60,7 +60,6 @@
       <span class="session-title" id="session-title">新会话</span>
       <span class="working" id="working-indicator" hidden title="agent 正在处理"><span class="spin" aria-hidden="true">⟳</span>工作中 <span class="t">0s</span></span>
       <span class="spacer"></span>
-      <button class="btn ghost icon" id="toggle-terminal" title="终端面板" aria-label="切换终端面板">▁</button>
       <button class="btn ghost icon" id="toggle-right" title="变更审查" aria-label="切换右栏">▤</button>
     </div>
 
@@ -100,16 +99,6 @@
       <div class="cmd-palette" id="cmd-palette" hidden></div>
     </div>
 
-    <!-- ── bottom terminal panel (issue #16) ────────────────────── -->
-    <div class="terminal-panel" id="terminal-panel" hidden>
-      <header class="terminal-head">
-        <span class="t">终端</span>
-        <span class="spacer"></span>
-        <button class="btn ghost" id="terminal-clear" title="清空">清空</button>
-        <button class="btn ghost icon" id="terminal-toggle" title="折叠" aria-label="折叠终端">▾</button>
-      </header>
-      <pre class="terminal-body" id="terminal-body"></pre>
-    </div>
   </main>
 
   <!-- ── right: review (issue #15) ─────────────────────────────── -->

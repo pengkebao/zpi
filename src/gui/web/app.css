@@ -406,40 +406,6 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
   box-shadow: 0 0 0 2px rgba(167, 152, 215, 0.25);
 }
 
-/* ---- bottom terminal panel (issue #16) ---- */
-.terminal-panel {
-  flex-shrink: 0;
-  border-top: 1px solid var(--line);
-  background: var(--bg-term);
-  display: flex;
-  flex-direction: column;
-  height: 240px;
-}
-.terminal-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
-  border-bottom: 1px solid var(--line);
-  font-size: 12px;
-  color: var(--muted);
-  flex-shrink: 0;
-}
-.terminal-head .t { font-weight: 600; color: var(--text); }
-.terminal-body {
-  flex: 1;
-  overflow-y: auto;
-  margin: 0;
-  padding: 8px 12px;
-  font-family: var(--mono);
-  font-size: 12px;
-  line-height: 1.5;
-  white-space: pre-wrap;
-  word-break: break-all;
-  color: var(--text);
-}
-.terminal-body .tl { display: block; }
-.terminal-body .tl.cmd { color: var(--accent); font-weight: 600; }
 
 /* ---- responsive ---- */
 @media (max-width: 900px) {
@@ -524,7 +490,10 @@ body.resizing iframe, body.resizing textarea { pointer-events: none; }
    Shown between agent_start and agent_settled. Spinner respects the
    reduced-motion preference; the monospace timer is tabular so the badge
    does not jitter as the digits change. */
-.working { display: inline-flex; align-items: center; gap: 6px; margin-left: 10px; padding: 1px 8px; border-radius: 999px; font-family: var(--mono); font-size: 11.5px; color: var(--muted); background: color-mix(in srgb, var(--accent) 12%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent); white-space: nowrap; }
-.working .spin { color: var(--accent); font-size: 12px; }
+/* Prominent on purpose: a quiet badge was reported as "never saw it". A
+   soft accent pulse on the chip keeps drawing the eye while a turn runs. */
+.working { display: inline-flex; align-items: center; gap: 6px; margin-left: 10px; padding: 3px 10px; border-radius: 999px; font-family: var(--mono); font-size: 12px; font-weight: 600; color: var(--text); background: color-mix(in srgb, var(--accent) 22%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent); white-space: nowrap; animation: zpi-working-pulse 1.6s ease-in-out infinite; }
+@keyframes zpi-working-pulse { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 45%, transparent); } 50% { box-shadow: 0 0 0 5px transparent; } }
+.working .spin { color: var(--accent); font-size: 13px; }
 .working .t { font-variant-numeric: tabular-nums; min-width: 2.2em; text-align: right; color: var(--text); }
-@media (prefers-reduced-motion: reduce) { .working .spin { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .working .spin, .working { animation: none; } }

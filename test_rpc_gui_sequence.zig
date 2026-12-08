@@ -339,3 +339,22 @@ test "set_model: accepts the GUI's provider/id reference as well as a bare id" {
     // Unknown → null.
     try std.testing.expect(f.rpc.findModel(null, "nope/xyz") == null);
 }
+
+test "abort bypasses the job queue: the flag is set before the queued prompt would run" {
+    const alloc = std.testing.allocator;
+    const f = try initFixture(alloc);
+    defer {
+        f.deinit();
+        alloc.destroy(f);
+    }
+    agent.clearAbort();
+    // Queue a prompt (it would need a provider to actually run; we never
+    // execJob it), then an abort. The abort must NOT sit behind the prompt.
+    f.rpc.submit("{\"type\":\"steer\",\"id\":\"1\",\"message\":\"x\"}");
+    f.rpc.submit("{\"type\":\"abort\",\"id\":\"2\"}");
+    try std.testing.expect(agent.isAbortedGlobal());
+    // Only the steer is still queued — the abort was handled inline.
+    try std.testing.expectEqual(@as(usize, 1), f.rpc.jobs.items.len);
+    try std.testing.expectEqualStrings("steer", f.rpc.jobs.items[0].type);
+    agent.clearAbort();
+}

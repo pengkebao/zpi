@@ -27,8 +27,6 @@ export const initialState = () => ({
   changesGit: false,       // session cwd is a git working tree
   changesStale: false,     // a tool may have touched a file → re-fetch
   attachments: [],         // pending image attachments: [{name, mime, dataUrl}]
-  terminal: [],            // bottom terminal panel lines (bash tool output)
-  terminalOpen: false,
   projects: [],            // [{cwd, name, sessions:[...]}] from list_projects
   openProjects: {},        // cwd -> true when expanded (sidebar tree)
   theme: null,             // {name, appearance, tokens:{...}} from get_state
@@ -106,45 +104,12 @@ export function updateTool(state, id, partial) {
   return t;
 }
 
-// Mirror a bash tool's streaming output into the bottom terminal panel
-// (issue #16). `partialResult` is a running prefix (the agent re-sends the
-// whole buffer each tick), so we diff against the last length stored per
-// callId and append only the new tail. Capped to the last 2000 lines.
-const _termLen = new Map(); // callId -> last appended length
-export function appendTerminalForTool(state, id, partial) {
-  const t = state.messages.find((x) => x.kind === 'tool' && x.callId === id);
-  if (!t || t.name !== 'bash') return;
-  const prev = _termLen.get(id) || 0;
-  // A new bash tool started: record the command line first (before its output).
-  if (prev === 0) {
-    try {
-      const a = JSON.parse(t.args || '{}');
-      if (a.command) state.terminal.push('$ ' + a.command);
-    } catch {}
-  }
-  if (partial.length <= prev) return;
-  const tail = partial.slice(prev);
-  _termLen.set(id, partial.length);
-  // Split on newlines; append each complete line (drop the trailing partial
-  // line — it will be completed by a later tick).
-  const lines = tail.split('\n');
-  for (let i = 0; i < lines.length - 1; i++) {
-    state.terminal.push(lines[i]);
-  }
-  if (state.terminal.length > 2000) state.terminal.splice(0, state.terminal.length - 2000);
-}
 export function endTool(state, id, result, isError, durMs) {
   const t = state.messages.find((x) => x.kind === 'tool' && x.callId === id);
   if (!t) return null;
   t.output = result || t.output;
   t.status = isError ? 'failed' : 'done';
   t.dur = durMs;
-  // A fast bash that produced no streaming ticks: add its final output to the
-  // terminal panel so it isn't silently missing.
-  if (t.name === 'bash' && !_termLen.get(id) && t.output) {
-    for (const ln of t.output.split('\n')) state.terminal.push(ln);
-    if (state.terminal.length > 2000) state.terminal.splice(0, state.terminal.length - 2000);
-  }
   return t;
 }
 export function setToolPending(state, callId, name, argsJson) {
@@ -277,8 +242,6 @@ export function reduce(state, ev) {
 
     case 'tool_execution_update':
       updateTool(state, ev.toolCallId, ev.partialResult || '');
-      // Mirror bash tool output into the bottom terminal panel (issue #16).
-      appendTerminalForTool(state, ev.toolCallId, ev.partialResult || '');
       return;
 
     case 'turn_end':

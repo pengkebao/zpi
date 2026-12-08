@@ -38,7 +38,6 @@ export class Renderer {
       sideRight: doc.getElementById('side-right'),
       changes: doc.getElementById('changes'),
       attachments: doc.getElementById('attachments'),
-      terminalBody: doc.getElementById('terminal-body'),
     };
     this.onRemoveAttachment = null; // (index) => void
     this.onApprove = null;       // (callId, allow) => void
@@ -656,31 +655,6 @@ export class Renderer {
         host.appendChild(chip);
       });
     }
-  }
-
-  // ---- bottom terminal panel (issue #16) ------------------------------
-  // Appends only new lines (state.terminal is append-only between clears), so
-  // a 50-line bash output doesn't re-render the whole panel.
-  terminal() {
-    const body = this.el.terminalBody;
-    if (!body) return;
-    const s = this.state;
-    if (!s.terminalOpen) return;
-    const lines = s.terminal;
-    const shown = body.dataset.shown | 0;
-    // A clear resets `lines` to []; detect the length regression and rebuild.
-    if (shown > lines.length) {
-      body.textContent = '';
-      body.dataset.shown = '0';
-    }
-    for (let i = (body.dataset.shown | 0); i < lines.length; i++) {
-      const div = this.doc.createElement('div');
-      div.className = 'tl' + (lines[i].startsWith('$ ') ? ' cmd' : '');
-      div.textContent = lines[i];
-      body.appendChild(div);
-    }
-    body.dataset.shown = String(lines.length);
-    body.scrollTop = body.scrollHeight;
   }
 }
 

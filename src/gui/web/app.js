@@ -15,9 +15,6 @@ let pending = new Map();   // id -> resolve
 let rpcSeq = 0;
 let lastPrompt = null;
 let booted = false;
-// Set when the user closes the terminal panel themselves; suppresses the
-// bash auto-open for the rest of the session (see maybeAutoOpenTerminal).
-let terminalAutoDismissed = false;
 
 // ---- RPC ----------------------------------------------------------------
 
@@ -68,9 +65,6 @@ function connect() {
     syncWorkTimer();
     onEvent(inner); // US-005: notifications on turn-end / approval
     // toolcall_start is nested: message_update.assistantMessageEvent.
-    if (inner.type === 'message_update' && inner.assistantMessageEvent?.type === 'toolcall_start') {
-      maybeAutoOpenTerminal(inner.assistantMessageEvent.toolName || '');
-    }
     if (inner.type === 'response') resolvePending(inner);
     if (state.needsResync) { state.needsResync = false; resync(); }
     paint();
@@ -306,7 +300,6 @@ async function selectSession(x, quiet) {
   const r1 = await rpc('switch_session', { name: x.path }); // pi rpc: `name` carries the path
   if (!r1.success) { paint(); return; }
   localStorage.setItem('zpi.session', x.id);
-  terminalAutoDismissed = false; // a new session: auto-open may speak again
   const r2 = await rpc('get_messages');
   if (r2.success) reduce(state, r2);
   const r3 = await rpc('get_state');
@@ -318,7 +311,6 @@ async function selectSession(x, quiet) {
 async function newSession(cwd) {
   // cwd (a project path) starts the new session in THAT project; omitted it
   // starts in the process cwd (the default top-bar button).
-  terminalAutoDismissed = false; // a new session: the terminal may auto-open again
   const r1 = await rpc('new_session', cwd ? { cwd } : {});
   if (r1.success) localStorage.removeItem('zpi.session');
   // get_state refreshes state.session (id/path) so the header cwd + sidebar
@@ -385,7 +377,6 @@ function paint() {
     r.sessions();
     r.changes();
     r.attachments();
-    r.terminal();
     // A tool may have touched a file: if the review pane is open, re-fetch.
     if (state.changesStale) refreshChanges();
   });
@@ -816,44 +807,6 @@ input.addEventListener('paste', (e) => {
   if (files.length) { e.preventDefault(); addImageFiles(files); }
 });
 
-// ---- bottom terminal panel (issue #16) ----------------------------------
-const termPanel = document.getElementById('terminal-panel');
-function setTerminalOpen(open) {
-  state.terminalOpen = open;
-  termPanel.hidden = !open;
-  document.querySelector('.shell').classList.toggle('term-open', open);
-  const btn = document.getElementById('toggle-terminal');
-  if (btn) btn.classList.toggle('active', open);
-  if (open) paint(); // lines buffered while hidden are waiting
-}
-// The panel mirrors bash output only. It used to be a hidden feature you had
-// to know to open BEFORE a long command ran — otherwise you opened it to a
-// finished, static log that the tool card already showed. Now a bash tool
-// START opens it (streaming is the point), it stays open until you close it,
-// and closing it is remembered for the current session so a user who wants
-// the chat height back is not fought on every command. A new/switched
-// session re-arms the auto-open.
-function maybeAutoOpenTerminal(toolName) {
-  if (toolName !== 'bash') return;
-  if (terminalAutoDismissed || state.terminalOpen) return;
-  if (state.terminal.length === 0 || state.terminal[0] !== TERMINAL_HINT) {
-    state.terminal.unshift(TERMINAL_HINT);
-  }
-  setTerminalOpen(true);
-}
-const TERMINAL_HINT = '# 终端面板：agent 执行的 bash 命令及其实时输出（只读）';
-document.getElementById('toggle-terminal').addEventListener('click', () => {
-  if (state.terminalOpen) terminalAutoDismissed = true;
-  setTerminalOpen(!state.terminalOpen);
-});
-document.getElementById('terminal-toggle').addEventListener('click', () => {
-  terminalAutoDismissed = true;
-  setTerminalOpen(false);
-});
-document.getElementById('terminal-clear').addEventListener('click', () => {
-  state.terminal = [];
-  paint();
-});
 document.querySelector('.shell').classList.add('no-right');
 document.getElementById('side-right').hidden = true;
 // Narrow screens: the sidebar is a drawer; the ☰ affordance toggles it.
