@@ -16,6 +16,9 @@ export const initialState = () => ({
   pendingAssistant: null,  // slot opened by message_start, consumed at message_end
   flushedTextIds: new Set(), // assistant slots whose text was flushed before a tool call (message_end replays must not duplicate them)
   preview: null,           // {path, name, streaming, messages} when PREVIEWING another session (read-only; live turn unaffected)
+  tabs: [{ tag: 0, name: '本页' }], // multi-session tabs; tag 0 = boot session
+  activeTag: 0,            // which tab the composer/transcript shows
+  tabBusy: {},             // tag -> bool (that tab's turn is running)
   _peekPath: null,         // scratch: path for the in-flight peek_messages rpc
   _peekName: null,         // scratch: display name for the preview banner
   session: null,           // {id, path, name}
@@ -162,7 +165,42 @@ export function endThinking(state) {
 // ---- the reducer --------------------------------------------------------
 
 export function reduce(state, ev) {
+  // Tagged envelope (multi-session): {"tag":N,"event":{...}}. Events for
+  // OTHER tabs only update that tab's busy dot; events for the ACTIVE tag
+  // (or untagged legacy/server-level) flow through normally.
+  if (ev.tag != null && ev.event) {
+    const inner = ev.event;
+    if (inner.type === 'agent_settled') state.tabBusy[ev.tag] = false;
+    if (inner.type === 'agent_start') state.tabBusy[ev.tag] = true;
+    if (ev.tag !== state.activeTag) {
+      // Other tab's events: only busy-dot bookkeeping (and nothing else —
+      // its transcript state lives backend-side until the tab is shown).
+      return;
+    }
+    return reduce(state, inner);
+  }
   switch (ev.type) {
+
+    case 'tab_opened': {
+      // Server-confirmed new tab: {tag, name}
+      state.tabs.push({ tag: ev.tag, name: ev.name || ('会话 ' + ev.tag) });
+      state.activeTag = ev.tag;
+      state.messages = [];
+      state.session = ev.session || null;
+      state.preview = null;
+      return;
+    }
+
+    case 'tab_closed': {
+      state.tabs = state.tabs.filter((t) => t.tag !== ev.tag);
+      delete state.tabBusy[ev.tag];
+      if (state.activeTag === ev.tag) {
+        const last = state.tabs[state.tabs.length - 1];
+        state.activeTag = last ? last.tag : 0;
+        state.needsTabSwitch = state.activeTag;
+      }
+      return;
+    }
     case 'session':
       state.session = { id: ev.id, path: null, name: null };
       return;

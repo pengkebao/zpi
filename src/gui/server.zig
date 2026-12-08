@@ -23,6 +23,9 @@ const sse = @import("sse.zig");
 const rpcmod = @import("../core/rpc.zig");
 const agent = @import("../core/agent.zig");
 const config = @import("../core/config.zig");
+const tools = @import("../tools/registry.zig");
+const ss = @import("../core/session_store.zig");
+const aiprovider = @import("../ai/provider.zig");
 const browser = @import("browser.zig");
 const auth = @import("auth.zig");
 const approval = @import("approval.zig");
@@ -85,9 +88,53 @@ pub fn notifyViaHub(ctx: ?*anyopaque, line: []const u8) void {
     self.hub.publish(self.io, line);
 }
 
+/// Tag routing: the line carries `"tag": N`.
+const TAG_UNSET: u32 = 0;
+
+/// A tagged JsonSink: wraps every line as `{"tag":N,"event":<line>}` so the
+/// frontend can route events to the tab that owns them. One per Rpc.
+pub const TagSink = struct {
+    server: *GuiServer,
+    tag: u32,
+
+    pub fn sink(self: *TagSink) agent.JsonSink {
+        return .{ .ctx = self, .write = write }; 
+    }
+
+    fn write(ctx: ?*anyopaque, line: []const u8) void {
+        const self: *TagSink = @alignCast(@ptrCast(ctx.?));
+        var buf: [40]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&buf, "{{\"tag\":{d},\"event\":", .{self.tag}) catch return;
+        var out = std.array_list.Managed(u8).init(self.server.alloc);
+        defer out.deinit();
+        out.appendSlice(prefix) catch return;
+        out.appendSlice(line) catch return;
+        out.appendSlice("}") catch return;
+        self.server.hub.publish(self.server.io, out.items);
+    }
+};
+
 const common_headers = [_]std.http.Header{
     .{ .name = "cache-control", .value = "no-store" },
     .{ .name = "x-content-type-options", .value = "nosniff" },
+};
+
+pub const TabFactory = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    cfg: *config.Config,
+    registry: *tools.Registry,
+    sessions_dir: []const u8,
+    cwd_abs: []const u8,
+    home_dir: ?[]const u8,
+    project_trusted: bool,
+};
+
+pub const TagSlot = struct {
+    tag: u32,
+    rpc: *rpcmod.Rpc,
+    thread: ?std.Thread = null,
+    tag_sink: TagSink,
 };
 
 pub const GuiServer = struct {
@@ -97,9 +144,24 @@ pub const GuiServer = struct {
     hub: sse.SseHub,
     /// Null in tests of the HTTP surface alone; `zpi gui` always sets it.
     rpc: ?*rpcmod.Rpc = null,
+    /// Multi-session: tab N owns rpcs[N] (its own Session/Rpc/job thread).
+    /// Tag 0 = the boot Rpc (rpc above), 1.. = opened later. The frontend
+    /// addresses a tab by its tag; enqueue routes by it.
+    tags: std.ArrayListUnmanaged(TagSlot) = .empty,
+    tags_mutex: std.Io.Mutex = .init,
+    next_tag: u32 = 1,
     /// Approval gate; the server routes POST /api/approve to it. Null = no
     /// approval mode (the endpoint answers 404).
     approval: ?*approval.Gate = null,
+    /// The boot process pid (stamped by main.zig) for tab lock owners.
+    boot_pid: i64 = 0,
+    /// Tag-0 sink: wraps the BOOT rpc's events as {"tag":0,...} like every
+    /// other tab (an untagged stream would bypass the frontend's tab filter).
+    boot_sink: TagSink = .{ .server = undefined, .tag = 0 },
+    /// Multi-session tab factory: everything needed to build a new Rpc
+    /// (Session/provider/registry) when the frontend opens a tab. Set by
+    /// main.zig after the server is constructed; null = open_tab rejected.
+    tab_factory: ?TabFactory = null,
     listener: std.Io.net.Server = undefined,
     bound_port: u16 = 0,
     token_buf: [32]u8 = undefined,
@@ -201,6 +263,19 @@ pub const GuiServer = struct {
     }
 
     pub fn deinit(self: *GuiServer) void {
+        // Shut down every tab: stop job loops, join threads, free all.
+        for (self.tags.items) |slot| {
+            slot.rpc.requestStop();
+            slot.rpc.session.requestAbort();
+            if (slot.thread) |t| t.join();
+            const session = slot.rpc.session;
+            if (session.store) |st| st.deinit();
+            session.deinit();
+            self.alloc.destroy(session);
+            slot.rpc.deinit();
+            self.alloc.destroy(slot.rpc);
+        }
+        self.tags.deinit(self.alloc);
         self.hub.deinit(self.io);
     }
 
@@ -496,8 +571,26 @@ pub const GuiServer = struct {
         if (parsed.value != .object) return "";
         const id = parsed.value.object.get("id") orelse return "";
         if (id != .string) return "";
-        if (self.rpc) |r| r.submit(line);
-        return self.alloc.dupe(u8, id.string) catch "";
+        // Tag routing: {"tag":N} addresses a specific tab's Rpc. Tag 0 (or
+        // absent) = the boot Rpc. Unknown tags are rejected so a stale tab
+        // cannot silently drive a closed session.
+        var want_tag: u32 = 0;
+        if (parsed.value.object.get("tag")) |tv| {
+            if (tv == .integer and tv.integer >= 0) want_tag = @intCast(tv.integer);
+        }
+        if (want_tag == 0) {
+            if (self.rpc) |r| r.submit(line);
+            return self.alloc.dupe(u8, id.string) catch "";
+        }
+        self.tags_mutex.lock(self.io) catch return "";
+        defer self.tags_mutex.unlock(self.io);
+        for (self.tags.items) |slot| {
+            if (slot.tag == want_tag) {
+                slot.rpc.submit(line);
+                return self.alloc.dupe(u8, id.string) catch "";
+            }
+        }
+        return "";
     }
 
     /// Server-level RPC commands. Returns the (owned) command id when the
@@ -509,10 +602,32 @@ pub const GuiServer = struct {
         const obj = parsed.value.object;
         const t = obj.get("type") orelse return null;
         if (t != .string) return null;
-        if (!std.mem.eql(u8, t.string, "set_approval")) return null;
         const id_v = obj.get("id") orelse return null;
         if (id_v != .string) return null;
         const id = self.alloc.dupe(u8, id_v.string) catch return null;
+
+        // Multi-session tabs.
+        if (std.mem.eql(u8, t.string, "open_tab")) {
+            self.handleOpenTab(parsed.value, id) catch |e| {
+                const out = std.fmt.allocPrint(self.alloc, "{{\"type\":\"response\",\"id\":\"{s}\",\"command\":\"open_tab\",\"success\":false,\"error\":\"{s}\"}}", .{ id, @errorName(e) }) catch return id;
+                defer self.alloc.free(out);
+                self.hub.publish(self.io, out);
+            };
+            return id;
+        }
+        if (std.mem.eql(u8, t.string, "close_tab")) {
+            var want: u32 = 0;
+            if (obj.get("tag")) |tv| {
+                if (tv == .integer and tv.integer >= 1) want = @intCast(tv.integer);
+            }
+            const ok = self.closeTab(want);
+            const out = std.fmt.allocPrint(self.alloc, "{{\"type\":\"response\",\"id\":\"{s}\",\"command\":\"close_tab\",\"success\":{}}}", .{ id, ok }) catch return id;
+            defer self.alloc.free(out);
+            self.hub.publish(self.io, out);
+            return id;
+        }
+
+        if (!std.mem.eql(u8, t.string, "set_approval")) return null;
         const gate = self.approval orelse {
             const out = std.fmt.allocPrint(self.alloc, "{{\"type\":\"response\",\"id\":\"{s}\",\"command\":\"set_approval\",\"success\":false,\"error\":\"approval not available\"}}", .{id}) catch return id;
             defer self.alloc.free(out);
@@ -528,6 +643,122 @@ pub const GuiServer = struct {
         defer self.alloc.free(out);
         self.hub.publish(self.io, out);
         return id;
+    }
+
+    /// Open a new multi-session tab: build a fresh Session/Rpc for the
+    /// requested session file (or a brand-new session when `new_session`),
+    /// start its job thread, return the tag on the stream. Each tab is a
+    /// fully independent turn engine — concurrent prompts in different tabs
+    /// never share state (per-session abort flags from dff31e2 make ■
+    /// session-scoped).
+    fn handleOpenTab(self: *GuiServer, obj: std.json.Value, id: []const u8) !void {
+        const factory = self.tab_factory orelse {
+            const out = try std.fmt.allocPrint(self.alloc, "{{\"type\":\"response\",\"id\":\"{s}\",\"command\":\"open_tab\",\"success\":false,\"error\":\"tabs unavailable\"}}", .{id});
+            defer self.alloc.free(out);
+            self.hub.publish(self.io, out);
+            return;
+        };
+        const alloc = factory.alloc;
+        const io = factory.io;
+
+        // Build the provider/model for the tab: same current model as the
+        // boot tab (the model <select> syncs per-tab anyway).
+        const boot = self.rpc orelse return error.NoBootRpc;
+        const model = boot.session.model; // *const Model — 传指针即可
+        const provider = try aiprovider.buildFromModel(alloc, io, model);
+        errdefer provider.deinit();
+        const session = try alloc.create(agent.Session);
+        errdefer alloc.destroy(session);
+        session.* = try agent.Session.init(alloc, io, model, factory.registry, provider, "test");
+        session.quiet = true;
+
+        const rpc = try alloc.create(rpcmod.Rpc);
+        errdefer alloc.destroy(rpc);
+        rpc.* = rpcmod.Rpc.init(alloc, io, session, factory.cfg, factory.sessions_dir, factory.cwd_abs, std.Io.File.stdout());
+        rpc.installContextGuard();
+        rpc.installAbortFlag();
+        rpc.configureLock(.gui, self.boot_pid);
+        rpc.configureSkills(factory.home_dir, factory.project_trusted);
+
+        // Target: either a fresh session or an existing file.
+        const o = switch (obj) { .object => |x| x, else => return error.BadRequest };
+        const cwd_v = o.get("cwd");
+        const path_v = o.get("path");
+        var opened: []const u8 = "new";
+        if (path_v) |pv| {
+            if (pv == .string and pv.string.len > 0) {
+                const job = rpcmod.Rpc.Job{ .type = "switch_session", .name = try alloc.dupe(u8, pv.string) };
+                try rpc.cmdSwitchSessionPub(&job);
+                opened = "existing";
+            }
+        } else if (cwd_v) |cv| {
+            if (cv == .string and cv.string.len > 0) {
+                const job = rpcmod.Rpc.Job{ .type = "new_session", .cwd = try alloc.dupe(u8, cv.string) };
+                rpc.cmdNewSessionPub(&job) catch {};
+                opened = "new";
+            }
+        }
+
+        const tag = blk: {
+            self.tags_mutex.lock(io) catch break :blk 0;
+            defer self.tags_mutex.unlock(io);
+            const t = self.next_tag;
+            self.next_tag += 1;
+            const sink = TagSink{ .server = self, .tag = t };
+            self.tags.append(self.alloc, .{ .tag = t, .rpc = rpc, .thread = null, .tag_sink = sink }) catch break :blk 0;
+            break :blk t;
+        };
+        if (tag == 0) return error.TooManyTabs;
+        // Wire sinks AFTER the slot exists (the sink holds a pointer into it
+        // via server+tag lookup... actually TagSink is copied into the slot;
+        // wire by fetching the slot's sink).
+        for (self.tags.items) |*slot| {
+            if (slot.tag == tag) {
+                session.json_sink = slot.tag_sink.sink();
+                rpc.out_sink = slot.tag_sink.sink();
+                _ = rpc.acquireInitialLock();
+                slot.thread = std.Thread.spawn(.{}, rpcThreadPub, .{rpc}) catch null;
+            }
+        }
+
+        // Report: tag + the session the tab landed on (header event already
+        // flowed via the sink with the tag wrapper).
+        const sid = if (session.store) |st| st.id else "";
+        const out = try std.fmt.allocPrint(self.alloc, "{{\"type\":\"response\",\"id\":\"{s}\",\"command\":\"open_tab\",\"success\":true,\"data\":{{\"tag\":{d},\"opened\":\"{s}\",\"sessionId\":\"{s}\"}}}}", .{ id, tag, opened, sid });
+        defer self.alloc.free(out);
+        self.hub.publish(self.io, out);
+    }
+
+    fn closeTab(self: *GuiServer, want: u32) bool {
+        if (want == 0) return false;
+        self.tags_mutex.lock(self.io) catch return false;
+        var slot_copy: ?TagSlot = null;
+        for (self.tags.items, 0..) |slot, i| {
+            if (slot.tag == want) {
+                slot_copy = slot;
+                _ = self.tags.orderedRemove(i);
+                break;
+            }
+        }
+        self.tags_mutex.unlock(self.io);
+        const slot = slot_copy orelse return false;
+        // Stop the turn (background) and the job loop, then free.
+        slot.rpc.requestStop();
+        slot.rpc.session.requestAbort();
+        if (slot.thread) |t| t.join();
+        const alloc = self.alloc;
+        const session = slot.rpc.session;
+        if (session.store) |st| st.deinit();
+        session.deinit();
+        alloc.destroy(session);
+        slot.rpc.deinit();
+        alloc.destroy(slot.rpc);
+        return true;
+ }
+
+    /// Job-loop thread body for tabs (mirrors main.zig's rpcThread).
+    fn rpcThreadPub(rpc: *rpcmod.Rpc) void {
+        rpc.runJobs();
     }
 
     fn jsonEscape(alloc: std.mem.Allocator, s: []const u8) ![]u8 {

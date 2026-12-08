@@ -81,6 +81,8 @@ pub const Rpc = struct {
     lock: ?*sl.Lock = null,
     lock_holder: ?sl.Holder = null,
     lock_frontend: sl.Frontend = .gui,
+    /// pid stamped by configureLock; the server reuses it for tab Rpcs.
+    boot_pid: i64 = 0,
     lock_pid: i64 = 0,
 
     /// Skill discovery context for `/skill:name` expansion on `prompt`
@@ -185,6 +187,7 @@ pub const Rpc = struct {
     /// `.gui`; stdio RPC and the TUI default to their own front-ends.
     pub fn configureLock(self: *Rpc, frontend: sl.Frontend, pid: i64) void {
         self.lock_frontend = frontend;
+        self.boot_pid = pid;
         self.lock_pid = pid;
     }
 
@@ -1792,6 +1795,16 @@ pub const Rpc = struct {
             defer self.alloc.free(lv);
             if (config.ThinkingLevel.fromStr(lv)) |tl| self.session.thinking_level = tl;
         }
+    }
+
+    /// Server-level tab creation needs to drive the same open/switch path;
+    /// the pub wrappers keep the internal names untouched.
+    pub fn cmdSwitchSessionPub(self: *Rpc, job: *const Job) !void {
+        return self.cmdSwitchSession(job);
+    }
+
+    pub fn cmdNewSessionPub(self: *Rpc, job: *const Job) !void {
+        return self.cmdNewSession(job);
     }
 
     pub fn cmdSwitchSession(self: *Rpc, job: *const Job) !void {

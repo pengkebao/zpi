@@ -56,6 +56,7 @@
 
   <!-- ── middle: transcript + composer ─────────────────────────── -->
   <main class="chat">
+    <div class="tab-bar" id="tab-bar" hidden></div>
     <div class="chat-head">
       <span class="session-title" id="session-title">新会话</span>
       <span class="working" id="working-indicator" hidden title="agent 正在处理"><span class="spin" aria-hidden="true">⟳</span>工作中 <span class="t">0s</span></span>
@@ -72,6 +73,7 @@
     <div class="lock-banner preview" id="preview-banner" hidden>
       <span class="lock-text" id="preview-text"></span>
       <span class="spacer"></span>
+      <button class="btn" id="preview-background" title="在独立标签页打开此会话，可与当前会话并行运行">并行运行 ↗</button>
       <button class="btn primary" id="preview-close">返回当前会话</button>
     </div>
 

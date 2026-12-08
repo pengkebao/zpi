@@ -37,6 +37,7 @@ export class Renderer {
       previewBanner: doc.getElementById('preview-banner'),
       previewText: doc.getElementById('preview-text'),
       previewClose: doc.getElementById('preview-close'),
+      tabBar: doc.getElementById('tab-bar'),
       sideLeft: doc.getElementById('side-left'),
       sideRight: doc.getElementById('side-right'),
       changes: doc.getElementById('changes'),
@@ -343,9 +344,33 @@ export class Renderer {
 
   // ---- chrome --------------------------------------------------------
 
+  tabs() {
+    const s = this.state;
+    const bar = this.el.tabBar;
+    if (!bar) return;
+    const key = s.tabs.map((t) => t.tag + ':' + (s.tabBusy[t.tag] ? 'b' : 'i')).join('|') + '|' + s.activeTag;
+    if (bar.dataset.key === key) return;
+    bar.dataset.key = key;
+    bar.textContent = '';
+    if (s.tabs.length <= 1) { bar.hidden = true; return; }
+    bar.hidden = false;
+    for (const t of s.tabs) {
+      const b = this.doc.createElement('button');
+      b.type = 'button';
+      b.className = 'tab' + (t.tag === s.activeTag ? ' active' : '');
+      const busy = s.tabBusy[t.tag];
+      b.innerHTML = '<span class="dot' + (busy ? ' busy' : '') + '"></span><span class="tn"></span><span class="tx">×</span>';
+      b.querySelector('.tn').textContent = t.name;
+      b.querySelector('.tx').addEventListener('click', (e) => { e.stopPropagation(); this.onCloseTab && this.onCloseTab(t.tag); });
+      b.addEventListener('click', () => this.onSwitchTab && this.onSwitchTab(t.tag));
+      bar.appendChild(b);
+    }
+  }
+
   chrome() {
     const s = this.state;
     this.el.conn.textContent = s.connected ? '已连接' : '连接中…';
+    this.tabs(); // tab strip re-renders on its own key (cheap no-op otherwise)
     this.el.conn.dataset.state = s.connected ? 'ok' : 'connecting';
     this.el.sessionTitle.textContent = s.session?.name || (s.messages.find((m) => m.kind === 'user')?.text || '').slice(0, 30) || '新会话';
     // Show the real project path (not the encoded --dir-- name).
@@ -406,6 +431,8 @@ export class Renderer {
       if (pv) {
         const name = pv.name || (pv.path ? (pv.path.split('/').pop() || '').replace(/\.jsonl$/, '').slice(0, 42) : '');
         this.el.previewText.textContent = `正在预览 ${name}${pv.streaming ? '（进行中）' : ''} — 当前会话未受影响`;
+        const bg = this.doc.getElementById('preview-background');
+        if (bg) bg.dataset.path = pv.path || '';
         this.el.previewBanner.hidden = false;
       } else {
         this.el.previewBanner.hidden = true;

@@ -22,15 +22,62 @@ function rpc(type, params = {}) {
   return new Promise((resolve) => {
     const id = `c${++rpcSeq}`;
     pending.set(id, resolve);
+    const body = { type, id, ...params };
+    // Multi-session: RPCs address the ACTIVE tab (tag 0 = boot session).
+    if (state.activeTag) body.tag = state.activeTag;
     fetch('/api/rpc', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ type, id, ...params }),
+      body: JSON.stringify(body),
     }).catch(() => {
       pending.delete(id);
       resolve({ type: 'response', id, command: type, success: false, error: 'network' });
     });
   });
+}
+
+// Open a background tab on another session (multi-task): the tab gets its
+// own turn engine, so prompts there run while THIS session keeps streaming.
+async function openTab(opts) {
+  const r = await new Promise((resolve) => {
+    const id = `c${++rpcSeq}`;
+    pending.set(id, resolve);
+    fetch('/api/rpc', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ type: 'open_tab', id, ...opts }),
+    }).catch(() => {
+      pending.delete(id);
+      resolve({ type: 'response', id, command: 'open_tab', success: false, error: 'network' });
+    });
+  });
+  if (!r.success) { appendSystem(state, `打开会话失败：${r.error || '?'}`); paint(); return; }
+  const name = opts.path ? (opts.path.split('/').pop() || '').replace(/\.jsonl$/, '').slice(0, 20) : (opts.cwd ? opts.cwd.split('/').pop() : '新会话');
+  reduce(state, { type: 'tab_opened', tag: r.data.tag, name, session: null });
+  // Load the tab's transcript (tagged get_messages on the new tab).
+  const r2 = await rpc('get_messages');
+  if (r2.success) reduce(state, r2);
+  const r3 = await rpc('get_state');
+  if (r3.success) reduce(state, r3);
+  paint();
+}
+
+async function closeTab(tag) {
+  const r = await rpc('close_tab', { tag });
+  if (r.success) reduce(state, { type: 'tab_closed', tag });
+  paint();
+}
+
+async function switchTab(tag) {
+  if (tag === state.activeTag) return;
+  state.activeTag = tag;
+  state.messages = [];
+  state.preview = null;
+  const r2 = await rpc('get_messages');
+  if (r2.success) reduce(state, r2);
+  const r3 = await rpc('get_state');
+  if (r3.success) reduce(state, r3);
+  paint();
 }
 
 function resolvePending(ev) {
@@ -60,12 +107,14 @@ function connect() {
   es.onmessage = (e) => {
     let ev;
     try { ev = JSON.parse(e.data); } catch { return; }
+    // Tagged envelope (multi-session): responses for OTHER tabs still need
+    // their pending promise resolved (open_tab / get_messages issued from a
+    // now-inactive tab), so resolve BEFORE the active-tag filter in reduce.
     const inner = ev.event || ev;
-    reduce(state, inner);
-    syncWorkTimer();
-    onEvent(inner); // US-005: notifications on turn-end / approval
-    // toolcall_start is nested: message_update.assistantMessageEvent.
     if (inner.type === 'response') resolvePending(inner);
+    reduce(state, ev);
+    syncWorkTimer();
+    onEvent(ev.event || inner); // US-005: notifications on turn-end / approval
     if (state.needsResync) { state.needsResync = false; resync(); }
     paint();
     // The first prompt of a fresh session is when its file is created (empty
@@ -436,6 +485,7 @@ function paint() {
       r.applyTheme(state.theme);
     }
     r.transcript();
+    r.tabs();
     r.chrome();
     r.models(state.models, state.model);
     r.thinkingLevels(state.thinkingLevels, state.thinking);
@@ -672,6 +722,8 @@ window.addEventListener('keydown', (e) => {
 // ---- chrome wiring ---------------------------------------------------------
 
 r.onSelectSession = (x) => selectSession(x);
+r.onSwitchTab = (tag) => switchTab(tag);
+r.onCloseTab = (tag) => closeTab(tag);
 // Styled confirm() built on <dialog #confirm-dialog>. Resolves true when the
 // user confirmed. `opts`: { title, message (may contain <b>…</b>), okText,
 // danger, icon (a glyph for the chip), meta ([{k,v}] rows shown under the
@@ -773,6 +825,14 @@ document.getElementById('lock-takeover').addEventListener('click', takeover);
 // Preview banner: back to the live session (no backend round-trip needed —
 // closing the preview swaps the transcript back and refetches messages).
 document.getElementById('preview-close').addEventListener('click', () => closePreview());
+// Preview → background tab (multi-task): the previewed session becomes a
+// real tab with its own turn engine; prompts there run in parallel with
+// THIS session.
+document.getElementById('preview-background').addEventListener('click', () => {
+  const path = document.getElementById('preview-background').dataset.path;
+  closePreview();
+  if (path) openTab({ path });
+});
 // Review-pane revert (issue #15): restore the file from git (or delete a
 // new one). The backend re-broadcasts changes_reverted; the pane re-fetches.
 r.onRevert = (path) => { rpc('revert_file', { name: path }); };

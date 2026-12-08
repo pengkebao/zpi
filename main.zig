@@ -649,6 +649,20 @@ fn runGui(
     // trust/home context the TUI uses.
     rpc.configureSkills(home_dir, project_trusted);
     var server = gui_server.GuiServer.init(alloc, io, opts, rpc);
+    // Multi-session tabs: the server can build additional Session/Rpc pairs
+    // (open_tab) sharing the config/registry — each tab is an independent
+    // turn engine with its own job thread and per-session abort flag.
+    server.boot_pid = @as(i64, platform.pid());
+    server.tab_factory = .{
+        .alloc = alloc,
+        .io = io,
+        .cfg = cfg,
+        .registry = session.registry,
+        .sessions_dir = sessions_dir,
+        .cwd_abs = cwd_abs,
+        .home_dir = home_dir,
+        .project_trusted = project_trusted,
+    };
     // ZPI_GUI_TOKEN pins the token for long-running services (docs/remote.md).
     // Malformed values are ignored with a warning — never a weaker token.
     if (platform.envGet(init_environ, "ZPI_GUI_TOKEN")) |fixed| {
@@ -657,8 +671,13 @@ fn runGui(
         }
     }
     session.quiet = true;
-    session.json_sink = server.hubSink();
-    rpc.out_sink = server.hubSink();
+    // Tag 0: the boot tab's events carry {"tag":0,...} like every other
+    // tab, so the frontend can filter per-tab streams. (Unwrapped events
+    // would bypass the tab filter and bleed into whichever tab is active.)
+    server.boot_sink.server = &server;
+    server.boot_sink.tag = 0;
+    session.json_sink = server.boot_sink.sink();
+    rpc.out_sink = server.boot_sink.sink();
     // Claim the session lock now (the store exists). If another live
     // process holds it, the browser boots into read-only with a banner +
     // takeover; otherwise the GUI is the writer for this session.
