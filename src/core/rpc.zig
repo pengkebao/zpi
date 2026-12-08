@@ -1671,6 +1671,38 @@ pub const Rpc = struct {
         self.okData(job.id, "export_html", o.items) catch {};
     }
 
+    /// After adopting a store, apply whatever model / thinking level that
+    /// session last used (pi replays model_change / thinking_level_change on
+    /// resume). Without this the GUI kept the start-up default after a
+    /// switch, so the next prompt went to the wrong model and the <select>
+    /// lied. Only an entry that names a model still present in models.json
+    /// is applied; anything else leaves the current model alone.
+    fn applyRecordedModel(self: *Rpc, st: *ss.Store) void {
+        if (st.latestModelChange(self.alloc)) |mc| {
+            defer {
+                self.alloc.free(mc.provider);
+                self.alloc.free(mc.model_id);
+            }
+            if (self.findModel(mc.provider, mc.model_id)) |m| {
+                if (!std.mem.eql(u8, m.id, self.session.model.id) or
+                    !std.mem.eql(u8, m.provider, self.session.model.provider))
+                {
+                    if (aiprovider.buildFromModel(self.alloc, self.io, m)) |p| {
+                        if (self.owned_provider) |old| old.deinit();
+                        self.owned_provider = p;
+                        self.session.provider = p;
+                        self.session.model = m;
+                        self.session.thinking_level = m.thinking_level;
+                    } else |_| {}
+                }
+            }
+        }
+        if (st.latestThinkingLevel(self.alloc)) |lv| {
+            defer self.alloc.free(lv);
+            if (config.ThinkingLevel.fromStr(lv)) |tl| self.session.thinking_level = tl;
+        }
+    }
+
     pub fn cmdSwitchSession(self: *Rpc, job: *const Job) !void {
         const path = job.name orelse {
             self.fail(job.id, "switch_session", "missing \"name\" (session path)") catch {};
@@ -1718,6 +1750,7 @@ pub const Rpc = struct {
             return;
         };
         if (old) |o| o.deinit();
+        self.applyRecordedModel(new_st);
         self.emitHeader(new_st);
         if (locked_holder) |h| {
             // rememberHolder takes ownership of h's strings (they live in
@@ -1782,6 +1815,7 @@ pub const Rpc = struct {
             return;
         };
         if (old) |o| o.deinit();
+        self.applyRecordedModel(cloned);
         self.emitHeader(cloned);
         self.ok(job.id, "clone") catch {};
     }

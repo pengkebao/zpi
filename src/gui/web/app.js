@@ -68,6 +68,11 @@ function connect() {
     if (inner.type === 'response') resolvePending(inner);
     if (state.needsResync) { state.needsResync = false; resync(); }
     paint();
+    // The first prompt of a fresh session is when its file is created (empty
+    // sessions never touch the disk), so this is the moment the sidebar can
+    // show it. Without the refresh a new chat stayed invisible until a
+    // manual reload / session switch.
+    if (inner.type === 'agent_settled') refreshLists();
   };
 }
 
@@ -225,6 +230,15 @@ function registerSW() {
   navigator.serviceWorker.register('/sw.js').catch(() => {}); // silent
 }
 
+// Sidebar data only (sessions + projects); cheap enough to run after
+// every turn.
+async function refreshLists() {
+  const [r2, r3] = await Promise.all([rpc('list_sessions'), rpc('list_projects')]);
+  if (r2.success) reduce(state, r2);
+  if (r3.success) reduce(state, r3);
+  paint();
+}
+
 async function refreshAll() {
   const [s, sess, projects, models, levels, cmds] = await Promise.all([
     rpc('get_state'),
@@ -335,7 +349,12 @@ async function setModel(ref) {
     paint();
     return;
   }
-  const r2 = await rpc('get_available_thinking_levels');
+  // The set_model response carries no modelId, so state.model would keep
+  // the OLD value while the <select> (moved by the user) shows the new one.
+  // Re-read get_state: the backend is authoritative, and it reports the
+  // bare id the same way a session switch does.
+  const [r0, r2] = await Promise.all([rpc('get_state'), rpc('get_available_thinking_levels')]);
+  if (r0.success) reduce(state, r0);
   if (r2.success) reduce(state, r2);
   paint();
 }

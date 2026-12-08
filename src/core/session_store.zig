@@ -1191,7 +1191,16 @@ pub const Store = struct {
         return null;
     }
 
-    /// The latest model change on the leaf path (owned fields), if any.
+    /// The model the leaf path last used (owned fields), if any.
+    ///
+    /// pi getBranchSelection: walk back from the leaf and take whichever
+    /// comes first — a `model_change` entry, or an assistant message (whose
+    /// `provider`/`model` name the model that actually answered). The
+    /// fallback matters because an explicit set_model is NOT recorded per
+    /// prompt: a session started on the default model and never switched has
+    /// no model_change at all, and without the fallback reopening it would
+    /// keep whatever model was selected before the switch (the user:
+    /// "模型没有随历史会话切换").
     pub const ModelChange = struct { provider: []u8, model_id: []u8 };
 
     pub fn latestModelChange(self: *Store, alloc: std.mem.Allocator) ?ModelChange {
@@ -1201,6 +1210,20 @@ pub const Store = struct {
         while (i > 0) {
             i -= 1;
             const e = path.items[i];
+            if (e.kind == .message) {
+                var m = parseMessageEntry(alloc, e.line) orelse continue;
+                defer m.deinit();
+                if (m.role != .assistant) continue;
+                const mp = m.provider orelse continue;
+                const mm = m.model_id orelse continue;
+                if (mp.len == 0 or mm.len == 0) continue;
+                const provider = alloc.dupe(u8, mp) catch return null;
+                const model_id = alloc.dupe(u8, mm) catch {
+                    alloc.free(provider);
+                    return null;
+                };
+                return .{ .provider = provider, .model_id = model_id };
+            }
             if (e.kind != .model_change) continue;
             const provider = jsonStringField(alloc, e.line, "provider") orelse continue;
             const model_id = jsonStringField(alloc, e.line, "modelId") orelse {

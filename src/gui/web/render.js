@@ -421,10 +421,15 @@ export class Renderer {
 
   models(list, current) {
     const sel = this.el.model;
-    const key = list.map((m) => `${m.provider}/${m.id}`).join('|') + '|' + current;
-    if (sel.dataset.key === key) return;
-    sel.dataset.key = key;
-    sel.textContent = '';
+    // The option LIST is rebuilt only when the models change. The selected
+    // option is synced on every call: the user can move the <select> by hand
+    // (a failed set_model rolls it back, a session switch changes the
+    // backend's model to one we already had before) and `current` alone does
+    // not tell us whether the DOM still agrees with state.model.
+    const listKey = list.map((m) => `${m.provider}/${m.id}`).join('|');
+    if (sel.dataset.key !== listKey) {
+      sel.dataset.key = listKey;
+      sel.textContent = '';
     const byProv = new Map();
     for (const m of list) {
       const p = m.provider || 'model';
@@ -438,7 +443,6 @@ export class Renderer {
         const o = this.doc.createElement('option');
         const ref = `${m.provider}/${m.id}`;
         o.value = ref; o.textContent = m.id;
-        if (ref === current || m.id === current) o.selected = true;
         g.appendChild(o);
       }
       sel.appendChild(g);
@@ -447,6 +451,14 @@ export class Renderer {
       const o = this.doc.createElement('option');
       o.textContent = current || '(无模型)';
       sel.appendChild(o);
+    }
+    }
+    // `current` is the bare id get_state reports (or a "provider/id" ref
+    // after set_model); match either, preferring the exact ref.
+    if (current) {
+      const hit = [...sel.options].find((o) => o.value === current) ||
+        [...sel.options].find((o) => o.value.endsWith('/' + current));
+      if (hit && sel.value !== hit.value) sel.value = hit.value;
     }
   }
 

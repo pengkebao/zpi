@@ -121,3 +121,66 @@ test "switch_session into a locked session twice does not double-free the holder
         }
     }
 }
+
+// pi replays a session's recorded model_change / thinking_level_change on
+// resume. The GUI's switch_session used to skip that, so the model stayed
+// at whatever was selected before the switch (the user: "模型没有随历史
+// 会话切换"). Session file B records model "b-id"; after switching into B
+// the live session must use b-id, and get_state must advertise it.
+test "switch_session applies the model recorded in the session file" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [1024]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+    const sess_dir = try std.fmt.allocPrint(alloc, "{s}/sessions", .{root});
+    defer alloc.free(sess_dir);
+    try std.Io.Dir.cwd().createDirPath(io, sess_dir);
+
+    const path_a = try std.fmt.allocPrint(alloc, "{s}/a.jsonl", .{sess_dir});
+    defer alloc.free(path_a);
+    const path_b = try std.fmt.allocPrint(alloc, "{s}/b.jsonl", .{sess_dir});
+    defer alloc.free(path_b);
+    try writeSession(io, path_a, root, "aaaaaaaa-0000-0000-0000-000000000001");
+    // B: header + a model_change entry on the branch (ids/parentId as the
+    // store writes them; parent is the header-less root, i.e. null).
+    const line_b = try std.fmt.allocPrint(alloc,
+        "{{\"type\":\"session\",\"version\":3,\"id\":\"{s}\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"{s}\"}}\n" ++
+            "{{\"type\":\"model_change\",\"id\":\"bbbb0001\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:01.000Z\",\"provider\":\"test\",\"modelId\":\"b-id\"}}\n",
+        .{ "bbbbbbbb-0000-0000-0000-000000000002", root });
+    defer alloc.free(line_b);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path_b, .data = line_b });
+
+    var model_a = try makeModel(alloc);
+    defer freeModel(alloc, &model_a);
+    var model_b = try makeModel(alloc);
+    defer freeModel(alloc, &model_b);
+    alloc.free(model_b.id);
+    model_b.id = try alloc.dupe(u8, "b-id");
+    alloc.free(model_b.name);
+    model_b.name = try alloc.dupe(u8, "model-b");
+
+    const provider = try aiprovider.buildFromModel(alloc, io, &model_a);
+    var registry = tools.Registry.init(alloc);
+    try tools.registerAll(&registry);
+    defer registry.deinit();
+    var session = try agent.Session.init(alloc, io, &model_a, &registry, provider, "test");
+    defer provider.deinit();
+    defer if (session.store) |st| st.deinit();
+    defer session.deinit();
+    var cfg = config.Config{ .base_dir = @constCast(root), .models = .init(alloc) };
+    try cfg.models.append(model_a);
+    try cfg.models.append(model_b);
+    defer cfg.models.deinit();
+    var rpc = rpcmod.Rpc.init(alloc, io, &session, &cfg, sess_dir, root, std.Io.File.stdout());
+    defer rpc.deinit();
+
+    try std.testing.expectEqualStrings("test-id", session.model.id);
+    const job = rpcmod.Rpc.Job{ .type = "switch_session", .name = path_b };
+    try rpc.cmdSwitchSession(&job);
+    try std.testing.expectEqualStrings("b-id", session.model.id);
+    try std.testing.expectEqualStrings("test", session.model.provider);
+}

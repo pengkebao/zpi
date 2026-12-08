@@ -2,6 +2,7 @@
 const std = @import("std");
 const ss = @import("src/core/session_store.zig");
 const Store = ss.Store;
+const msg = @import("src/core/message.zig");
 
 fn headerFile(cwd: []const u8) []u8 {
     return std.fmt.allocPrint(std.testing.allocator,
@@ -287,4 +288,45 @@ test "migrateLegacyDirs: missing sessions dir is a no-op, not an error" {
         return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 0), m.migrated);
     try std.testing.expectEqual(@as(u32, 0), m.skipped);
+}
+
+// pi getBranchSelection: a session that never had an explicit model switch
+// records no model_change, but every assistant message names the model that
+// answered. latestModelChange must fall back to it — otherwise reopening such
+// a session keeps whatever model was selected before the switch.
+test "latestModelChange falls back to the last assistant message's provider/model" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [1024]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+    const sess_dir = try std.fmt.allocPrint(alloc, "{s}/sessions", .{root});
+    defer alloc.free(sess_dir);
+    try std.Io.Dir.cwd().createDirPath(io, sess_dir);
+    var st = try ss.Store.create(alloc, io, sess_dir, root, .{});
+    defer st.deinit();
+    // No model_change anywhere: a user message, then the assistant that
+    // answered it on "p/gamma".
+    var um = msg.Message.init(alloc);
+    defer um.deinit();
+    um.role = .user;
+    try um.blocks.append(.{ .text = try alloc.dupe(u8, "hi") });
+    st.recordMessage(&um);
+    var am = msg.Message.init(alloc);
+    defer am.deinit();
+    am.role = .assistant;
+    try am.blocks.append(.{ .text = try alloc.dupe(u8, "yo") });
+    am.provider = try alloc.dupe(u8, "p");
+    am.model_id = try alloc.dupe(u8, "gamma");
+    st.recordMessage(&am);
+
+    const mc = st.latestModelChange(alloc) orelse return error.NoFallback;
+    defer {
+        alloc.free(mc.provider);
+        alloc.free(mc.model_id);
+    }
+    try std.testing.expectEqualStrings("p", mc.provider);
+    try std.testing.expectEqualStrings("gamma", mc.model_id);
 }
