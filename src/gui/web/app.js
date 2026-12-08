@@ -342,9 +342,11 @@ async function peekSession(x) {
 function closePreview() {
   if (!state.preview) return;
   reduce(state, { type: 'peek_close' });
-  // The live transcript was replaced while previewing — refetch the
-  // authoritative copy (cheap: local session, read-only path).
-  rpc('get_messages').then((r) => { if (r.success) { reduce(state, r); paint(); } });
+  // state.messages was NEVER swapped (the live transcript kept receiving
+  // SSE deltas while previewing), so no refetch is needed — just land the
+  // user back at the newest message.
+  state.jumpToLatest = true;
+  paint();
 }
 
 async function selectSession(x, quiet) {

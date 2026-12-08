@@ -486,11 +486,13 @@ function applyResponse(state, ev) {
       return;
 
     case 'peek_messages':
-      // READ-ONLY preview of another session: same transcript shape as
-      // get_messages, but state.session / streaming stay UNTOUCHED — the
-      // live turn keeps running in the real session.
+      // READ-ONLY preview of another session. state.messages (the LIVE
+      // transcript) stays untouched: SSE deltas keep mutating it while the
+      // user reads the preview. The preview renders its own static
+      // snapshot (render.transcript picks preview.messages when set) —
+      // sharing one array here made the live turn's text bleed into the
+      // previewed session's view.
       state.preview = { path: state._peekPath || null, name: state._peekName || null, streaming: !!data.active, messages: fromHistory(data?.messages || []) };
-      state.messages = state.preview.messages;
       state.jumpToLatest = true;
       return;
 

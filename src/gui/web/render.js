@@ -76,7 +76,10 @@ export class Renderer {
 
   transcript() {
     const { transcript, welcome } = this.el;
-    const items = this.state.messages;
+    // Preview mode renders the peeked session's snapshot; the live
+    // transcript keeps receiving SSE deltas in state.messages and is shown
+    // again when the preview closes.
+    const items = this.state.preview ? this.state.preview.messages : this.state.messages;
     welcome.hidden = items.length > 0 && !this.state.zeroModel;
 
     // Remove nodes for items that vanished (new session / switch).
