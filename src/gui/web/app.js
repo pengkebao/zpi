@@ -486,6 +486,7 @@ function paint() {
     }
     r.transcript();
     r.tabs();
+    r.usage();
     r.chrome();
     r.models(state.models, state.model);
     r.thinkingLevels(state.thinkingLevels, state.thinking);

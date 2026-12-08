@@ -19,6 +19,7 @@ export const initialState = () => ({
   tabs: [{ tag: 0, name: '本页' }], // multi-session tabs; tag 0 = boot session
   activeTag: 0,            // which tab the composer/transcript shows
   tabBusy: {},             // tag -> bool (that tab's turn is running)
+  usage: null,             // {input,output,cached,cost,contextTokens,contextWindow,autoCompaction}
   _peekPath: null,         // scratch: path for the in-flight peek_messages rpc
   _peekName: null,         // scratch: display name for the preview banner
   session: null,           // {id, path, name}
@@ -305,6 +306,17 @@ export function reduce(state, ev) {
 
     case 'message_end': {
       const m = ev.message || {};
+      // Final usage from the assistant message: live-update the footer
+      // without waiting for the next get_state.
+      if (m.role === 'assistant' && m.usage && state.usage) {
+        const u = m.usage;
+        const u0 = state.usage;
+        u0.output = u.output ?? u0.output;
+        u0.input = u.input ?? u0.input;
+        u0.cached = u.cacheRead ?? u0.cached;
+        if (u.cost?.total != null) u0.cost = u.cost.total;
+        if (u.totalTokens) u0.contextTokens = u.totalTokens;
+      }
       if (m.role === 'toolResult') {
         endTool(state, m.toolCallId, m.content || '', !!m.isError, null);
         // A tool (write/edit) may have touched a file → the review pane is
@@ -449,6 +461,8 @@ function applyResponse(state, ev) {
       // turn will arrive on the fresh stream, so enter streaming state now —
       // otherwise the composer stays enabled and 工作中 never shows.
       if (data.isStreaming && !state.streaming) { state.streaming = true; state.workStartedAt = Date.now(); }
+      // Usage stats for the footer (pi footer statsLine).
+      if (data.usage) state.usage = data.usage;
       if (data.sessionId) state.session = { id: data.sessionId, path: data.sessionFile || null, name: data.sessionName || null, cwd: data.cwd || null };
       // Lock state (spec §5.3): the server is authoritative on who writes.
       if (data.lock === 'locked') state.lock = { holder: data.lockHolder || null, state: 'locked' };

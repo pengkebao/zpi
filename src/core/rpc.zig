@@ -35,6 +35,7 @@ const config = @import("config.zig");
 const aiprovider = @import("../ai/provider.zig");
 const shell = @import("../tools/shell.zig");
 const sl = @import("session_lock.zig");
+const compact = @import("compaction.zig");
 const platform = @import("../platform.zig");
 const skills = @import("skills.zig");
 const ui_theme = @import("../ui/theme.zig");
@@ -1456,6 +1457,31 @@ pub const Rpc = struct {
         const p2 = std.fmt.allocPrint(self.alloc, ",\"pendingMessageCount\":{d}", .{s.queuedPeekLen() + s.followUpCount()}) catch return;
         defer self.alloc.free(p2);
         try o.appendSlice(p2);
+        // Usage block for the web footer (pi footer statsLine: ↑in ↓out R
+        // cache-read W cache-write CH% $cost ctx%/window (auto)). Numbers
+        // come from the session file's accumulated usage; context tokens
+        // from the live estimate (same formula the TUI footer uses).
+        {
+            var input: u64 = 0;
+            var output: u64 = 0;
+            var cached: u64 = 0;
+            var cost: f64 = 0;
+            if (s.store) |st| {
+                var stats = st.collectStats(self.alloc);
+                defer stats.deinit(self.alloc);
+                input = stats.tokens_input;
+                output = stats.tokens_output;
+                cached = stats.tokens_cached;
+                cost = stats.cost_total;
+            }
+            const ctx_tokens = compact.estimateContextTokens(s.context.messages.items);
+            const window = s.model.context_window;
+            const p3 = std.fmt.allocPrint(self.alloc, ",\"usage\":{{\"input\":{d},\"output\":{d},\"cached\":{d},\"cost\":{d:.3},\"contextTokens\":{d},\"contextWindow\":{d},\"autoCompaction\":{}}}", .{
+                input, output, cached, cost, ctx_tokens, window, s.compaction.enabled,
+            }) catch return;
+            defer self.alloc.free(p3);
+            try o.appendSlice(p3);
+        }
         // Theme for the GUI (US-003): the active pi theme, resolved to CSS
         // colours. Reloaded from disk on every get_state so a theme change in
         // the TUI (or a new pi config) is picked up on the GUI's next

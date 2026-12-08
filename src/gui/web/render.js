@@ -38,6 +38,7 @@ export class Renderer {
       previewText: doc.getElementById('preview-text'),
       previewClose: doc.getElementById('preview-close'),
       tabBar: doc.getElementById('tab-bar'),
+      usageBar: doc.getElementById('usage-bar'),
       sideLeft: doc.getElementById('side-left'),
       sideRight: doc.getElementById('side-right'),
       changes: doc.getElementById('changes'),
@@ -343,6 +344,33 @@ export class Renderer {
   }
 
   // ---- chrome --------------------------------------------------------
+
+  usage() {
+    const s = this.state;
+    const bar = this.el.usageBar;
+    if (!bar) return;
+    const u = s.usage;
+    if (!u || (!u.input && !u.output && !u.cost)) { bar.hidden = true; return; }
+    bar.hidden = false;
+    const fmtT = (n) => n < 1000 ? String(n) : n < 10000 ? (n / 1000).toFixed(1) + 'k' : n < 1e6 ? Math.round(n / 1000) + 'k' : n < 1e7 ? (n / 1e6).toFixed(1) + 'M' : Math.round(n / 1e6) + 'M';
+    const parts = [];
+    if (u.input) parts.push('\u2191' + fmtT(u.input));
+    if (u.output) parts.push('\u2193' + fmtT(u.output));
+    if (u.cached) parts.push('R' + fmtT(u.cached));
+    if (u.cost) parts.push('$' + Number(u.cost).toFixed(3));
+    let pct = null;
+    let ctx = '';
+    if (u.contextWindow) {
+      pct = u.contextTokens * 100 / u.contextWindow;
+      ctx = pct.toFixed(1) + '%/' + fmtT(u.contextWindow) + (u.autoCompaction ? ' (auto)' : '');
+    } else if (u.contextTokens) {
+      ctx = fmtT(u.contextTokens);
+    }
+    if (ctx) parts.push(ctx);
+    bar.textContent = parts.join('  ');
+    bar.classList.toggle('warn', pct != null && pct > 70);
+    bar.classList.toggle('danger', pct != null && pct > 90);
+  }
 
   tabs() {
     const s = this.state;
