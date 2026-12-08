@@ -291,3 +291,26 @@ test "steering drain: queued message emits steering_injected at injection, not q
     }
     try std.testing.expect(found);
 }
+
+test "estimateTextTokens: ASCII stays bytes/4, CJK is NOT under-counted 2x" {
+    const compact = @import("src/core/compaction.zig");
+    const alloc = std.testing.allocator;
+    const ascii = try alloc.alloc(u8, 100);
+    defer alloc.free(ascii);
+    @memset(ascii, 'a');
+    const cjk = try alloc.alloc(u8, 300); // 100 × "中" (3 bytes each)
+    defer alloc.free(cjk);
+    var i: usize = 0;
+    while (i < cjk.len) : (i += 3) @memcpy(cjk[i .. i + 3], "中");
+    // 100 ASCII chars → 25 tokens (unchanged behaviour).
+    try std.testing.expectEqual(@as(u64, 25), compact.estimateTextTokens(ascii));
+    // 100 Chinese chars = 300 bytes. bytes/4 said 75; real tokenizers give
+    // ~100–150. Must be well above the old estimate (the under-count let a
+    // 242k-token request through a window the estimate thought was fine).
+    const c = compact.estimateTextTokens(cjk);
+    try std.testing.expect(c >= 100 and c <= 160);
+    // Mixed text is additive.
+    const mixed = try std.mem.concat(alloc, u8, &.{ ascii, cjk });
+    defer alloc.free(mixed);
+    try std.testing.expectEqual(@as(u64, 25) + c, compact.estimateTextTokens(mixed));
+}

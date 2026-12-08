@@ -289,3 +289,53 @@ test "delete_session: removes file + lock sidecar; refuses active / foreign-lock
     // 5. already gone → "no such session", no crash.
     cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"delete_session\",\"id\":\"6\",\"name\":\"{s}\"}}", .{path_c}));
 }
+
+test "set_model: accepts the GUI's provider/id reference as well as a bare id" {
+    const alloc = std.testing.allocator;
+    const f = try initFixture(alloc);
+    defer {
+        f.deinit();
+        alloc.destroy(f);
+    }
+    // Two providers; one model id exists under BOTH (the ref must be
+    // unambiguous), and one id contains a slash (org/model).
+    const P = struct {
+        fn add(cfg: *config.Config, a: std.mem.Allocator, prov: []const u8, id: []const u8) !void {
+            try cfg.models.append(.{
+                .provider = try a.dupe(u8, prov),
+                .id = try a.dupe(u8, id),
+                .name = try a.dupe(u8, id),
+                .base_url = try a.dupe(u8, "http://localhost:1/v1"),
+                .api_key = try a.dupe(u8, ""),
+                .api = try a.dupe(u8, "openai-completions"),
+            });
+        }
+    };
+    try P.add(&f.cfg, alloc, "alpha", "m1");
+    try P.add(&f.cfg, alloc, "beta", "m1");
+    try P.add(&f.cfg, alloc, "gamma", "org/m2");
+
+    defer for (f.cfg.models.items) |*m| {
+        alloc.free(m.provider);
+        alloc.free(m.id);
+        alloc.free(m.name);
+        alloc.free(m.base_url);
+        alloc.free(m.api_key);
+        alloc.free(m.api);
+    };
+    // Bare id: ambiguous (alpha/m1 and beta/m1) → the first match (same as before).
+    try std.testing.expectEqualStrings("m1", f.rpc.findModel(null, "m1").?.id);
+    // The GUI's reference: "beta/m1" must resolve to beta's m1, not fail.
+    const bm = f.rpc.findModel(null, "beta/m1") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("beta", bm.provider);
+    try std.testing.expectEqualStrings("m1", bm.id);
+    // Explicit provider + ref still works.
+    try std.testing.expect(f.rpc.findModel("alpha", "alpha/m1") != null);
+    // An id that itself contains a slash, under a provider that is NOT a
+    // known provider prefix: "gamma/org/m2" → gamma + "org/m2"; the bare
+    // "org/m2" (no such provider "org") must still match by full id.
+    try std.testing.expect(f.rpc.findModel(null, "gamma/org/m2") != null);
+    try std.testing.expect(f.rpc.findModel(null, "org/m2") != null);
+    // Unknown → null.
+    try std.testing.expect(f.rpc.findModel(null, "nope/xyz") == null);
+}

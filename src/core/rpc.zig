@@ -1362,9 +1362,28 @@ pub const Rpc = struct {
         self.okData(job.id, "get_state", o.items) catch {};
     }
 
-    fn findModel(self: *Rpc, provider: ?[]const u8, id: []const u8) ?*const config.Config.Model {
+    /// Look a model up by id, or by the GUI's `provider/id` reference (the
+    /// <select> value is "provider/id"). The old code compared the whole ref
+    /// with `m.id`, so every set_model from the web UI failed with "model
+    /// not found" — the dropdown showed the new model while requests kept
+    /// going to the old one (observed as requests to the wrong provider).
+    pub fn findModel(self: *Rpc, provider: ?[]const u8, id_ref: []const u8) ?*const config.Config.Model {
+        var id = id_ref;
+        var prov = provider;
+        if (std.mem.indexOfScalar(u8, id_ref, '/')) |slash| {
+            // "provider/id" — only treat the prefix as a provider when such a
+            // provider exists (an id itself may contain a slash, "org/model").
+            const p = id_ref[0..slash];
+            const has_p = for (self.cfg.models.items) |*m| {
+                if (std.mem.eql(u8, m.provider, p)) break true;
+            } else false;
+            if (has_p and (prov == null or std.mem.eql(u8, prov.?, p))) {
+                prov = p;
+                id = id_ref[slash + 1 ..];
+            }
+        }
         for (self.cfg.models.items) |*m| {
-            if (std.mem.eql(u8, m.id, id) and (provider == null or std.mem.eql(u8, m.provider, provider.?))) return m;
+            if (std.mem.eql(u8, m.id, id) and (prov == null or std.mem.eql(u8, m.provider, prov.?))) return m;
         }
         return null;
     }

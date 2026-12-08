@@ -334,6 +334,15 @@ async function newSession(cwd) {
 
 async function setModel(ref) {
   const r1 = await rpc('set_model', { modelId: ref });
+  if (!r1.success) {
+    // The <select> already shows the new value; put it back so the UI never
+    // claims a model the backend did not switch to.
+    appendSystem(state, `切换模型失败：${r1.error || ref}`);
+    const r0 = await rpc('get_state');
+    if (r0.success) reduce(state, r0);
+    paint();
+    return;
+  }
   const r2 = await rpc('get_available_thinking_levels');
   if (r2.success) reduce(state, r2);
   paint();

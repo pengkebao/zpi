@@ -95,10 +95,20 @@ async function run() {
         } else if (body.type === 'get_available_thinking_levels') {
           reply = { type: 'response', id: body.id, command: 'get_available_thinking_levels', success: true, data: { levels: stateReasoning ? ['off', 'low', 'medium', 'high', 'xhigh', 'max'] : ['off'] } };
         } else if (body.type === 'set_model') {
-          // Record the exact request body (acceptance: mock records it).
-          stateModel = body.modelId;
-          stateReasoning = body.modelId !== 'OpenAI/gpt-5.5'; // test: gpt-5.5 = non-reasoning
-          reply = { type: 'response', id: body.id, command: 'set_model', success: true, data: {} };
+          // Resolve like the real Rpc.findModel: the GUI sends the select's
+          // "provider/id" reference; a ref that names no model must FAIL (the
+          // real backend used to compare the whole ref with the bare id and
+          // rejected every web set_model — the dropdown showed the new model
+          // while requests still went to the old one).
+          const ref = String(body.modelId || '');
+          const known = MODELS.map((m) => `${m.provider}/${m.id}`);
+          const hit = known.includes(ref) ? ref : known.find((k) => k.endsWith('/' + ref));
+          if (!hit) reply = { type: 'response', id: body.id, command: 'set_model', success: false, error: 'model not found: ' + ref };
+          else {
+            stateModel = hit; // the full ref, as get_state would report it resolved
+            stateReasoning = hit !== 'OpenAI/gpt-5.5'; // test: gpt-5.5 = non-reasoning
+            reply = { type: 'response', id: body.id, command: 'set_model', success: true, data: {} };
+          }
         } else if (body.type === 'list_sessions') {
           reply = { type: 'response', id: body.id, command: 'list_sessions', success: true, data: { sessions: [] } };
         } else if (body.type === 'get_commands') {

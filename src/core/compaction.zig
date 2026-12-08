@@ -30,18 +30,33 @@ pub const DEFAULT_SETTINGS = Settings{ .enabled = true, .reserve_tokens = 16384,
 /// count (~1–1.6k tokens), independent of base64 size.
 pub const ESTIMATED_IMAGE_CHARS: u64 = 4800;
 
+/// Tokens for one run of UTF-8 text. `bytes / 4` is the usual English
+/// heuristic, but it UNDER-counts CJK by ~2×: a Chinese character is 3 bytes
+/// (→ 0.75 tokens by /4) yet tokenizes to ~1–1.5 tokens on qwen/GLM. A user
+/// hit "request (242383 tokens) exceeds context size" while the estimate sat
+/// under the window, so auto-compaction never fired. Non-ASCII bytes are
+/// counted at 1 token per 2 bytes (≈ 1.5 tokens per CJK character).
+pub fn estimateTextTokens(text: []const u8) u64 {
+    var ascii: u64 = 0;
+    var other: u64 = 0;
+    for (text) |c| {
+        if (c < 0x80) ascii += 1 else other += 1;
+    }
+    return (ascii + 3) / 4 + (other + 1) / 2;
+}
+
 pub fn estimateTokens(m: *const msg.Message) u64 {
     var chars: u64 = 0;
     for (m.blocks.items) |b| {
         switch (b) {
-            .text => |t| chars += t.len,
-            .thinking => |t| chars += t.len,
-            .tool_call => |tc| chars += tc.name.len + tc.arguments.len,
-            .tool_result => |tr| chars += tr.content.len,
+            .text => |t| chars += estimateTextTokens(t),
+            .thinking => |t| chars += estimateTextTokens(t),
+            .tool_call => |tc| chars += estimateTextTokens(tc.name) + estimateTextTokens(tc.arguments),
+            .tool_result => |tr| chars += estimateTextTokens(tr.content),
             .image => chars += ESTIMATED_IMAGE_CHARS,
         }
     }
-    return (chars + 3) / 4;
+    return chars;
 }
 
 /// Context tokens: trust the last valid assistant usage, then add a chars/4
