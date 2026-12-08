@@ -641,6 +641,7 @@ fn runGui(
     };
     rpc.* = rpcmod.Rpc.init(alloc, io, session, cfg, sessions_dir, cwd_abs, std.Io.File.stdout());
     rpc.installContextGuard();
+    rpc.installAbortFlag();
     // One writer per session (spec §5.3): the GUI takes the session lock on
     // new/switch and re-checks it before every prompt; takeover rewrites it.
     rpc.configureLock(@import("src/core/session_lock.zig").Frontend.gui, @as(i64, platform.pid()));
@@ -2191,6 +2192,7 @@ pub fn main(init: std.process.Init) !void {
                 rpc.deinit();
             }
             rpc.installContextGuard();
+            rpc.installAbortFlag();
             rpc.run();
             session.json_sink = null;
         } else {

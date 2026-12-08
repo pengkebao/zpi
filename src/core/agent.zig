@@ -15,13 +15,21 @@ const wmod = @import("../ui/width.zig");
 
 /// Global abort flag, set by the SIGINT handler (signal handlers cannot
 /// reach session state). Checked between stream chunks and around tool calls.
+/// Sessions WITHOUT their own flag (see Session.abort_flag) fall back to
+/// this; a Session with a flag ignores it — that keeps Ctrl+C as a
+/// process-wide "stop everything" while a per-session ■ only stops that
+/// one turn (multi-session: session A's abort must not kill B's turn).
 var g_abort = std.atomic.Value(bool).init(false);
 
 /// True while an agent turn (prompt round loop) is running. Read cross-thread
 /// by the RPC get_state (page reload mid-turn must learn it's streaming) —
-/// mirrors pi's agentSession.streaming.
+/// mirrors pi's agentSession.streaming. Per-session copies live in
+/// Session.turn_running; the agent-layer global is kept for callers without
+/// a session handle (none today — kept so the API stays honest).
 var g_turn_running = std.atomic.Value(bool).init(false);
 
+/// Broadcast-style abort (SIGINT handler, TUI keyboard): every session that
+/// has NOT opted into per-session abort gets stopped.
 pub fn requestAbort() void {
     g_abort.store(true, .release);
 }
@@ -275,6 +283,19 @@ pub const Session = struct {
     /// compaction swap) — NOT around the whole turn, so getters stay
     /// responsive mid-stream.
     context_guard: ?*std.Io.Mutex = null,
+    /// PER-SESSION abort flag. When set (Rpc sets it with the session
+    /// pointer as ctx), this turn stops — WITHOUT touching other sessions'
+    /// turns (the global g_abort broadcast would kill every concurrent
+    /// turn). `null` = fall back to the global flag (signal-handler
+    /// broadcast, TUI's single-session ESC). Used by isAborted(); the
+    /// closure pair (abort_ctx, abort_check) is what exec_ctx/tools see.
+    abort_flag: ?*std.atomic.Value(bool) = null,
+    /// Stable storage for abort_flag when installAbortFlag is used.
+    abort_flag_storage: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    abort_ctx: ?*anyopaque = null,
+    /// True while this session's turn (prompt round loop) is running; read
+    /// cross-thread by RPC get_state for THIS session only.
+    turn_running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     steering_queue: std.ArrayListUnmanaged([]u8) = .empty,
     /// pi steeringMode: "all" (default) delivers every queued steering
     /// message before the next LLM request; "one-at-a-time" delivers one
@@ -304,10 +325,13 @@ pub const Session = struct {
             .registry = registry,
             .provider = provider,
             .context = try msg.Context.init(alloc, system_prompt),
-            .exec_ctx = .{ .alloc = alloc, .io = io, .cwd = cwd, .abort_check = isAbortedGlobal },
+            .exec_ctx = .{ .alloc = alloc, .io = io, .cwd = cwd, .abort_check = abortCheckCtx },
             .cwd_owned = false,
             .thinking_level = model.thinking_level,
         };
+        // The exec_ctx abort closure targets THIS session (init returns by
+        // value, so ctx can only be wired by the caller after the final
+        // address is known — see installAbortFlag).
         s.system_blocks = .{.{ .text = s.context.system_prompt }};
         return s;
     }
@@ -727,9 +751,49 @@ pub const Session = struct {
         s.pushTurnEvent(.{ .tool_update = .{ .id = id_copy, .output = out_copy } });
     }
 
+    /// Install the per-session abort flag + wire the exec_ctx closure to it.
+    /// MUST be called after the Session has reached its FINAL address (init
+    /// returns by value). Rpc.init callers invoke this alongside
+    /// installContextGuard. Without a flag the session falls back to the
+    /// global broadcast flag (SIGINT semantics) — single-session callers
+    /// (TUI, CLI) can skip this entirely and behave exactly as before.
+    pub fn installAbortFlag(self: *Session) void {
+        self.abort_flag = &self.abort_flag_storage;
+        self.abort_ctx = self;
+        self.exec_ctx.abort_check = abortCheckCtx;
+        self.exec_ctx.abort_ctx = self;
+    }
+
+    /// Closure target for exec_ctx.abort_check: reads THIS session's flag
+    /// (ctx == self). Concurrent sessions each get their own closure, so a
+    /// per-session stop never touches another session's turn.
+    pub fn abortCheckCtx(ctx: ?*anyopaque) bool {
+        const self: *Session = @ptrCast(@alignCast(ctx.?));
+        return self.isAborted();
+    }
+
     pub fn isAborted(self: *Session) bool {
-        _ = self;
+        if (self.abort_flag) |f| return f.load(.acquire);
         return g_abort.load(.acquire);
+    }
+
+    /// Per-session stop: sets THIS session's flag only (falls back to the
+    /// global broadcast when no flag is installed — single-session
+    /// embedding). The Rpc layer calls this for the GUI's ■.
+    pub fn requestAbort(self: *Session) void {
+        if (self.abort_flag) |f| {
+            f.store(true, .release);
+            return;
+        }
+        g_abort.store(true, .release);
+    }
+
+    pub fn clearAbort(self: *Session) void {
+        if (self.abort_flag) |f| {
+            f.store(false, .release);
+            return;
+        }
+        g_abort.store(false, .release);
     }
 
     /// Route session output by kind and mode.
@@ -999,7 +1063,8 @@ pub const Session = struct {
             msgs[boundary..cut],
             previous_summary,
             custom,
-            isAbortedGlobal,
+            abortCheckCtx,
+            self,
             self.model.max_tokens,
         ) catch |e| {
             if (e == error.Aborted) return null;
@@ -1105,9 +1170,9 @@ pub const Session = struct {
         // formatNoModelSelectedMessage()`. An empty model id is zpi's
         // "nothing selected" (fresh install, no provider configured yet).
         if (self.model.id.len == 0) return error.NoModelSelected;
-        clearAbort();
-        g_turn_running.store(true, .release);
-        defer g_turn_running.store(false, .release);
+        self.clearAbort();
+        self.turn_running.store(true, .release);
+        defer self.turn_running.store(false, .release);
         // Events nobody took belong to an earlier turn.
         self.clearTurnEvents();
         self.jsonEvent("{{\"type\":\"agent_start\"}}", .{});

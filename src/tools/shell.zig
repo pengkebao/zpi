@@ -47,7 +47,9 @@ pub const ExecOptions = struct {
     on_data: ?*const fn (data: []const u8, ctx: *anyopaque) void = null,
     on_data_ctx: *anyopaque = undefined,
     /// Returns true when the caller wants the command aborted (Ctrl-C).
-    abort_check: ?*const fn () bool = null,
+    abort_check: ?*const fn (?*anyopaque) bool = null,
+    /// Closure context for abort_check.
+    abort_ctx: ?*anyopaque = null,
     /// Environment map override (null = inherit).
     env_map: ?*const process.Environ.Map = null,
 };
@@ -92,7 +94,7 @@ fn readerMain(ctx: ReaderCtx) void {
 }
 
 fn isAborted(opts: ExecOptions) bool {
-    if (opts.abort_check) |f| return f();
+    if (opts.abort_check) |f| return f(opts.abort_ctx);
     return false;
 }
 

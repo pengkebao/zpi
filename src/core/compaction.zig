@@ -471,9 +471,10 @@ const SummarySession = struct {
     stream_thinking: std.array_list.Managed(u8),
     stream_tools: std.array_list.Managed(msg.ToolCall),
     stream_usage: ?msg.Usage = null,
-    abort_check: ?*const fn () bool = null,
+    abort_check: ?*const fn (?*anyopaque) bool = null,
+    abort_ctx: ?*anyopaque = null,
 
-    pub fn init(alloc: std.mem.Allocator, abort_check: ?*const fn () bool) SummarySession {
+    pub fn init(alloc: std.mem.Allocator, abort_check: ?*const fn (?*anyopaque) bool, abort_ctx: ?*anyopaque) SummarySession {
         return .{
             .alloc = alloc,
             .stream_text = std.array_list.Managed(u8).init(alloc),
@@ -481,6 +482,7 @@ const SummarySession = struct {
             .stream_tools = std.array_list.Managed(msg.ToolCall).init(alloc),
             .stream_usage = null,
             .abort_check = abort_check,
+            .abort_ctx = abort_ctx,
         };
     }
 
@@ -496,7 +498,7 @@ const SummarySession = struct {
     }
 
     pub fn isAborted(self: *SummarySession) bool {
-        return if (self.abort_check) |c| c() else false;
+        return if (self.abort_check) |c| c(self.abort_ctx) else false;
     }
 
     /// Retry notices from the provider layer: a compaction summary retry is
@@ -564,7 +566,8 @@ pub fn generateSummary(
     messages_to_summarize: []const msg.Message,
     previous_summary: ?[]const u8,
     custom_instructions: ?[]const u8,
-    abort_check: ?*const fn () bool,
+    abort_check: ?*const fn (?*anyopaque) bool,
+    abort_ctx: ?*anyopaque,
     max_tokens: usize,
 ) !SummaryResult {
     _ = io; // reserved for abort-aware sleeps; provider handles retries
@@ -605,7 +608,7 @@ pub fn generateSummary(
     try wire.append(.{ .role = .system, .blocks = sys_blocks.items });
     try wire.append(.{ .role = .user, .blocks = user_blocks.items });
 
-    var sess = SummarySession.init(alloc, abort_check);
+    var sess = SummarySession.init(alloc, abort_check, abort_ctx);
     defer sess.deinit();
     // Compaction is a cheap summarization call: no reasoning effort.
     aiprovider.streamDispatch(provider, model_id, wire.items, "[]", true, config.ThinkingLevel.off, .{}, max_tokens, &sess) catch |e| {
@@ -713,7 +716,8 @@ pub fn generateBranchSummary(
     model_id: []const u8,
     messages: []const msg.Message,
     custom_instructions: ?[]const u8,
-    abort_check: ?*const fn () bool,
+    abort_check: ?*const fn (?*anyopaque) bool,
+    abort_ctx: ?*anyopaque,
     max_tokens: usize,
 ) !SummaryResult {
     _ = io; // reserved for abort-aware sleeps; provider handles retries
@@ -750,7 +754,7 @@ pub fn generateBranchSummary(
     try wire.append(.{ .role = .system, .blocks = sys_blocks.items });
     try wire.append(.{ .role = .user, .blocks = user_blocks.items });
 
-    var sess = SummarySession.init(alloc, abort_check);
+    var sess = SummarySession.init(alloc, abort_check, abort_ctx);
     defer sess.deinit();
     aiprovider.streamDispatch(provider, model_id, wire.items, "[]", true, config.ThinkingLevel.off, .{}, max_tokens, &sess) catch |e| {
         if (e == error.Aborted) return e;

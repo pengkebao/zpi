@@ -3365,7 +3365,8 @@ pub const TUI = struct {
                 self.session.model.id,
                 to_summarize,
                 null, // custom_instructions
-                agent.isAbortedGlobal,
+                agent.Session.abortCheckCtx,
+                self.session,
                 self.session.model.max_tokens,
             ) catch null;
             if (res) |r| {

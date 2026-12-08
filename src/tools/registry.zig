@@ -75,7 +75,12 @@ pub const ExecutionContext = struct {
     io: std.Io,
     cwd: []const u8,
     /// Returns true when the caller wants the current operation aborted (Ctrl-C).
-    abort_check: ?*const fn () bool = null,
+    /// Called with `abort_ctx` — a per-session closure lets concurrent
+    /// sessions abort independently (a bare fn pointer could only target
+    /// one process-wide flag).
+    abort_check: ?*const fn (?*anyopaque) bool = null,
+    /// Closure context for abort_check (the Session, wrapped in anyopaque).
+    abort_ctx: ?*anyopaque = null,
     /// Live output callback (pi: tool_execution_update). Invoked from the
     /// shell reader threads for each output chunk; null when the caller
     /// only wants the final result.
@@ -409,6 +414,7 @@ fn executeBash(_: *const Tool, args_json: []const u8, ctx: *ExecutionContext) To
     const res = shell.exec(ctx.alloc, ctx.io, shell.defaultConfig(), command, .{
         .timeout = timeout,
         .abort_check = ctx.abort_check,
+        .abort_ctx = ctx.abort_ctx,
         .on_data = ctx.on_output,
         .on_data_ctx = ctx.on_output_ctx,
     }, &out) catch |e| {
@@ -870,7 +876,7 @@ fn grepLines(
 ) usize {
     var added: usize = 0;
     for (lines, 0..) |line, idx| {
-        if (ctx.abort_check != null and ctx.abort_check.?()) break;
+        if (ctx.abort_check != null and ctx.abort_check.?(ctx.abort_ctx)) break;
         var hay = line;
         var hay_owned: ?[]u8 = null;
         if (ignore_case) {
@@ -991,7 +997,7 @@ fn executeGrep(_: *const Tool, args_json: []const u8, ctx: *ExecutionContext) To
                 const target = if (std.mem.indexOfScalar(u8, g, '/') == null) e.basename else e.path;
                 if (!match.globMatch(g, target)) continue;
             }
-            if (ctx.abort_check != null and ctx.abort_check.?()) {
+            if (ctx.abort_check != null and ctx.abort_check.?(ctx.abort_ctx)) {
                 return .{ .content = std.fmt.allocPrint(ctx.alloc, "Operation aborted", .{}) catch "", .is_error = true };
             }
             blk: {
@@ -1078,7 +1084,7 @@ fn executeFind(_: *const Tool, args_json: []const u8, ctx: *ExecutionContext) To
         const e = entry.?;
         if (e.kind != .file) continue;
         if (shouldSkipPath(e.path)) continue;
-        if (ctx.abort_check != null and ctx.abort_check.?()) {
+        if (ctx.abort_check != null and ctx.abort_check.?(ctx.abort_ctx)) {
             return .{ .content = std.fmt.allocPrint(ctx.alloc, "Operation aborted", .{}) catch "", .is_error = true };
         }
         const target = if (match_full) e.path else e.basename;

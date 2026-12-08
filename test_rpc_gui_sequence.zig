@@ -358,3 +358,59 @@ test "abort bypasses the job queue: the flag is set before the queued prompt wou
     try std.testing.expectEqualStrings("steer", f.rpc.jobs.items[0].type);
     agent.clearAbort();
 }
+
+fn makeModel(alloc: std.mem.Allocator) !config.Config.Model {
+    return .{
+        .provider = try alloc.dupe(u8, "test"),
+        .id = try alloc.dupe(u8, "test-id"),
+        .name = try alloc.dupe(u8, "test-model"),
+        .base_url = try alloc.dupe(u8, "http://localhost:8080/v1"),
+        .api_key = try alloc.dupe(u8, ""),
+        .api = try alloc.dupe(u8, "openai-completions"),
+    };
+}
+
+fn freeModel(alloc: std.mem.Allocator, m: *const config.Config.Model) void {
+    alloc.free(m.provider);
+    alloc.free(m.id);
+    alloc.free(m.name);
+    alloc.free(m.base_url);
+    alloc.free(m.api_key);
+    alloc.free(m.api);
+}
+
+test "per-session abort: the session flag stops only its own turn" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var model = try makeModel(alloc);
+    defer freeModel(alloc, &model);
+    const provider = try aiprovider.buildFromModel(alloc, io, &model);
+    var registry = tools.Registry.init(alloc);
+    try tools.registerAll(&registry);
+    defer registry.deinit();
+    var session = try agent.Session.init(alloc, io, &model, &registry, provider, "test");
+    defer provider.deinit();
+    defer session.deinit();
+    // No flag installed: fallback semantics (global flag drives isAborted).
+    agent.clearAbort();
+    try std.testing.expect(!session.isAborted());
+    agent.requestAbort();
+    try std.testing.expect(session.isAborted());
+    session.clearAbort();
+    try std.testing.expect(!session.isAborted());
+    // Install the per-session flag: global broadcast is now IGNORED.
+    session.installAbortFlag();
+    agent.requestAbort();
+    try std.testing.expect(!session.isAborted()); // global alone doesn't stop it
+    session.requestAbort();
+    try std.testing.expect(session.isAborted()); // own flag does
+    session.clearAbort();
+    try std.testing.expect(!session.isAborted());
+    agent.clearAbort();
+    // exec_ctx closure reads the session flag (what tools see).
+    try std.testing.expect(session.exec_ctx.abort_check != null);
+    try std.testing.expect(!session.exec_ctx.abort_check.?(session.exec_ctx.abort_ctx));
+    session.requestAbort();
+    try std.testing.expect(session.exec_ctx.abort_check.?(session.exec_ctx.abort_ctx));
+    session.clearAbort();
+}

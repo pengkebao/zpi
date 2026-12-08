@@ -143,6 +143,16 @@ pub const Rpc = struct {
         self.session.context_guard = &self.read_mutex;
     }
 
+    /// Wire the per-session abort flag. MUST be called after the Rpc has
+    /// reached its final address. After this, ■ / abort RPC stops ONLY this
+    /// session's turn — other sessions in the same process (future
+    /// multi-session) are untouched. TUI/CLI never call this: their
+    /// sessions keep the global-broadcast fallback, byte-for-byte old
+    /// behaviour.
+    pub fn installAbortFlag(self: *Rpc) void {
+        self.session.installAbortFlag();
+    }
+
     pub fn deinit(self: *Rpc) void {
         self.releaseLock();
         if (self.owned_provider) |p| p.deinit();
@@ -959,7 +969,10 @@ pub const Rpc = struct {
         // these are a single atomic / mutex-guarded flag and are safe to run
         // right here on the HTTP thread; answer immediately on the stream.
         if (std.mem.eql(u8, type_raw, "abort")) {
-            agent.requestAbort();
+            // PER-SESSION stop: only this Rpc's session is stopped. The
+            // global broadcast (agent.requestAbort) would also kill any
+            // other session running concurrently in the same process.
+            self.session.requestAbort();
             if (self.session.queuedPeekLen() > 0) _ = self.session.clearQueue();
             self.ok(job.id, "abort") catch {};
             self.freeJob(&job);
@@ -1061,7 +1074,7 @@ pub const Rpc = struct {
                 self.cmdQueue(job, false) catch {};
             },
             .abort => {
-                agent.requestAbort();
+                self.session.requestAbort();
                 self.ok(job.id, "abort") catch {};
             },
             .clear_queue => {
@@ -1230,6 +1243,12 @@ pub const Rpc = struct {
     /// Queue drain loop entry: pop the head job and dispatch it.
     pub fn execJob(self: *Rpc) void {
         self.job_mutex.lock(self.io) catch return;
+        // A control command (abort) can drain inline in submit, leaving the
+        // queue empty between the caller's len check and this pop — guard.
+        if (self.jobs.items.len == 0) {
+            self.job_mutex.unlock(self.io);
+            return;
+        }
         const job = self.jobs.items[0];
         _ = self.jobs.orderedRemove(0);
         self.job_mutex.unlock(self.io);
@@ -1398,7 +1417,7 @@ pub const Rpc = struct {
         try escape(&o, s.model.id);
         try o.appendSlice(",\"thinkingLevel\":\"");
         try o.appendSlice(s.thinking_level.name());
-        try o.appendSlice(if (agent.isTurnRunning()) "\",\"isStreaming\":true,\"isCompacting\":false,\"steeringMode\":\"" else "\",\"isStreaming\":false,\"isCompacting\":false,\"steeringMode\":\"");
+        try o.appendSlice(if (s.turn_running.load(.acquire)) "\",\"isStreaming\":true,\"isCompacting\":false,\"steeringMode\":\"" else "\",\"isStreaming\":false,\"isCompacting\":false,\"steeringMode\":\"");
         try o.appendSlice(if (s.steering_mode_all) "all" else "one-at-a-time");
         try o.appendSlice("\",\"followUpMode\":\"");
         try o.appendSlice(if (s.follow_up_mode_all) "all" else "one-at-a-time");
