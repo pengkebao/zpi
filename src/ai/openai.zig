@@ -378,7 +378,7 @@ pub const OpenAiProvider = struct {
         return .ok;
     }
 
-    fn buildBody(
+    pub fn buildBody(
         self: *const OpenAiProvider,
         body: *std.array_list.Managed(u8),
         model: []const u8,
@@ -435,6 +435,51 @@ pub const OpenAiProvider = struct {
                     try body.appendSlice("\",\"name\":null}");
                 },
                 .system, .user => {
+                    // Multimodal user message: with vision, images ride as an
+                    // OpenAI content array ({type:image_url,...}); text joins
+                    // into one part. Without vision (or a system message),
+                    // text-only as before — images are dropped here (the
+                    // non-vision note is added later by the caller when the
+                    // whole message list had images and the model cannot
+                    // see them).
+                    var has_image = supports_images and m.role == .user;
+                    if (has_image) {
+                        for (m.blocks) |block| {
+                            if (block != .image) has_image = false;
+                        }
+                        // any image block?
+                        has_image = false;
+                        for (m.blocks) |block| {
+                            if (block == .image) has_image = true;
+                        }
+                    }
+                    if (has_image) {
+                        try body.appendSlice("\"content\":[");
+                        var first = true;
+                        for (m.blocks) |block| {
+                            switch (block) {
+                                .text => |t| {
+                                    if (!first) try body.append(',');
+                                    first = false;
+                                    try body.appendSlice("{\"type\":\"text\",\"text\":");
+                                    try writeJsonStr(body, t);
+                                    try body.append('}');
+                                },
+                                .image => |img| {
+                                    if (!first) try body.append(',');
+                                    first = false;
+                                    try body.appendSlice("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:");
+                                    try body.appendSlice(img.mime);
+                                    try body.appendSlice(";base64,");
+                                    try body.appendSlice(img.data);
+                                    try body.appendSlice("\"}}");
+                                },
+                                else => {},
+                            }
+                        }
+                        try body.appendSlice("]");
+                        // fall through to the message-object close below
+                    } else {
                     // Simple text content
                     var text_parts = std.array_list.Managed([]const u8).init(self.alloc);
                     defer text_parts.deinit();
@@ -456,6 +501,7 @@ pub const OpenAiProvider = struct {
                         defer self.alloc.free(joined);
                         try writeJsonStr(body, joined);
                         try body.append(',');
+                    }
                     }
                 },
                 .assistant => {
@@ -1048,4 +1094,28 @@ test "SSE oversized line is reassembled, not dropped" {
     }
     try std.testing.expect(done);
     try std.testing.expectEqual(big_len, h.text.items.len);
+}
+
+test "buildBody user image rides as multimodal content array" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var p = try OpenAiProvider.init(alloc, io, "http://localhost", "k");
+    defer p.deinit();
+    const img_block = msg.ContentBlock{ .image = .{ .data = @constCast("aGk="), .mime = @constCast("image/png") } };
+    const txt_block = msg.ContentBlock{ .text = "看这张图" };
+    var blocks = [_]msg.ContentBlock{ txt_block, img_block };
+    const msgs = [_]OpenAiProvider.ChatMessage{.{ .role = .user, .blocks = &blocks }};
+    var body = std.array_list.Managed(u8).init(alloc);
+    defer body.deinit();
+    try p.buildBody(&body, "m", &msgs, "", true, .off, .{}, 1024);
+    const s = body.items;
+    try std.testing.expect(std.mem.indexOf(u8, s, "\"type\":\"image_url\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "data:image/png;base64,aGk=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "看这张图") != null);
+    // non-vision: images dropped, text only
+    var body2 = std.array_list.Managed(u8).init(alloc);
+    defer body2.deinit();
+    try p.buildBody(&body2, "m", &msgs, "", false, .off, .{}, 1024);
+    try std.testing.expect(std.mem.indexOf(u8, body2.items, "image_url") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body2.items, "看这张图") != null);
 }
