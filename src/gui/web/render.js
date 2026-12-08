@@ -34,6 +34,9 @@ export class Renderer {
       lockBanner: doc.getElementById('lock-banner'),
       lockText: doc.getElementById('lock-text'),
       lockTakeover: doc.getElementById('lock-takeover'),
+      previewBanner: doc.getElementById('preview-banner'),
+      previewText: doc.getElementById('preview-text'),
+      previewClose: doc.getElementById('preview-close'),
       sideLeft: doc.getElementById('side-left'),
       sideRight: doc.getElementById('side-right'),
       changes: doc.getElementById('changes'),
@@ -389,10 +392,22 @@ export class Renderer {
       this.el.compact.title = busy ? '正在压缩上下文…' : '压缩上下文';
       this.el.compact.setAttribute('aria-busy', busy ? 'true' : 'false');
     }
+    // Preview mode: viewing another session while the live one keeps
+    // running. Read-only composer + a banner with a close button.
+    const pv = s.preview;
     const locked = !!s.lock;
-    this.el.composer.classList.toggle('disabled', locked || s.zeroModel);
-    this.el.input.disabled = locked || s.zeroModel;
-    this.el.input.placeholder = locked ? '此会话正在其它窗口中使用' : (s.zeroModel ? '还没有配置模型' : '输入消息…  @ 引用文件 · / 调用 skill · Shift+Enter 换行');
+    this.el.composer.classList.toggle('disabled', locked || s.zeroModel || !!pv);
+    this.el.input.disabled = locked || s.zeroModel || !!pv;
+    this.el.input.placeholder = pv ? '正在预览其它会话（只读）' : locked ? '此会话正在其它窗口中使用' : (s.zeroModel ? '还没有配置模型' : '输入消息…  @ 引用文件 · / 调用 skill · Shift+Enter 换行');
+    if (this.el.previewBanner) {
+      if (pv) {
+        const name = pv.name || (pv.path ? (pv.path.split('/').pop() || '').replace(/\.jsonl$/, '').slice(0, 42) : '');
+        this.el.previewText.textContent = `正在预览 ${name}${pv.streaming ? '（进行中）' : ''} — 当前会话未受影响`;
+        this.el.previewBanner.hidden = false;
+      } else {
+        this.el.previewBanner.hidden = true;
+      }
+    }
     // Session lock banner (spec §5.3): read-only + a takeover button.
     if (locked) {
       const h = s.lock.holder;

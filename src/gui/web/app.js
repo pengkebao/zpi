@@ -310,7 +310,50 @@ async function stop() {
   await rpc('abort');
 }
 
+// Switching to another session while a turn is streaming would interleave
+// the OLD session's events into the NEW transcript (and the backend used to
+// refuse the switch outright because every RPC queued behind the running
+// prompt). Orchestrate it: request abort, wait for the turn to settle, then
+// switch. A hard cap keeps a wedged turn from hanging the UI forever.
+async function settleIfStreaming() {
+  if (!state.streaming) return;
+  await rpc('abort');
+  for (let i = 0; i < 100; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    const st = await rpc('get_state');
+    if (st.success && st.data && st.data.isStreaming === false) return;
+    if (!state.streaming) return;   // settled marker already seen on SSE
+  }
+}
+
+// READ-ONLY preview of another session. The live turn (if any) keeps
+// running in the REAL session; this only swaps the transcript view. Closing
+// the preview restores the live transcript.
+async function peekSession(x) {
+  state._peekPath = x.path;
+  state._peekName = x.name || (x.id || '').slice(0, 8);
+  const r = await rpc('peek_messages', { name: x.path });
+  if (r.success) reduce(state, r);
+  state._peekPath = null;
+  state._peekName = null;
+  if (r.success) paint();
+}
+
+function closePreview() {
+  if (!state.preview) return;
+  reduce(state, { type: 'peek_close' });
+  // The live transcript was replaced while previewing — refetch the
+  // authoritative copy (cheap: local session, read-only path).
+  rpc('get_messages').then((r) => { if (r.success) { reduce(state, r); paint(); } });
+}
+
 async function selectSession(x, quiet) {
+  // Clicking the CURRENT session: just close any open preview (back to the
+  // live view).
+  if (state.session && x.id === state.session.id) { closePreview(); return; }
+  // While a turn is running, switching would abort it — PREVIEW instead,
+  // and let the user decide (banner button) whether to really switch.
+  if (state.streaming) { await peekSession(x); return; }
   const r1 = await rpc('switch_session', { name: x.path }); // pi rpc: `name` carries the path
   if (!r1.success) { paint(); return; }
   localStorage.setItem('zpi.session', x.id);
@@ -325,6 +368,7 @@ async function selectSession(x, quiet) {
 async function newSession(cwd) {
   // cwd (a project path) starts the new session in THAT project; omitted it
   // starts in the process cwd (the default top-bar button).
+  await settleIfStreaming();
   const r1 = await rpc('new_session', cwd ? { cwd } : {});
   if (r1.success) localStorage.removeItem('zpi.session');
   // get_state refreshes state.session (id/path) so the header cwd + sidebar
@@ -724,6 +768,9 @@ async function takeover() {
 }
 r.onTakeover = takeover;
 document.getElementById('lock-takeover').addEventListener('click', takeover);
+// Preview banner: back to the live session (no backend round-trip needed —
+// closing the preview swaps the transcript back and refetches messages).
+document.getElementById('preview-close').addEventListener('click', () => closePreview());
 // Review-pane revert (issue #15): restore the file from git (or delete a
 // new one). The backend re-broadcasts changes_reverted; the pane re-fetches.
 r.onRevert = (path) => { rpc('revert_file', { name: path }); };

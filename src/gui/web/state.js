@@ -13,6 +13,11 @@ export const initialState = () => ({
   thinking: 'off',
   approvalEnabled: false,
   streaming: false,
+  pendingAssistant: null,  // slot opened by message_start, consumed at message_end
+  flushedTextIds: new Set(), // assistant slots whose text was flushed before a tool call (message_end replays must not duplicate them)
+  preview: null,           // {path, name, streaming, messages} when PREVIEWING another session (read-only; live turn unaffected)
+  _peekPath: null,         // scratch: path for the in-flight peek_messages rpc
+  _peekName: null,         // scratch: display name for the preview banner
   session: null,           // {id, path, name}
   sessions: [],            // [{id, path, timestamp, messageCount, name?, firstMessage?}]
   messages: [],            // rendered transcript: {kind:'user'|'assistant'|'tool'|'system'|'error'|'thinking', ...}
@@ -165,17 +170,61 @@ export function reduce(state, ev) {
     case 'agent_start':
       state.streaming = true;
       state.workStartedAt = Date.now();
+      state.pendingAssistant = null;
+      state.flushedTextIds.clear();
+      return;
+
+    case 'peek_close':
+      // Close the read-only session preview (back to the live transcript).
+      state.preview = null;
       return;
 
     case 'turn_start':
       return;
 
     case 'message_start':
-      if (ev.message?.role === 'assistant') beginAssistant(state);
+      if (ev.message?.role === 'assistant') {
+        // A second message_start while a slot is still open means the previous
+        // round died mid-stream and the agent is RETRYING it (a transport
+        // retry re-emits message_start with no toolResult in between). The
+        // retried round restreams EVERYTHING (thinking + text), so the stale
+        // partial must go — keeping it showed the same sentence twice: the
+        // fragment above 思考 and the full text below it.
+        for (let i = state.messages.length - 1; i >= 0; i--) {
+          const m = state.messages[i];
+          if (m.kind === 'thinking' && m.open) state.messages.splice(i, 1);
+          else if (m.kind === 'assistant' && m.open) {
+            if (m.text) state.messages.splice(i, 1);
+            else { m.open = false; m.quiet = true; }
+          }
+        }
+        // A fresh open slot; any text it carries will arrive via deltas.
+        // Reused at message_end: text emitted BEFORE a tool call was already
+        // flushed by toolcall_start (endAssistant) — see flushedTextIds.
+        state.pendingAssistant = beginAssistant(state);
+      }
       return;
 
-    // pi AssistantMessageEvent: text / thinking / tool-call deltas all ride
-    // on message_update.assistantMessageEvent.
+    // Provider-layer transport retry: the failed attempt's partial output
+    // was discarded backend-side (resetStream) and the retry restreams the
+    // whole round. Drop our stale partials, or the retry's deltas land in
+    // the old slot: the same sentence showed twice (fragment above 思考,
+    // full text below it).
+    case 'stream_reset': {
+      // Remove the failed attempt's partials (open thinking block, open
+      // assistant slot) — the retry restreams everything from zero. The
+      // transcript reducer drops nodes whose ids vanish, so plain removal
+      // is enough.
+      for (let i = state.messages.length - 1; i >= 0; i--) {
+        const m = state.messages[i];
+        if (m.kind === 'thinking' && m.open) state.messages.splice(i, 1);
+        else if (m.kind === 'assistant' && m.open) state.messages.splice(i, 1);
+        else break; // stop at the first finished item (older turns stay)
+      }
+      state.pendingAssistant = null;
+      return;
+    }
+
     case 'message_update': {
       const a = ev.assistantMessageEvent;
       if (!a) return;
@@ -195,7 +244,14 @@ export function reduce(state, ev) {
         case 'toolcall_start':
           endThinking(state);
           // Flush any text before the tool so the block order is text → tool.
-          endAssistant(state);
+          // Remember the closed slot: message_end replays the FULL content of
+          // this assistant message (text included), and without this record
+          // that replay built a second, identical text bubble (text was
+          // duplicated on screen while tool rows — keyed by callId — were not).
+          {
+            const flushed = endAssistant(state);
+            if (flushed && flushed.text) state.flushedTextIds.add(flushed.id);
+          }
           beginTool(state, a.id, a.toolName || a.name || '', '');
           return;
         case 'toolcall_delta':
@@ -226,9 +282,22 @@ export function reduce(state, ev) {
         // tool-call arguments (the model may not stream toolcall_delta at all).
         for (const c of m.content || []) {
           if (c.type === 'text' && c.text) {
-            const cur = currentAssistant(state) || beginAssistant(state);
-            cur.quiet = false;
-            cur.text = c.text;
+            const cur = currentAssistant(state);
+            if (!cur) {
+              // No open slot: either the stream ended without deltas, or this
+              // text was already flushed before a tool call. Only rebuild the
+              // bubble in the first case — replaying flushed text would show
+              // it twice.
+              const pid = state.pendingAssistant?.id;
+              if (pid && state.flushedTextIds.has(pid)) {
+                state.flushedTextIds.delete(pid);
+                continue;
+              }
+              beginAssistant(state);
+            }
+            const m2 = currentAssistant(state) || beginAssistant(state);
+            m2.quiet = false;
+            m2.text = c.text;
           } else if (c.type === 'toolCall') {
             const t = state.messages.find((x) => x.kind === 'tool' && x.callId === c.id);
             if (t) t.args = typeof c.arguments === 'string' ? c.arguments : JSON.stringify(c.arguments || {});
@@ -256,6 +325,9 @@ export function reduce(state, ev) {
     case 'agent_settled': {
       state.streaming = false;
       state.workStartedAt = null;
+      // A previewed session finished a background round (settled fires for
+      // the CURRENT session only, but the preview banner needs no refresh —
+      // the preview is static). Nothing to do here for previews.
       // Mark the CURRENT assistant slot as aborted before endAssistant
       // finalizes (and the trailing-empty drop below may remove it).
       if (ev.aborted) {
@@ -335,6 +407,10 @@ function applyResponse(state, ev) {
       state.approvalEnabled = !!data.approvalEnabled;
       state.zeroModel = !data.model;
       state.theme = data.theme || null; // null → keep built-in CSS defaults
+      // Page (re)loaded while a turn is mid-flight: the SSE deltas for that
+      // turn will arrive on the fresh stream, so enter streaming state now —
+      // otherwise the composer stays enabled and 工作中 never shows.
+      if (data.isStreaming && !state.streaming) { state.streaming = true; state.workStartedAt = Date.now(); }
       if (data.sessionId) state.session = { id: data.sessionId, path: data.sessionFile || null, name: data.sessionName || null, cwd: data.cwd || null };
       // Lock state (spec §5.3): the server is authoritative on who writes.
       if (data.lock === 'locked') state.lock = { holder: data.lockHolder || null, state: 'locked' };
@@ -407,6 +483,19 @@ function applyResponse(state, ev) {
       // NEWEST message, not the top (the stream-follow rule only applies
       // when already near the bottom, which a fresh scrollTop=0 is not).
       state.jumpToLatest = true;
+      return;
+
+    case 'peek_messages':
+      // READ-ONLY preview of another session: same transcript shape as
+      // get_messages, but state.session / streaming stay UNTOUCHED — the
+      // live turn keeps running in the real session.
+      state.preview = { path: state._peekPath || null, name: state._peekName || null, streaming: !!data.active, messages: fromHistory(data?.messages || []) };
+      state.messages = state.preview.messages;
+      state.jumpToLatest = true;
+      return;
+
+    case 'peek_close':
+      state.preview = null;
       return;
     default:
       return;

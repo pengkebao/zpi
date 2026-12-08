@@ -90,6 +90,27 @@ pub fn pid() u32 {
     return PidImpl.get();
 }
 
+/// Is a process with this pid alive? (best-effort, signal 0 probe; Windows:
+/// OpenProcess). Used to tell a live session-lock holder from a stale file.
+pub fn pidAlive(target_pid: i64) bool {
+    if (target_pid <= 0) return false;
+    return PidAliveImpl.alive(target_pid);
+}
+
+const PidAliveImpl = if (is_windows) struct {
+    pub fn alive(target_pid: i64) bool {
+        const h = std.os.windows.kernel32.OpenProcess(0x100000, 0, @intCast(@as(u64, @intCast(target_pid)))); // PROCESS_QUERY_LIMITED_INFORMATION
+        if (h == null or h.? == 0) return false;
+        std.os.windows.kernel32.CloseHandle(h.?);
+        return true;
+    }
+} else struct {
+    pub fn alive(target_pid: i64) bool {
+        const p: std.posix.pid_t = @intCast(target_pid);
+        return std.c.kill(p, @enumFromInt(0)) == 0;
+    }
+};
+
 /// Borrowed env value (POSIX: pointer into the environ block; Windows: copy
 /// into a per-thread stack buffer, valid until the next `envGet` call on this
 /// thread). Same usage as `std.process.Environ.getPosix`, which is POSIX-only

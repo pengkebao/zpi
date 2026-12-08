@@ -64,6 +64,8 @@ button, select, textarea, input { font: inherit; color: inherit; }
   background: #2a1f0a; color: #f3d68a; border-bottom: 1px solid var(--warning);
   padding: 7px 16px; font-family: var(--mono); font-size: 12.5px;
 }
+
+.lock-banner.preview { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
 .lock-banner .btn { white-space: nowrap; }
 /* US-005: in-page fallback for an approval wait when system notifications
    are unavailable/denied. Theme-aware (uses the warning token) so it reads

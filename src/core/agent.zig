@@ -17,8 +17,17 @@ const wmod = @import("../ui/width.zig");
 /// reach session state). Checked between stream chunks and around tool calls.
 var g_abort = std.atomic.Value(bool).init(false);
 
+/// True while an agent turn (prompt round loop) is running. Read cross-thread
+/// by the RPC get_state (page reload mid-turn must learn it's streaming) —
+/// mirrors pi's agentSession.streaming.
+var g_turn_running = std.atomic.Value(bool).init(false);
+
 pub fn requestAbort() void {
     g_abort.store(true, .release);
+}
+
+pub fn isTurnRunning() bool {
+    return g_turn_running.load(.acquire);
 }
 
 pub fn clearAbort() void {
@@ -259,6 +268,13 @@ pub const Session = struct {
     /// between tool-call rounds.
     /// CLI @file image attachments for the next user message (not owned).
     pending_images: ?[]const msg.ImageBlock = null,
+    /// Optional mutex protecting `context` against concurrent READERS (the
+    /// RPC read-only bypass runs get_messages on HTTP threads while a turn
+    /// is mutating the context). The Rpc layer injects its `read_mutex` at
+    /// init; the agent locks it around context mutations (appendAndRecord,
+    /// compaction swap) — NOT around the whole turn, so getters stay
+    /// responsive mid-stream.
+    context_guard: ?*std.Io.Mutex = null,
     steering_queue: std.ArrayListUnmanaged([]u8) = .empty,
     /// pi steeringMode: "all" (default) delivers every queued steering
     /// message before the next LLM request; "one-at-a-time" delivers one
@@ -630,6 +646,13 @@ pub const Session = struct {
     /// with the buffers (streamHasContent goes false, the next delta
     /// repaints from zero).
     pub fn resetStream(self: *Session) void {
+        // GUI hint: the provider is about to RETRY the round after a
+        // mid-stream drop. The buffers above reset silently (TUI repaints
+        // from zero), but the web frontend kept the failed attempt's
+        // partial thinking/text — the retry's deltas then produced the same
+        // sentence twice (fragment above 思考, full text below it). Emit a
+        // marker so the frontend can drop its stale partials too.
+        self.jsonEvent("{{\"type\":\"stream_reset\"}}", .{});
         self.stream_text.clearRetainingCapacity();
         self.stream_thinking.clearRetainingCapacity();
         for (self.stream_tools.items) |*tc| {
@@ -796,6 +819,8 @@ pub const Session = struct {
     /// Append to context and record to the session file.
     fn appendAndRecord(self: *Session, m: *msg.Message) !void {
         if (m.timestamp_ms == 0) m.timestamp_ms = ss.nowMs(self.io);
+        if (self.context_guard) |g| g.lock(self.io) catch {};
+        defer if (self.context_guard) |g| g.unlock(self.io);
         if (self.store) |st| st.recordMessage(m);
         try self.context.append(m.*);
     }
@@ -804,6 +829,8 @@ pub const Session = struct {
     /// replay the store's active branch. The previous store, if any, is
     /// deinit'd by the caller (ownership stays with the caller).
     pub fn adoptStore(self: *Session, st: *ss.Store) !void {
+        if (self.context_guard) |g| g.lock(self.io) catch {};
+        defer if (self.context_guard) |g| g.unlock(self.io);
         for (self.context.messages.items) |*m| m.deinit();
         self.context.messages.clearRetainingCapacity();
         self.store = st;
@@ -831,6 +858,8 @@ pub const Session = struct {
     /// (compaction-aware). Used after a compaction entry is recorded.
     fn rebuildContextFromStore(self: *Session) !void {
         const st = self.store orelse return;
+        if (self.context_guard) |g| g.lock(self.io) catch {};
+        defer if (self.context_guard) |g| g.unlock(self.io);
         for (self.context.messages.items) |*m| m.deinit();
         self.context.messages.clearRetainingCapacity();
         const branch = try st.branchMessages(self.alloc);
@@ -1077,6 +1106,8 @@ pub const Session = struct {
         // "nothing selected" (fresh install, no provider configured yet).
         if (self.model.id.len == 0) return error.NoModelSelected;
         clearAbort();
+        g_turn_running.store(true, .release);
+        defer g_turn_running.store(false, .release);
         // Events nobody took belong to an earlier turn.
         self.clearTurnEvents();
         self.jsonEvent("{{\"type\":\"agent_start\"}}", .{});

@@ -319,12 +319,29 @@ pub fn writeMessageJson(out: *std.array_list.Managed(u8), m: *const msg.Message)
     switch (m.role) {
         .user => {
             try out.appendSlice("{\"role\":\"user\",\"content\":[");
-            for (m.blocks.items, 0..) |b, i| {
-                if (i > 0) try out.append(',');
+            // The separator is keyed on blocks actually WRITTEN, not on the
+            // block index: a skipped block (an image, before this fix) used
+            // to leave a trailing `,]` — invalid JSON that orphaned every
+            // later entry of the session (the GUI then showed the orphaned
+            // tail twice).
+            var written: usize = 0;
+            for (m.blocks.items) |b| {
                 switch (b) {
                     .text => |t| {
+                        if (written > 0) try out.append(',');
+                        written += 1;
                         try out.appendSlice("{\"type\":\"text\",\"text\":");
                         try writeJsonStr(out, t);
+                        try out.append('}');
+                    },
+                    // pi: {"type":"image","data":"<base64>","mimeType":"image/png"}
+                    .image => |img| {
+                        if (written > 0) try out.append(',');
+                        written += 1;
+                        try out.appendSlice("{\"type\":\"image\",\"data\":");
+                        try writeJsonStr(out, img.data);
+                        try out.appendSlice(",\"mimeType\":");
+                        try writeJsonStr(out, img.mime);
                         try out.append('}');
                     },
                     else => {},
@@ -336,20 +353,26 @@ pub fn writeMessageJson(out: *std.array_list.Managed(u8), m: *const msg.Message)
         },
         .assistant => {
             try out.appendSlice("{\"role\":\"assistant\",\"content\":[");
-            for (m.blocks.items, 0..) |b, i| {
-                if (i > 0) try out.append(',');
+            var written: usize = 0;
+            for (m.blocks.items) |b| {
                 switch (b) {
                     .text => |t| {
+                        if (written > 0) try out.append(',');
+                        written += 1;
                         try out.appendSlice("{\"type\":\"text\",\"text\":");
                         try writeJsonStr(out, t);
                         try out.append('}');
                     },
                     .thinking => |t| {
+                        if (written > 0) try out.append(',');
+                        written += 1;
                         try out.appendSlice("{\"type\":\"thinking\",\"thinking\":");
                         try writeJsonStr(out, t);
                         try out.appendSlice(",\"thinkingSignature\":\"reasoning_content\"}");
                     },
                     .tool_call => |tc| {
+                        if (written > 0) try out.append(',');
+                        written += 1;
                         try out.appendSlice("{\"type\":\"toolCall\",\"id\":");
                         try writeJsonStr(out, tc.id);
                         try out.appendSlice(",\"name\":");
@@ -510,6 +533,25 @@ fn textFromContent(v: std.json.Value, alloc: std.mem.Allocator, m: *msg.Message,
                                     .string => |ts| try m.blocks.append(.{ .text = try alloc.dupe(u8, ts) }),
                                     else => {},
                                 }
+                            }
+                        } else if (std.mem.eql(u8, t, "image")) {
+                            // User attachments (pi format). Read in both modes
+                            // so a reloaded session still shows/sends them.
+                            var data: ?[]u8 = null;
+                            var mime: ?[]u8 = null;
+                            if (o.get("data")) |dv| switch (dv) {
+                                .string => |ds| data = try alloc.dupe(u8, ds),
+                                else => {},
+                            };
+                            if (o.get("mimeType")) |mv| switch (mv) {
+                                .string => |ms| mime = try alloc.dupe(u8, ms),
+                                else => {},
+                            };
+                            if (data != null and mime != null) {
+                                try m.blocks.append(.{ .image = .{ .data = data.?, .mime = mime.? } });
+                            } else {
+                                if (data) |d| alloc.free(d);
+                                if (mime) |mm| alloc.free(mm);
                             }
                         } else if (want_blocks == .text_thinking and std.mem.eql(u8, t, "thinking")) {
                             if (o.get("thinking")) |tv| {

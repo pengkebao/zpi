@@ -35,8 +35,30 @@ const config = @import("config.zig");
 const aiprovider = @import("../ai/provider.zig");
 const shell = @import("../tools/shell.zig");
 const sl = @import("session_lock.zig");
+const platform = @import("../platform.zig");
 const skills = @import("skills.zig");
 const ui_theme = @import("../ui/theme.zig");
+
+/// Commands that only READ session/context state. They bypass the job
+/// queue so they answer immediately while a prompt is mid-turn (a page
+/// reload or a session switch during streaming used to hang until the turn
+/// ended). They share `read_mutex` with the running turn.
+fn isReadOnlyCommand(t: []const u8) bool {
+    return std.mem.eql(u8, t, "get_state") or
+        std.mem.eql(u8, t, "get_messages") or
+        std.mem.eql(u8, t, "get_entries") or
+        std.mem.eql(u8, t, "get_tree") or
+        std.mem.eql(u8, t, "get_session_stats") or
+        std.mem.eql(u8, t, "get_last_assistant_text") or
+        std.mem.eql(u8, t, "get_available_models") or
+        std.mem.eql(u8, t, "get_available_thinking_levels") or
+        std.mem.eql(u8, t, "get_commands") or
+        std.mem.eql(u8, t, "get_changes") or
+        std.mem.eql(u8, t, "peek_messages") or
+        std.mem.eql(u8, t, "list_sessions") or
+        std.mem.eql(u8, t, "list_projects") or
+        std.mem.eql(u8, t, "search_files");
+}
 
 pub const Rpc = struct {
     alloc: std.mem.Allocator,
@@ -69,6 +91,13 @@ pub const Rpc = struct {
     out_mutex: std.Io.Mutex = std.Io.Mutex.init,
     jobs: std.ArrayListUnmanaged(Job) = .empty,
     job_mutex: std.Io.Mutex = std.Io.Mutex.init,
+    /// Guard for the READ-ONLY bypass path (below): read-only commands are
+    /// answered right here on the HTTP thread instead of waiting behind a
+    /// whole agent turn, so the page keeps working mid-stream (session
+    /// switch / page reload used to hang until the turn finished). The agent
+    /// thread holds it while a turn runs; getters share it for their brief
+    /// read of session/context state.
+    read_mutex: std.Io.Mutex = std.Io.Mutex.init,
     stdin_thread: ?std.Thread = null,
     quit: std.atomic.Value(bool) = .init(false),
 
@@ -105,6 +134,13 @@ pub const Rpc = struct {
             .cwd_abs = cwd_abs,
             .stdout = stdout,
         };
+    }
+
+    /// Wire the agent's context-mutation lock to this Rpc's `read_mutex`.
+    /// MUST be called after the Rpc has reached its FINAL address (it is
+    /// returned by value from init); the guard stores a pointer into it.
+    pub fn installContextGuard(self: *Rpc) void {
+        self.session.context_guard = &self.read_mutex;
     }
 
     pub fn deinit(self: *Rpc) void {
@@ -882,6 +918,13 @@ pub const Rpc = struct {
             if (job.text) |t| self.alloc.free(t);
             job.text = null;
         }
+        // peek_messages carries the target session file in `name` too; don't
+        // let it leak into `text`.
+        if (std.mem.eql(u8, type_raw, "peek_messages")) {
+            job.name = self.strField(v.value, "name") orelse job.name;
+            if (job.text) |t| self.alloc.free(t);
+            job.text = null;
+        }
         // revert_file / delete_session carry a path in `name` too; don't let
         // it leak into `text`.
         if (std.mem.eql(u8, type_raw, "revert_file") or std.mem.eql(u8, type_raw, "delete_session")) {
@@ -922,6 +965,25 @@ pub const Rpc = struct {
             self.freeJob(&job);
             return;
         }
+        // READ-ONLY commands also bypass the queue: while a prompt holds the
+        // job thread for its whole turn, get_state / get_messages / list_*
+        // used to sit queued until the turn ENDED — mid-stream a session
+        // switch or a page reload (whose boot RPCs all queue) showed a
+        // broken/stale transcript until the model finished. They run here on
+        // the HTTP thread, serialized against the agent thread with
+        // read_mutex (the agent holds it for the duration of a turn; the
+        // getters only hold it for their brief read of context/state).
+        if (isReadOnlyCommand(type_raw)) {
+            self.read_mutex.lock(self.io) catch {
+                self.fail(job.id, type_raw, "lock unavailable") catch {};
+                self.freeJob(&job);
+                return;
+            };
+            defer self.read_mutex.unlock(self.io);
+            self.execJobType(&job, cmdEnum(job.type));
+            self.freeJob(&job);
+            return;
+        }
         self.job_mutex.lock(self.io) catch return;
         defer self.job_mutex.unlock(self.io);
         self.jobs.append(self.alloc, job) catch return;
@@ -938,7 +1000,8 @@ pub const Rpc = struct {
         get_session_stats, export_html, switch_session, clone, get_entries,
         get_tree, get_last_assistant_text, set_session_name, get_messages,
         list_sessions, list_projects,
-        get_commands, takeover_session, delete_session, get_changes, revert_file, search_files, unknown,
+        get_commands, takeover_session, delete_session, get_changes, revert_file, search_files,
+        peek_messages, unknown,
     } {
         return if (std.mem.eql(u8, t, "prompt")) .prompt
         else if (std.mem.eql(u8, t, "steer")) .steer
@@ -963,6 +1026,7 @@ pub const Rpc = struct {
         else if (std.mem.eql(u8, t, "switch_session")) .switch_session
         else if (std.mem.eql(u8, t, "clone")) .clone
         else if (std.mem.eql(u8, t, "get_entries")) .get_entries
+        else if (std.mem.eql(u8, t, "peek_messages")) .peek_messages
         else if (std.mem.eql(u8, t, "get_tree")) .get_tree
         else if (std.mem.eql(u8, t, "get_last_assistant_text")) .get_last_assistant_text
         else if (std.mem.eql(u8, t, "set_session_name")) .set_session_name
@@ -978,28 +1042,23 @@ pub const Rpc = struct {
         else .unknown;
     }
 
-    pub fn execJob(self: *Rpc) void {
+    /// The full command dispatch, shared by the queued path (execJob) and the
+    /// read-only bypass path (handleLine). Takes the enum (already computed).
+    fn execJobType(self: *Rpc, job: *const Job, cmd: @TypeOf(cmdEnum(""))) void {
         const s = self.session;
-        self.job_mutex.lock(self.io) catch return;
-        const job = self.jobs.items[0];
-        _ = self.jobs.orderedRemove(0);
-        self.job_mutex.unlock(self.io);
-        defer self.freeJob(&job);
-        switch (cmdEnum(job.type)) {
+        switch (cmd) {
             .prompt => {
-
-                self.cmdPrompt(&job) catch {};
-
+                // No whole-turn lock: the agent locks context_guard only
+                // around individual context mutations, so read-only getters
+                // (bypass path) answer mid-turn instead of queueing behind
+                // the whole model round.
+                self.cmdPrompt(job) catch {};
             },
             .steer => {
-
-                self.cmdQueue(&job, true) catch {};
-
+                self.cmdQueue(job, true) catch {};
             },
             .follow_up => {
-
-                self.cmdQueue(&job, false) catch {};
-
+                self.cmdQueue(job, false) catch {};
             },
             .abort => {
                 agent.requestAbort();
@@ -1010,159 +1069,172 @@ pub const Rpc = struct {
                 self.okData(job.id, "clear_queue", self.alloc.dupe(u8, std.fmt.allocPrint(self.alloc, "{d}", .{n}) catch "0") catch "0") catch {};
             },
             .new_session => {
-
-                self.cmdNewSession(&job) catch {};
-
+                self.cmdNewSession(job) catch {};
             },
             .get_state => {
 
-                self.cmdGetState(&job) catch {};
+                self.cmdGetState(job) catch {};
 
             },
             .set_model => {
 
-                self.cmdSetModel(&job) catch {};
+                self.cmdSetModel(job) catch {};
 
             },
             .cycle_model => {
 
-                self.cmdCycleModel(&job) catch {};
+                self.cmdCycleModel(job) catch {};
 
             },
             .get_available_models => {
 
-                self.cmdAvailableModels(&job) catch {};
+                self.cmdAvailableModels(job) catch {};
 
             },
             .set_thinking_level => {
 
-                self.cmdSetThinking(&job) catch {};
+                self.cmdSetThinking(job) catch {};
 
             },
             .cycle_thinking_level => {
 
-                self.cmdCycleThinking(&job) catch {};
+                self.cmdCycleThinking(job) catch {};
 
             },
             .get_available_thinking_levels => {
 
-                self.cmdAvailableThinking(&job) catch {};
+                self.cmdAvailableThinking(job) catch {};
 
             },
             .set_steering_mode => {
 
-                self.cmdSetSteeringMode(&job) catch {};
+                self.cmdSetSteeringMode(job) catch {};
 
             },
             .set_follow_up_mode => {
 
-                self.cmdSetFollowUpMode(&job) catch {};
+                self.cmdSetFollowUpMode(job) catch {};
 
             },
             .compact => {
 
-                self.cmdCompact(&job) catch {};
+                self.cmdCompact(job) catch {};
 
             },
             .set_auto_compaction => {
 
-                self.cmdSetAutoCompaction(&job) catch {};
+                self.cmdSetAutoCompaction(job) catch {};
 
             },
             .bash => {
 
-                self.cmdBash(&job) catch {};
+                self.cmdBash(job) catch {};
 
             },
             .get_session_stats => {
 
-                self.cmdSessionStats(&job) catch {};
+                self.cmdSessionStats(job) catch {};
 
             },
             .export_html => {
 
-                self.cmdExportHtml(&job) catch {};
+                self.cmdExportHtml(job) catch {};
 
             },
             .switch_session => {
 
-                self.cmdSwitchSession(&job) catch {};
+                self.cmdSwitchSession(job) catch {};
 
             },
             .clone => {
 
-                self.cmdClone(&job) catch {};
+                self.cmdClone(job) catch {};
 
             },
             .get_entries => {
 
-                self.cmdGetEntries(&job) catch {};
+                self.cmdGetEntries(job) catch {};
+
+            },
+            .peek_messages => {
+
+                self.cmdPeekMessages(job) catch {};
 
             },
             .get_tree => {
 
-                self.cmdGetTree(&job) catch {};
+                self.cmdGetTree(job) catch {};
 
             },
             .get_last_assistant_text => {
 
-                self.cmdLastAssistantText(&job) catch {};
+                self.cmdLastAssistantText(job) catch {};
 
             },
             .set_session_name => {
 
-                self.cmdSetSessionName(&job) catch {};
+                self.cmdSetSessionName(job) catch {};
 
             },
             .get_messages => {
 
-                self.cmdGetMessages(&job) catch {};
+                self.cmdGetMessages(job) catch {};
 
             },
             .delete_session => {
 
-                self.cmdDeleteSession(&job) catch {};
+                self.cmdDeleteSession(job) catch {};
 
             },
             .get_commands => {
 
-                self.cmdGetCommands(&job) catch {};
+                self.cmdGetCommands(job) catch {};
 
             },
             .list_sessions => {
 
-                self.cmdListSessions(&job) catch {};
+                self.cmdListSessions(job) catch {};
 
             },
             .list_projects => {
 
-                self.cmdListProjects(&job) catch {};
+                self.cmdListProjects(job) catch {};
 
             },
             .takeover_session => {
 
-                self.cmdTakeoverSession(&job) catch {};
+                self.cmdTakeoverSession(job) catch {};
 
             },
             .get_changes => {
 
-                self.cmdGetChanges(&job) catch {};
+                self.cmdGetChanges(job) catch {};
 
             },
             .revert_file => {
 
-                self.cmdRevertFile(&job) catch {};
+                self.cmdRevertFile(job) catch {};
 
             },
             .search_files => {
 
-                self.cmdSearchFiles(&job) catch {};
+                self.cmdSearchFiles(job) catch {};
 
             },
             .unknown => {
                 self.fail(job.id, job.type, "unknown command") catch {};
             },
         }
+    }
+
+    /// Queue drain loop entry: pop the head job and dispatch it.
+    pub fn execJob(self: *Rpc) void {
+        self.job_mutex.lock(self.io) catch return;
+        const job = self.jobs.items[0];
+        _ = self.jobs.orderedRemove(0);
+        self.job_mutex.unlock(self.io);
+        defer self.freeJob(&job);
+        self.execJobType(&job, cmdEnum(job.type));
     }
 
     fn cmdPrompt(self: *Rpc, job: *const Job) !void {
@@ -1326,7 +1398,7 @@ pub const Rpc = struct {
         try escape(&o, s.model.id);
         try o.appendSlice(",\"thinkingLevel\":\"");
         try o.appendSlice(s.thinking_level.name());
-        try o.appendSlice("\",\"isStreaming\":false,\"isCompacting\":false,\"steeringMode\":\"");
+        try o.appendSlice(if (agent.isTurnRunning()) "\",\"isStreaming\":true,\"isCompacting\":false,\"steeringMode\":\"" else "\",\"isStreaming\":false,\"isCompacting\":false,\"steeringMode\":\"");
         try o.appendSlice(if (s.steering_mode_all) "all" else "one-at-a-time");
         try o.appendSlice("\",\"followUpMode\":\"");
         try o.appendSlice(if (s.follow_up_mode_all) "all" else "one-at-a-time");
@@ -2065,6 +2137,99 @@ pub const Rpc = struct {
         }
         try o.appendSlice("]}");
         self.okData(job.id, "get_messages", o.items) catch {};
+    }
+
+    /// READ-ONLY look at ANOTHER session's messages: opens the file, reads
+    /// the active branch, returns the same shape as get_messages plus a
+    /// `streaming` flag (is a live process mid-turn in that file). The web
+    /// UI uses this to PREVIEW any session without switching — switching
+    /// aborts a running turn; preview keeps it running in the background.
+    fn cmdPeekMessages(self: *Rpc, job: *const Job) !void {
+        const path = job.name orelse {
+            self.fail(job.id, "peek_messages", "missing \"name\" (session path)") catch {};
+            return;
+        };
+        const st = ss.Store.open(self.alloc, self.io, path) catch {
+            self.fail(job.id, "peek_messages", "cannot open session") catch {};
+            return;
+        };
+        defer st.deinit();
+        var branch = st.branchMessages(self.alloc) catch {
+            self.fail(job.id, "peek_messages", "branch failed") catch {};
+            return;
+        };
+        defer branch.deinit(self.alloc);
+
+        var o = std.array_list.Managed(u8).init(self.alloc);
+        defer o.deinit();
+        try o.appendSlice("{\"messages\":[");
+        for (branch.messages, 0..) |*m, i| {
+            if (i > 0) try o.append(',');
+            try o.appendSlice("{\"role\":\"");
+            try o.appendSlice(@tagName(m.role));
+            try o.appendSlice("\",\"blocks\":[");
+            for (m.blocks.items, 0..) |b, j| {
+                if (j > 0) try o.append(',');
+                switch (b) {
+                    .text => |t| {
+                        try o.appendSlice("{\"type\":\"text\",\"text\":");
+                        try escape(&o, t);
+                        try o.append('}');
+                    },
+                    .thinking => |t| {
+                        try o.appendSlice("{\"type\":\"thinking\",\"text\":");
+                        try escape(&o, t);
+                        try o.append('}');
+                    },
+                    .tool_call => |tc| {
+                        try o.appendSlice("{\"type\":\"toolCall\",\"id\":");
+                        try escape(&o, tc.id);
+                        try o.appendSlice(",\"name\":");
+                        try escape(&o, tc.name);
+                        try o.appendSlice(",\"arguments\":");
+                        if (std.json.parseFromSlice(std.json.Value, self.alloc, tc.arguments, .{})) |parsed| {
+                            var pr = parsed;
+                            pr.deinit();
+                            try o.appendSlice(tc.arguments);
+                        } else |_| {
+                            try escape(&o, tc.arguments);
+                        }
+                        try o.append('}');
+                    },
+                    .tool_result => |tr| {
+                        try o.appendSlice("{\"type\":\"toolResult\",\"toolCallId\":");
+                        try escape(&o, tr.tool_call_id);
+                        try o.appendSlice(",\"content\":");
+                        try escape(&o, tr.content);
+                        try o.appendSlice(",\"isError\":");
+                        try o.appendSlice(if (tr.is_error) "true" else "false");
+                        try o.append('}');
+                    },
+                    .image => |img| {
+                        try o.appendSlice("{\"type\":\"image\",\"mime\":");
+                        try escape(&o, img.mime);
+                        try o.append('}');
+                    },
+                }
+            }
+            try o.appendSlice("]}");
+        }
+        try o.appendSlice("],\"streaming\":");
+        // Live turn in the peeked session? A lock held by ANOTHER process
+        // (not ours) whose pid is still alive means that session is open in
+        // a live GUI/TUI. Streaming state is unknown from the file alone, so
+        // report the lock holder's aliveness: the UI shows it as 在进行 and
+        // can offer a live re-attach via switch_session.
+        try o.appendSlice("false,\"active\":");
+        if (sl.readHolderPub(self.alloc, self.io, path)) |holder| {
+            defer sl.freeHolder(self.alloc, holder);
+            const alive = platform.pidAlive(holder.pid);
+            try o.appendSlice(if (alive) "true" else "false");
+        } else |_| {
+            try o.appendSlice("false");
+        }
+        try o.appendSlice("}");
+        self.okData(job.id, "peek_messages", o.items) catch {};
     }
 
     /// Delete a session file (GUI sidebar "删除"). pi has no RPC for this;
