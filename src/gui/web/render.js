@@ -103,7 +103,17 @@ export class Renderer {
       this.patch(item, node);
       prev = node;
     }
-    if (appended || this.state.streaming) this.scroll();
+    if (this.state.jumpToLatest) {
+      // History load (switch/resync): land on the newest message. Setting
+      // scrollTop right away is not enough — markdown, code blocks and
+      // images finish laying out a few frames later and the scrollHeight
+      // grows after we scrolled (observed: 28px short). Re-pin for a short
+      // window: the next frames plus a ResizeObserver on the content.
+      this.state.jumpToLatest = false;
+      this.pinToBottom(600);
+    } else if (appended || this.state.streaming) {
+      this.scroll();
+    }
   }
 
   build(item) {
@@ -281,6 +291,44 @@ export class Renderer {
     }
   }
 
+  // Keep the transcript pinned to the bottom while late layout settles
+  // (history load). Stops after `ms` or as soon as the user scrolls up.
+  pinToBottom(ms) {
+    const t = this.el.transcript;
+    // `.transcript { scroll-behavior: smooth }` turns every assignment into an
+    // animation; a history load must LAND at the bottom at once (and repeated
+    // pins during the animation cancelled each other mid-way — 125px short).
+    const prevBehavior = t.style.scrollBehavior;
+    t.style.scrollBehavior = 'auto';
+    const pin = () => { t.scrollTop = t.scrollHeight; };
+    pin();
+    const t0 = Date.now();
+    let lastH = t.scrollHeight;
+    let quietSince = Date.now();
+    const stop = () => { ro.disconnect(); t.removeEventListener('wheel', onUser); t.removeEventListener('touchstart', onUser); t.removeEventListener('keydown', onUser); t.style.scrollBehavior = prevBehavior; };
+    // Only genuine user input ends the pin — NOT the scroll events our own
+    // pin() fires (listening to `scroll` made it cancel itself).
+    const onUser = () => stop();
+    // Any late layout (markdown, code blocks, images, web fonts) grows the
+    // content: re-pin. Keep going until the height has been stable for a
+    // while, with a hard cap.
+    const ro = new ResizeObserver(() => {
+      if (Date.now() - t0 > 4000) return stop();
+      pin();
+    });
+    ro.observe(t.firstElementChild || t);
+    const tick = () => {
+      if (Date.now() - t0 > 4000) return stop();
+      if (t.scrollHeight !== lastH) { lastH = t.scrollHeight; quietSince = Date.now(); pin(); }
+      else if (Date.now() - quietSince >= Math.max(ms, 400)) return stop();
+      requestAnimationFrame(tick);
+    };
+    t.addEventListener('wheel', onUser, { passive: true });
+    t.addEventListener('touchstart', onUser, { passive: true });
+    t.addEventListener('keydown', onUser);
+    requestAnimationFrame(tick);
+  }
+
   scroll() {
     const t = this.el.transcript;
     // Only follow the stream when the user is near the bottom.
@@ -320,6 +368,17 @@ export class Renderer {
     if (ver) ver.textContent = s.health ? `v${s.health.version}` : '';
     this.el.approval.checked = s.approvalEnabled;
     this.el.send.textContent = s.streaming ? '■' : '➤';
+    // "工作中 x s" next to the session title while a turn runs.
+    const wi = this.doc.getElementById('working-indicator');
+    if (wi) {
+      const on = !!s.streaming;
+      wi.hidden = !on;
+      if (on) {
+        const secs = s.workStartedAt ? Math.floor((Date.now() - s.workStartedAt) / 1000) : 0;
+        const el = wi.querySelector('.t');
+        if (el) el.textContent = secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m${secs % 60}s`;
+      }
+    }
     this.el.send.className = s.streaming ? 'send stop' : 'send';
     this.el.send.title = s.streaming ? '停止' : '发送';
     // Compaction runs an LLM summary round-trip: reflect it on the button

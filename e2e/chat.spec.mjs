@@ -83,6 +83,7 @@ async function run() {
   const http = (await import('node:http')).default;
   const rpcPosts = [];
   let promptReply = { type: 'response', command: 'prompt', success: true };
+  let historyReady = false; // scenario [5] serves a long history once true
   let sseQueue = [];
   let sseWaiter = null;
   let sseRes = null; // the live SSE response (for delivering RPC replies)
@@ -118,7 +119,21 @@ async function run() {
         let reply;
         if (body.type === 'prompt') reply = { ...promptReply, id: body.id };
         else if (body.type === 'get_state') reply = { type: 'response', id: body.id, command: 'get_state', success: true, data: { sessionId: null, model: 'GLM/glm-5.3-flash', models: [{ provider: 'GLM', id: 'glm-5.3-flash' }], thinkingLevels: [] } };
-        else if (body.type === 'list_sessions') reply = { type: 'response', id: body.id, command: 'list_sessions', success: true, data: { sessions: [] } };
+        else if (body.type === 'list_sessions') reply = { type: 'response', id: body.id, command: 'list_sessions', success: true, data: { sessions: historyReady ? [{ id: 'long1', path: '/tmp/long1.jsonl', name: 'long history', messageCount: 80, timestamp: '2026-12-08T10:00:00Z' }] : [] } };
+        else if (body.type === 'list_projects') reply = { type: 'response', id: body.id, command: 'list_projects', success: true, data: { projects: historyReady ? [{ cwd: '/proj', name: 'proj', sessions: [{ id: 'long1', path: '/tmp/long1.jsonl', name: 'long history', messageCount: 80, timestamp: '2026-12-08T10:00:00Z' }] }] : [] } };
+        else if (body.type === 'switch_session') reply = { type: 'response', id: body.id, command: 'switch_session', success: true };
+        else if (body.type === 'get_messages') {
+          // Empty during the streaming scenarios (so boot's auto-select is a
+          // no-op); scenario [5] flips `historyReady` to serve a long history.
+          const messages = [];
+          if (!historyReady) { res.writeHead(202, { 'content-type': 'application/json' }); res.end(); writeSse({ type: 'response', id: body.id, command: 'get_messages', success: true, data: { messages } }); return; }
+          for (let i = 1; i <= 40; i++) {
+            messages.push({ role: 'user', blocks: [{ type: 'text', text: `question ${i}` }] });
+            messages.push({ role: 'assistant', blocks: [{ type: 'text', text: `answer ${i} ` + 'lorem ipsum dolor sit amet '.repeat(3) }] });
+          }
+          messages.push({ role: 'user', blocks: [{ type: 'text', text: 'THE LATEST MESSAGE' }] });
+          reply = { type: 'response', id: body.id, command: 'get_messages', success: true, data: { messages } };
+        }
         else reply = { type: 'response', id: body.id, command: body.type, success: true, data: {} };
         res.writeHead(202, { 'content-type': 'application/json' });
         res.end();
@@ -278,6 +293,71 @@ async function run() {
   check('all 4 word-deltas accumulated in it', order.thinkText.includes('pondering deeply about this'), JSON.stringify(order));
   check('thinking renders BEFORE the reply', order.thinkIdx < order.asstIdx, JSON.stringify(order));
   check('thinking auto-closed after the turn', order.thinkOpen === false, JSON.stringify(order));
+
+  // ============ [5] switching to a session lands on the NEWEST message ============
+  console.log('\n[5] history load → scroll to the latest');
+  historyReady = true;
+  // The sidebar was rendered empty at boot; re-fetch the lists so the
+  // session shows up (what a reload would do), then expand and click it.
+  await page.evaluate(() => Promise.all([fetch('/api/rpc', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ type: 'list_sessions', id: 'r1' }) }), fetch('/api/rpc', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ type: 'list_projects', id: 'r2' }) })]));
+  await until(page, () => document.querySelectorAll('.proj').length > 0, 3000, 'project listed');
+  // Projects render collapsed (no current session to auto-expand): open it.
+  if ((await page.locator('.proj.open').count()) === 0) await page.locator('#side-left button.toggle').first().click();
+  await until(page, () => document.querySelectorAll('.sess').length > 0, 3000, 'session listed');
+  await page.waitForTimeout(200);
+  await page.locator('.sess .sess-main').first().click();
+  // Let the (mock) history arrive and the late layout settle.
+  await until(page, () => [...document.querySelectorAll('.msg.user')].some((m) => m.textContent.includes('THE LATEST')), 4000, 'history rendered');
+  await page.waitForTimeout(700);
+  const sc = await page.evaluate(() => {
+    const t = document.getElementById('transcript');
+    const kids = [...t.children];
+    const last = kids[kids.length - 1];
+    const r = last?.getBoundingClientRect(); const tr = t.getBoundingClientRect();
+    return { top: t.scrollTop, max: t.scrollHeight - t.clientHeight, atTop: t.scrollTop < 4, clientH: t.clientHeight, scrollH: t.scrollHeight, lastTag: last?.className, lastBottom: r ? Math.round(r.bottom - tr.top) : null, nKids: kids.length, padBottom: getComputedStyle(t).paddingBottom };
+  });
+  check('history is taller than the viewport', sc.max > 400, `max=${sc.max}`);
+  check('after switching, the transcript is at the BOTTOM (not the top)', !sc.atTop && sc.max - sc.top < 2, `top=${sc.top} max=${sc.max}`);
+  const latestVisible = await page.evaluate(() => { const t = document.getElementById('transcript').getBoundingClientRect(); const m = [...document.querySelectorAll('.msg.user')].find((x) => x.textContent.includes('THE LATEST')); const r = m.getBoundingClientRect(); return r.top >= t.top - 1 && r.bottom <= t.bottom + 1; });
+  check('the newest message is on screen', latestVisible);
+
+  // ============ [6] "工作中 x s" indicator while a turn runs ============
+  console.log('\n[6] working indicator');
+  const wi = page.locator('#working-indicator');
+  check('hidden while idle', !(await wi.isVisible()));
+  await page.fill('#input', 'hello work');
+  await page.keyboard.press('Enter');
+  sendSse({ type: 'agent_start' });
+  await until(page, () => !document.getElementById('working-indicator').hidden, 2000, 'indicator shown');
+  check('shown on agent_start', true);
+  const wiText = (await wi.textContent()).replace(/\s+/g, ' ').trim();
+  check('reads 工作中 + a timer', /工作中\s*\d+[ms]/.test(wiText), wiText);
+  check('has a spinner glyph', !!(await wi.locator('.spin').count()));
+  await page.waitForTimeout(1200);
+  const wiText2 = (await wi.textContent()).replace(/\s+/g, ' ').trim();
+  const secs = (txt) => { const m = /工作中\s*(\d+)s/.exec(txt); return m ? +m[1] : -1; };
+  check('timer advances while the turn runs', secs(wiText2) >= secs(wiText) + 1 && secs(wiText2) >= 1, `${wiText} → ${wiText2}`);
+  sendSse({ type: 'message_start', message: { role: 'assistant' } });
+  sendSse({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'done' } });
+  sendSse({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'done' }], stopReason: 'stop' } });
+  sendSse({ type: 'agent_settled', aborted: false });
+  await until(page, () => document.getElementById('working-indicator').hidden, 2000, 'indicator hidden');
+  check('hidden on agent_settled', true);
+
+  // ============ [7] one content column: assistant / tool / thinking / user text share a left edge ============
+  console.log('\n[7] content column alignment');
+  const col = await page.evaluate(() => {
+    const left = (sel, pad) => { const e = document.querySelector(sel); if (!e) return null; return Math.round(e.getBoundingClientRect().left + (pad ? parseFloat(getComputedStyle(e).paddingLeft) : 0)); };
+    const width = (sel) => { const e = document.querySelector(sel); return e ? Math.round(e.getBoundingClientRect().width) : null; };
+    const t = document.getElementById('transcript');
+    return { transcript: Math.round(t.getBoundingClientRect().width), assistant: left('.msg.assistant', true), user: left('.msg.user', true), assistantW: width('.msg.assistant'), toolW: width('.tool'), cw: getComputedStyle(document.documentElement).getPropertyValue('--content-w').trim() };
+  });
+  check('--content-w is not in ch (ch differs per font → misaligned blocks)', !col.cw.includes('ch'), col.cw);
+  check('assistant text and user text start at the same x', col.assistant !== null && col.assistant === col.user, JSON.stringify(col));
+  // On this viewport the column is wider than the cap would be, so content
+  // fills the chat area instead of a fixed 72ch strip (~600px) in a corner.
+  check('content column uses the chat width (old fixed 72ch ≈ 600px is gone)', col.assistantW >= col.transcript - 60, `assistant ${col.assistantW}px of ${col.transcript}px`);
+  check('assistant and tool blocks are the same width', col.toolW === null || Math.abs(col.toolW - col.assistantW) <= 2, `tool ${col.toolW} vs assistant ${col.assistantW}`);
 
   // ============ console ============
   const errs = consoleErrors.filter((t) => !t.includes('favicon'));

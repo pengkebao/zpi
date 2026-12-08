@@ -33,7 +33,9 @@ export const initialState = () => ({
   openProjects: {},        // cwd -> true when expanded (sidebar tree)
   theme: null,             // {name, appearance, tokens:{...}} from get_state
   compacting: false,       // a compaction is running (summary generation)
+  workStartedAt: null,     // Date.now() when the current agent turn began (for the "工作中 x s" indicator)
   pendingNotice: null,     // system line to append after the next resync
+  jumpToLatest: false,     // one-shot: scroll to the bottom on the next paint
 });
 
 // ---- transcript item constructors --------------------------------------
@@ -197,6 +199,7 @@ export function reduce(state, ev) {
 
     case 'agent_start':
       state.streaming = true;
+      state.workStartedAt = Date.now();
       return;
 
     case 'turn_start':
@@ -289,6 +292,7 @@ export function reduce(state, ev) {
 
     case 'agent_settled': {
       state.streaming = false;
+      state.workStartedAt = null;
       // Mark the CURRENT assistant slot as aborted before endAssistant
       // finalizes (and the trailing-empty drop below may remove it).
       if (ev.aborted) {
@@ -436,6 +440,10 @@ function applyResponse(state, ev) {
       return;
     case 'get_messages':
       state.messages = fromHistory(data?.messages || []);
+      // A history load replaces the transcript: the view must land on the
+      // NEWEST message, not the top (the stream-follow rule only applies
+      // when already near the bottom, which a fresh scrollTop=0 is not).
+      state.jumpToLatest = true;
       return;
     default:
       return;

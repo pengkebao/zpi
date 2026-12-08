@@ -65,6 +65,7 @@ function connect() {
     try { ev = JSON.parse(e.data); } catch { return; }
     const inner = ev.event || ev;
     reduce(state, inner);
+    syncWorkTimer();
     onEvent(inner); // US-005: notifications on turn-end / approval
     // toolcall_start is nested: message_update.assistantMessageEvent.
     if (inner.type === 'message_update' && inner.assistantMessageEvent?.type === 'toolcall_start') {
@@ -342,6 +343,19 @@ async function setModel(ref) {
 
 let scheduled = false;
 let appliedThemeName = undefined; // last theme actually applied to the DOM
+// While a turn runs, repaint once a second so the "工作中 x s" timer
+// advances (paint() is otherwise event-driven; SSE can be quiet during a
+// long tool call). Stops itself when streaming ends.
+let workTimer = null;
+function syncWorkTimer() {
+  if (state.streaming && workTimer === null) {
+    workTimer = setInterval(() => { if (!state.streaming) { clearInterval(workTimer); workTimer = null; return; } paint(); }, 1000);
+  } else if (!state.streaming && workTimer !== null) {
+    clearInterval(workTimer);
+    workTimer = null;
+  }
+}
+
 function paint() {
   if (scheduled) return;
   scheduled = true;

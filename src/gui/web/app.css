@@ -27,6 +27,12 @@
   --mono: "JetBrains Mono", "SF Mono", Menlo, Consolas, "Noto Sans Mono CJK SC", "PingFang SC", "Microsoft YaHei", monospace;
   --sans: -apple-system, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", "Segoe UI", sans-serif;
   --side-w: 260px;
+  /* Transcript column width. Deliberately in rem, NOT ch: `ch` is relative to
+     EACH element's own font, so "120ch" meant 1008px for 14px assistant text,
+     903px for 12.5px tool rows and 867px for 12px thinking rows — three
+     widths, three left edges. One rem-based value keeps every block on the
+     same column. 1rem = 16px: 48rem = 768px, 84rem = 1344px. */
+  --content-w: clamp(48rem, 100%, 84rem);
   --right-w: 360px;
 }
 
@@ -184,12 +190,19 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
 /* messages */
 .msg { position: relative; }
 .msg.user {
-  /* pi: full-width colour block, blank rows above/below */
+  /* pi: full-width colour block, blank rows above/below. The band stays
+     full-width, but the TEXT sits in the same column as the assistant /
+     tool blocks so everything lines up: padding = max(24px, the gutter a
+     centred --content-w column would have). */
   background: var(--userMessageBg);
-  padding: 10px 24px; margin: 6px 0;
+  padding: 10px max(24px, calc((100% - var(--content-w)) / 2));
+  margin: 6px 0;
   white-space: pre-wrap; word-break: break-word;
 }
-.msg.assistant { padding: 8px 24px; max-width: 72ch; }
+/* Content width follows the screen: the old fixed 72ch left a wide monitor
+   mostly empty. Clamp between a comfortable minimum and a generous maximum,
+   and centre the column so it does not hug the left edge. */
+.msg.assistant { padding: 8px 24px; max-width: var(--content-w); margin: 0 auto; width: 100%; box-sizing: border-box; }
 .msg.assistant .body { white-space: pre-wrap; word-break: break-word; }
 .msg.assistant .body pre, .msg.assistant .body code { font-family: var(--mono); }
 .msg.assistant .body pre {
@@ -213,7 +226,7 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
 .msg.error { padding: 8px 24px; }
 .msg.error .box {
   border-left: 3px solid var(--error); background: #2a1719; color: var(--text);
-  padding: 8px 12px; border-radius: 0 4px 4px 0; max-width: 72ch;
+  padding: 8px 12px; border-radius: 0 4px 4px 0; max-width: var(--content-w); margin-left: auto; margin-right: auto;
 }
 .msg.error .box .lbl { color: var(--error); font-family: var(--mono); font-size: 12px; margin-right: 8px; }
 .msg.error .box button { margin-left: 12px; }
@@ -223,7 +236,7 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
 @media (prefers-reduced-motion: reduce) { .cursor { animation: none; } }
 
 /* tool call: one row, expandable (pi's tool block) */
-.tool { margin: 2px 24px; max-width: 72ch; font-family: var(--mono); font-size: 12.5px; border-left: 2px solid var(--line); }
+.tool { margin: 2px auto; max-width: var(--content-w); font-family: var(--mono); font-size: 12.5px; border-left: 2px solid var(--line); }
 .tool.running { border-left-color: var(--accent); }
 .tool.pending { border-left-color: var(--warning); }
 .tool.failed { border-left-color: var(--error); }
@@ -250,7 +263,7 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
 .tool-approve { display: flex; gap: 8px; margin-top: 6px; }
 
 /* thinking: collapsed by default, like the TUI's reasoning block */
-.thinking { margin: 2px 24px; max-width: 72ch; font-family: var(--mono); font-size: 12px; color: var(--dim); }
+.thinking { margin: 2px auto; max-width: var(--content-w); font-family: var(--mono); font-size: 12px; color: var(--dim); }
 .thinking summary { cursor: pointer; padding: 4px 10px; border-left: 2px solid var(--line); list-style: none; }
 .thinking summary::before { content: "▸ "; color: var(--dim); }
 .thinking[open] summary::before { content: "▾ "; }
@@ -506,3 +519,12 @@ body.resizing iframe, body.resizing textarea { pointer-events: none; }
 .btn.danger.solid:hover { filter: brightness(1.08); background: var(--error); }
 .modal-actions .btn:focus-visible, .modal .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) { .modal[open] { animation: none; } }
+
+/* ---- "工作中 x s" header badge -----------------------------------------
+   Shown between agent_start and agent_settled. Spinner respects the
+   reduced-motion preference; the monospace timer is tabular so the badge
+   does not jitter as the digits change. */
+.working { display: inline-flex; align-items: center; gap: 6px; margin-left: 10px; padding: 1px 8px; border-radius: 999px; font-family: var(--mono); font-size: 11.5px; color: var(--muted); background: color-mix(in srgb, var(--accent) 12%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent); white-space: nowrap; }
+.working .spin { color: var(--accent); font-size: 12px; }
+.working .t { font-variant-numeric: tabular-nums; min-width: 2.2em; text-align: right; color: var(--text); }
+@media (prefers-reduced-motion: reduce) { .working .spin { animation: none; } }
