@@ -768,7 +768,13 @@ pub const Session = struct {
     /// Closure target for exec_ctx.abort_check: reads THIS session's flag
     /// (ctx == self). Concurrent sessions each get their own closure, so a
     /// per-session stop never touches another session's turn.
+    /// ctx == null (single-session TUI/CLI that never called
+    /// installAbortFlag — init wires abort_check but abort_ctx only gets
+    /// set later, and by-value init cannot capture `self`) falls back to
+    /// the global SIGINT flag. Without this, the FIRST bash tool call in
+    /// any TUI/CLI session dereferenced null and segfaulted the process.
     pub fn abortCheckCtx(ctx: ?*anyopaque) bool {
+        if (ctx == null) return isAbortedGlobal();
         const self: *Session = @ptrCast(@alignCast(ctx.?));
         return self.isAborted();
     }
