@@ -10,6 +10,7 @@ import { Renderer } from './render.js';
 
 const state = initialState();
 const r = new Renderer(state, document);
+window.__r = r; // debug channel (pin state, expanded set) — harmless in prod
 let es = null;
 let pending = new Map();   // id -> resolve
 let rpcSeq = 0;

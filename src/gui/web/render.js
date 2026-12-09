@@ -15,6 +15,11 @@ export class Renderer {
     this.nodes = new Map();      // item.id -> element
     this.renderedText = new Map(); // item.id -> last text rendered
     this.expanded = new Set();   // tool callIds the user opened (stable across reloads)
+    // Stream-follow state: true while the user is effectively at the bottom.
+    // Decided BEFORE content mutates each paint (the old <160px check ran
+    // AFTER insertion, so one tall block — a code fence, a table — pushed
+    // the viewport off the bottom and the follow silently stopped).
+    this.pinned = true;
     this.el = {
       transcript: doc.getElementById('transcript'),
       welcome: doc.getElementById('welcome'),
@@ -52,6 +57,25 @@ export class Renderer {
     this.onRevertAll = null;     // () => void — review-pane revert-all (confirm)
     this.onToggleRight = null;   // () => void — open/close the review pane
     this.onDeleteSession = null; // (session) => void — sidebar "删除"
+    // User upward-scroll intent unpins the stream follow. wheel/touch fire
+    // before scroll; the scrollbar drag only fires scroll, so detect it by
+    // comparing direction. Our OWN scrollTop writes also fire scroll events
+    // — ignored via the near-bottom decay branch.
+    this._userScrolling = false;
+    const t0 = doc.getElementById('transcript');
+    if (t0) {
+      const markUser = () => { this._userScrolling = true; };
+      const decay = () => { this._userScrolling = false; };
+      t0.addEventListener('wheel', (e) => { if (e.deltaY < 0) markUser(); else decay(); }, { passive: true });
+      t0.addEventListener('touchstart', markUser, { passive: true });
+      let prevTop = t0.scrollTop;
+      t0.addEventListener('scroll', () => {
+        const up = t0.scrollTop < prevTop - 2;
+        prevTop = t0.scrollTop;
+        if (up) markUser();
+        else if (t0.scrollHeight - t0.scrollTop - t0.clientHeight < 40) decay();
+      }, { passive: true });
+    }
   }
 
   // US-003: apply the pi theme from get_state.theme. The backend serializes
@@ -94,6 +118,7 @@ export class Renderer {
       }
     }
 
+    this.trackPin();
     // Append / patch in order.
     let prev = null;
     let appended = false;
@@ -377,9 +402,21 @@ export class Renderer {
 
   scroll() {
     const t = this.el.transcript;
-    // Only follow the stream when the user is near the bottom.
-    const near = t.scrollHeight - t.scrollTop - t.clientHeight < 160;
-    if (near) t.scrollTop = t.scrollHeight;
+    if (this.pinned) t.scrollTop = t.scrollHeight;
+  }
+
+  // Track whether the user wants to follow the stream. Called at the START
+  // of paint (before nodes mutate). Content growth during one paint can be
+  // hundreds of px; a post-insertion "am I near the bottom" check saw the
+  // NEW height, decided the user had scrolled up, and stopped following —
+  // the report: "输入一块内容，屏不会自动往下滚".
+  trackPin() {
+    const t = this.el.transcript;
+    const distance = t.scrollHeight - t.scrollTop - t.clientHeight;
+    if (distance < 160) this.pinned = true;
+    // Only real upward intent unpins. distance > threshold alone is NOT it
+    // (content can legitimately grow past the viewport while pinned).
+    else if (this._userScrolling) this.pinned = false;
   }
 
   // ---- chrome --------------------------------------------------------
