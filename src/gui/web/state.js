@@ -554,6 +554,10 @@ function applyResponse(state, ev) {
       return;
     case 'get_messages':
       state.messages = fromHistory(data?.messages || []);
+      // TUI parity: dim "Session compacted N times" note at the top.
+      if (data?.compactions > 0) {
+        state.messages.unshift({ id: nid(), kind: 'system', text: `会话已压缩 ${data.compactions} 次` });
+      }
       // A history load replaces the transcript: the view must land on the
       // NEWEST message, not the top (the stream-follow rule only applies
       // when already near the bottom, which a fresh scrollTop=0 is not).
@@ -567,7 +571,9 @@ function applyResponse(state, ev) {
       // snapshot (render.transcript picks preview.messages when set) —
       // sharing one array here made the live turn's text bleed into the
       // previewed session's view.
-      state.preview = { path: state._peekPath || null, name: state._peekName || null, streaming: !!data.active, messages: fromHistory(data?.messages || []) };
+      const pm = fromHistory(data?.messages || []);
+      if (data?.compactions > 0) pm.unshift({ id: nid(), kind: 'system', text: `会话已压缩 ${data.compactions} 次` });
+      state.preview = { path: state._peekPath || null, name: state._peekName || null, streaming: !!data.active, messages: pm };
       state.jumpToLatest = true;
       return;
 

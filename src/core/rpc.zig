@@ -2180,8 +2180,27 @@ pub const Rpc = struct {
     fn cmdGetMessages(self: *Rpc, job: *const Job) !void {
         var o = std.array_list.Managed(u8).init(self.alloc);
         defer o.deinit();
-        try o.appendSlice("{\"messages\":[");
-        for (self.session.context.messages.items, 0..) |m, i| {
+        // Full leaf-path transcript (pi UI replay semantics): the transcript
+        // keeps every message; compaction only shapes the LLM CONTEXT via
+        // branchMessages. The old code served context.messages here, so the
+        // web history lost everything before the first compaction boundary
+        // the moment a compaction landed.
+        const all = if (self.session.store) |st|
+            st.branchAllMessages(self.alloc) catch null
+        else
+            null;
+        defer if (all) |a| {
+            for (a) |*m| m.deinit();
+            self.alloc.free(a);
+        };
+        const list: []const msg.Message = if (all) |a| a else self.session.context.messages.items;
+        // TUI parity: "Session compacted N times" needs the count so the
+        // web transcript can show the same dim note.
+        const n_compactions: usize = if (self.session.store) |st| st.compactionCount(self.alloc) else 0;
+        try o.appendSlice("{\"compactions\":");
+        try o.print("{d}", .{n_compactions});
+        try o.appendSlice(",\"messages\":[");
+        for (list, 0..) |m, i| {
             if (i > 0) try o.append(',');
             try o.appendSlice("{\"role\":\"");
             try o.appendSlice(@tagName(m.role));
@@ -2266,16 +2285,22 @@ pub const Rpc = struct {
             return;
         };
         defer st.deinit();
-        var branch = st.branchMessages(self.alloc) catch {
+        // Full leaf path (no compaction filtering): the preview must show
+        // the same complete transcript get_messages serves, not the
+        // post-compaction LLM window.
+        const branch = st.branchAllMessages(self.alloc) catch {
             self.fail(job.id, "peek_messages", "branch failed") catch {};
             return;
         };
-        defer branch.deinit(self.alloc);
+        defer {
+            for (branch) |*m| m.deinit();
+            self.alloc.free(branch);
+        }
 
         var o = std.array_list.Managed(u8).init(self.alloc);
         defer o.deinit();
         try o.appendSlice("{\"messages\":[");
-        for (branch.messages, 0..) |*m, i| {
+        for (branch, 0..) |*m, i| {
             if (i > 0) try o.append(',');
             try o.appendSlice("{\"role\":\"");
             try o.appendSlice(@tagName(m.role));
@@ -2330,7 +2355,8 @@ pub const Rpc = struct {
             }
             try o.appendSlice("]}");
         }
-        try o.appendSlice("],\"streaming\":");
+        try o.print("],\"compactions\":{d},\"streaming\":", .{st.compactionCount(self.alloc)});
+        try o.appendSlice("");
         // Live turn in the peeked session? A lock held by ANOTHER process
         // (not ours) whose pid is still alive means that session is open in
         // a live GUI/TUI. Streaming state is unknown from the file alone, so
