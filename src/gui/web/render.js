@@ -334,7 +334,8 @@ export class Renderer {
         item.status === 'pending' ? '等待审批' :
         item.status === 'failed' ? '✗ 失败' : '✓';
       st.classList.toggle('spin', item.status === 'running');
-      node.querySelector('.dur').textContent = item.dur != null ? `${(item.dur / 1000).toFixed(1)}s` : '';
+      // pi/TUI wording: 'Took X.Xs' (only once a duration is known).
+      node.querySelector('.dur').textContent = item.dur != null ? `Took ${(item.dur / 1000).toFixed(1)}s` : '';
       this.renderedText.set(item.id, key);
     }
     if (this.expanded.has(item.callId)) this.patchToolBody(item, node);

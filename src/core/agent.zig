@@ -1898,7 +1898,11 @@ pub const Session = struct {
                 defer self.alloc.free(id_esc);
                 const content_esc = self.jsonEscaped(tr.content) catch return;
                 defer self.alloc.free(content_esc);
-                self.jsonEvent("{{\"type\":\"message_end\",\"message\":{{\"role\":\"toolResult\",\"toolCallId\":\"{s}\",\"content\":\"{s}\",\"isError\":{}}}}}", .{ id_esc, content_esc, tr.is_error });
+                if (tr.duration_ms) |ms| {
+                    self.jsonEvent("{{\"type\":\"message_end\",\"message\":{{\"role\":\"toolResult\",\"toolCallId\":\"{s}\",\"content\":\"{s}\",\"isError\":{},\"durationMs\":{d}}}}}", .{ id_esc, content_esc, tr.is_error, ms });
+                } else {
+                    self.jsonEvent("{{\"type\":\"message_end\",\"message\":{{\"role\":\"toolResult\",\"toolCallId\":\"{s}\",\"content\":\"{s}\",\"isError\":{}}}}}", .{ id_esc, content_esc, tr.is_error });
+                }
                 return;
             },
             else => {},

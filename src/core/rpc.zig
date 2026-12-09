@@ -2251,6 +2251,10 @@ pub const Rpc = struct {
                         try escape(&o, tr.content);
                         try o.appendSlice(",\"isError\":");
                         try o.appendSlice(if (tr.is_error) "true" else "false");
+                        if (tr.duration_ms) |ms| {
+                            try o.appendSlice(",\"durationMs\":");
+                            try o.print("{d}", .{ms});
+                        }
                         try o.append('}');
                     },
                     .image => |img| {
@@ -2340,6 +2344,10 @@ pub const Rpc = struct {
                         try escape(&o, tr.content);
                         try o.appendSlice(",\"isError\":");
                         try o.appendSlice(if (tr.is_error) "true" else "false");
+                        if (tr.duration_ms) |ms| {
+                            try o.appendSlice(",\"durationMs\":");
+                            try o.print("{d}", .{ms});
+                        }
                         try o.append('}');
                     },
                     .image => |img| {

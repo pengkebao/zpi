@@ -325,7 +325,7 @@ export function reduce(state, ev) {
         if (u.totalTokens) u0.contextTokens = u.totalTokens;
       }
       if (m.role === 'toolResult') {
-        endTool(state, m.toolCallId, m.content || '', !!m.isError, null);
+        endTool(state, m.toolCallId, m.content || '', !!m.isError, m.durationMs ?? null);
         // A tool (write/edit) may have touched a file → the review pane is
         // stale; app.js re-fetches get_changes if the pane is open.
         state.changesStale = true;
@@ -617,6 +617,7 @@ function fromHistory(messages) {
         if (t) {
           t.output = b.content || '';
           t.status = b.isError ? 'failed' : 'done';
+          if (b.durationMs != null) t.dur = b.durationMs;
         }
       }
     }
