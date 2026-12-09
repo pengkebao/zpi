@@ -847,8 +847,6 @@ pub const TUI = struct {
     watch_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     watch_captured: std.ArrayListUnmanaged(u8) = .empty,
     watch_mutex: std.Io.Mutex = std.Io.Mutex.init,
-    /// Providers created by /model switches; freed in deinit.
-    owned_provider: ?aiprovider.AnyProvider = null,
     /// /scoped-models: models (as "provider/id") enabled for Ctrl+P
     /// cycling. null = all enabled (pi session.scopedModels). Session-only
     /// (pi persists via Ctrl+S — not implemented yet).
@@ -3516,15 +3514,15 @@ pub const TUI = struct {
         if (idx >= cfg.models.items.len) return error.BadIndex;
         const m = &cfg.models.items[idx];
         const p = try aiprovider.buildFromModel(self.alloc, self.io, m);
-        if (self.owned_provider) |old| {
-            old.deinit();
-        }
-        self.owned_provider = p;
-        self.session.provider = p;
-        self.session.model = m;
         // Settings "Default thinking level per model" overrides the
         // models.json default (pi modelThinkingLevels).
-        self.session.thinking_level = m.thinking_level_override orelse m.thinking_level;
+        const tl = m.thinking_level_override orelse m.thinking_level;
+        // swapModel is safe mid-turn (stages the swap, installs at the round
+        // boundary) and the session owns the provider from here on.
+        _ = self.session.swapModel(m, p, tl, m.provider, m.id) catch |e| {
+            p.deinit();
+            return e;
+        };
         self.model_name = m.name;
         // Persist the switch so `-c`/resume restores this model (pi
         // recordModelChange): the restore path reads the last model_change
@@ -5217,9 +5215,6 @@ pub const TUI = struct {
             list.deinit(self.alloc);
         }
         self.ms_filtered.deinit(self.alloc);
-        if (self.owned_provider) |p| {
-            p.deinit();
-        }
         for (self.scrollback.items) |s| self.alloc.free(s);
         self.scrollback.deinit();
         for (self.scrollback_src.items) |*s| s.deinit(self.alloc);

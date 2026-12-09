@@ -296,6 +296,31 @@ pub const Session = struct {
     /// True while this session's turn (prompt round loop) is running; read
     /// cross-thread by RPC get_state for THIS session only.
     turn_running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Model/provider swap mutex. The agent thread reads (model, provider)
+    /// under this lock at the start of every round; another thread (RPC /
+    /// TUI) swaps the pair under it. The lock is NOT held across the LLM
+    /// call, so the RPC thread stays responsive.
+    ///
+    /// OWNERSHIP (single rule, no flags): the Session owns every provider it
+    /// has ever been given — the active one, the pending swap's and every
+    /// retired one — and releases each exactly once in deinit. Callers hand
+    /// the provider over at construction / swapModel and never free it.
+    model_mutex: std.Io.Mutex = .init,
+    /// Model swap staged while a turn is running: the in-flight round keeps
+    /// its captured pair; the swap installs at the next round boundary, so a
+    /// provider is never deinit'd under a live request. Owned by the swap;
+    /// strings are heap copies.
+    pending_model_swap: ?struct {
+        model: *const config.Config.Model,
+        provider: aiprovider.AnyProvider,
+        thinking: config.ThinkingLevel,
+        provider_name: []u8,
+        model_name: []u8,
+    } = null,
+    /// Providers swapped out while a round was still using them. A round
+    /// holds its captured pair only until it returns (before the next round
+    /// boundary can run), so this list is only ever released in deinit.
+    retired_providers: std.ArrayListUnmanaged(aiprovider.AnyProvider) = .empty,
     steering_queue: std.ArrayListUnmanaged([]u8) = .empty,
     /// pi steeringMode: "all" (default) delivers every queued steering
     /// message before the next LLM request; "one-at-a-time" delivers one
@@ -355,6 +380,108 @@ pub const Session = struct {
         self.followup_queue.deinit(self.alloc);
         if (self.cwd_owned) self.alloc.free(self.exec_ctx.cwd);
         if (self.last_error_message) |m| self.alloc.free(m);
+        // Every provider the session was given is released here, exactly once.
+        if (self.pending_model_swap) |swap| {
+            self.alloc.free(swap.provider_name);
+            self.alloc.free(swap.model_name);
+            swap.provider.deinit();
+        }
+        for (self.retired_providers.items) |p| p.deinit();
+        self.retired_providers.deinit(self.alloc);
+        self.provider.deinit();
+    }
+
+    /// Swap the session's (model, provider, thinking level) to a new pair.
+    /// Safe to call from another thread while a turn is running:
+    /// - Idle: applied immediately (the next round starts with the new pair).
+    /// - Mid-turn: the new pair is staged and the current round finishes
+    ///   with its captured one; the swap installs at the round boundary.
+    /// The session takes ownership of `provider`; the two name strings are
+    /// duped. On error nothing has changed and `provider` is still the
+    /// caller's. Returns ":immediate" / ":next_round" (RPCs echo it).
+    pub fn swapModel(
+        self: *Session,
+        model: *const config.Config.Model,
+        provider: aiprovider.AnyProvider,
+        thinking: config.ThinkingLevel,
+        provider_name: []const u8,
+        model_name: []const u8,
+    ) ![]const u8 {
+        // Allocate everything that can fail BEFORE touching session state.
+        const pname = try self.alloc.dupe(u8, provider_name);
+        errdefer self.alloc.free(pname);
+        const mname = try self.alloc.dupe(u8, model_name);
+        errdefer self.alloc.free(mname);
+        self.model_mutex.lock(self.io) catch {
+            self.alloc.free(pname);
+            self.alloc.free(mname);
+            return error.MutexUnavailable;
+        };
+        defer self.model_mutex.unlock(self.io);
+        if (self.turn_running.load(.acquire)) {
+            // A round is in flight on the active provider: stage the swap
+            // and mark the active pair as retired (released in deinit).
+            if (self.pending_model_swap) |old| {
+                self.alloc.free(old.provider_name);
+                self.alloc.free(old.model_name);
+                old.provider.deinit();
+            }
+            try self.retired_providers.append(self.alloc, self.provider);
+            self.pending_model_swap = .{
+                .model = model,
+                .provider = provider,
+                .thinking = thinking,
+                .provider_name = pname,
+                .model_name = mname,
+            };
+            return ":next_round";
+        }
+        // Idle: no round holds the old provider — retire it right here.
+        // Nothing below can fail, so there is no half-applied state.
+        self.retired_providers.append(self.alloc, self.provider) catch {
+            self.alloc.free(pname);
+            self.alloc.free(mname);
+            return error.OutOfMemory;
+        };
+        self.model = model;
+        self.provider = provider;
+        self.thinking_level = thinking;
+        self.alloc.free(pname);
+        self.alloc.free(mname);
+        return ":immediate";
+    }
+
+    /// Round-boundary hook: install a swap staged while the previous round
+    /// ran. Called from the agent thread only (the one that reads
+    /// `pending_model_swap` here). Returns true if a swap was applied.
+    pub fn applyPendingModelSwap(self: *Session) bool {
+        self.model_mutex.lock(self.io) catch return false;
+        defer self.model_mutex.unlock(self.io);
+        const swap = self.pending_model_swap orelse return false;
+        self.pending_model_swap = null;
+        self.model = swap.model;
+        self.provider = swap.provider;
+        self.thinking_level = swap.thinking;
+        self.alloc.free(swap.provider_name);
+        self.alloc.free(swap.model_name);
+        return true;
+    }
+
+    /// Snapshot of the active (model, thinking level) under the swap mutex —
+    /// safe to read from another thread mid-turn. Reports the STAGED model
+    /// when a mid-turn swap is pending: from the user's point of view the
+    /// switch already happened (it takes effect at the next round boundary),
+    /// so get_state / cycle_model must agree with the UI's <select>.
+    pub fn modelSnapshot(self: *Session) struct {
+        model: *const config.Config.Model,
+        thinking: config.ThinkingLevel,
+    } {
+        self.model_mutex.lock(self.io) catch {};
+        defer self.model_mutex.unlock(self.io);
+        if (self.pending_model_swap) |swap| {
+            return .{ .model = swap.model, .thinking = swap.thinking };
+        }
+        return .{ .model = self.model, .thinking = self.thinking_level };
     }
 
     /// pi restoreQueuedMessagesToEditor: take EVERY queued message
@@ -1235,6 +1362,28 @@ pub const Session = struct {
         // stops calling tools (or the user aborts). There is NO round limit:
         // a model that keeps making progress must never be cut off.
         while (true) {
+            // Round boundary: install any model swap staged by a mid-turn
+            // set_model (the previous round finished on its original model),
+            // then capture THIS round's (provider, model, thinking) under the
+            // swap mutex. Every LLM call below uses the captured pair, so a
+            // later swap never changes a round in flight.
+            _ = self.applyPendingModelSwap();
+            var round_provider: aiprovider.AnyProvider = blk: {
+                self.model_mutex.lock(self.io) catch break :blk self.provider;
+                defer self.model_mutex.unlock(self.io);
+                break :blk self.provider;
+            };
+            const round_model: *const config.Config.Model = blk: {
+                self.model_mutex.lock(self.io) catch break :blk self.model;
+                defer self.model_mutex.unlock(self.io);
+                break :blk self.model;
+            };
+            const round_thinking: config.ThinkingLevel = blk: {
+                self.model_mutex.lock(self.io) catch break :blk self.thinking_level;
+                defer self.model_mutex.unlock(self.io);
+                break :blk self.thinking_level;
+            };
+
             // Auto-compact before building the request if context is large.
             try self.maybeAutoCompact();
 
@@ -1267,32 +1416,32 @@ pub const Session = struct {
 
             // Fresh error text per round: a transport failure never fills the
             // provider buffer, so clear any stale detail from a prior round.
-            self.provider.setLastError(null);
+            round_provider.setLastError(null);
 
             // Call LLM (retries + abort-aware, see openai.zig). Non-vision
             // models get the image-free wire copy (history keeps the image).
             // Settings "Block images" (pi images.blockImages) strips image
             // blocks from every request even when the model has vision.
-            const wire: []ai.OpenAiProvider.ChatMessage = if (self.model.supports_images and !tools.image_policy.block_images) wire_msgs.items else self.withoutImages(wire_msgs.items, tools.image_policy.block_images);
+            const wire: []ai.OpenAiProvider.ChatMessage = if (round_model.supports_images and !tools.image_policy.block_images) wire_msgs.items else self.withoutImages(wire_msgs.items, tools.image_policy.block_images);
             aiprovider.streamDispatch(
-                self.provider,
-                self.model.id,
+                round_provider,
+                round_model.id,
                 wire,
                 tools_json,
-                self.model.supports_images,
-                self.thinking_level,
+                round_model.supports_images,
+                round_thinking,
                 .{
-                    .format = self.model.thinking_format,
-                    .map = &self.model.thinking_level_map,
-                    .reasoning = self.model.reasoning,
-                    .supports_effort = self.model.supports_reasoning_effort,
+                    .format = round_model.thinking_format,
+                    .map = &round_model.thinking_level_map,
+                    .reasoning = round_model.reasoning,
+                    .supports_effort = round_model.supports_reasoning_effort,
                 },
-                self.model.max_tokens,
+                round_model.max_tokens,
                 self,
             ) catch |e| {
                 if (e == error.Aborted) {
                     self.finalizeAbortedRound(&text_buf, &thinking_buf, &tool_calls);
-                } else if (!overflow_recovered and compact.isOverflowError(self.provider.lastErrorText())) {
+                } else if (!overflow_recovered and compact.isOverflowError(round_provider.lastErrorText())) {
                     // Context overflow recovery (pi _checkCompaction →
                     // _runAutoCompaction("overflow", willRetry=true)): the
                     // failed request produced no assistant message (pi omits
@@ -1305,7 +1454,7 @@ pub const Session = struct {
                     _ = self.runCompactionReasoned(null, "overflow") catch {};
                     continue; // rebuild wire messages against the compacted context
                 } else if (isRetryableTransportError(e) and self.retry_attempt < self.retry_max and
-                    !sse.isQuotaExhausted(self.provider.lastErrorText())) {
+                    !sse.isQuotaExhausted(round_provider.lastErrorText())) {
                     // pi retryAssistantCall: a transient transport failure
                     // (connect refused, stream drop, 5xx) retries at the AGENT
                     // layer too — the provider already retried 3× with short
@@ -1321,7 +1470,7 @@ pub const Session = struct {
                     // reason (HTTP status + server body, or the transport
                     // error name) — show it so a retry is never a mystery.
                     var detail_buf: [512]u8 = undefined;
-                    const detail = sse.formatDetail(self.provider.lastErrorText(), &detail_buf, 300);
+                    const detail = sse.formatDetail(round_provider.lastErrorText(), &detail_buf, 300);
                     const en = @errorName(e);
                     var what_buf: [400]u8 = undefined;
                     const what_full = if (detail.len > 0)
@@ -1360,8 +1509,8 @@ pub const Session = struct {
                     var tb: [128]u8 = undefined;
                     const tmsg = std.fmt.bufPrint(&tb, "transport error: {s}", .{@errorName(e)}) catch "transport error";
                     if (verbose) std.debug.print("[verbose] transport error: {s}\n", .{tmsg});
-                    self.provider.setLastErrorIfEmpty(tmsg);
-                    const le = self.provider.lastErrorText();
+                    round_provider.setLastErrorIfEmpty(tmsg);
+                    const le = round_provider.lastErrorText();
                     if (le.len > 0) {
                         if (self.last_error_message) |old| self.alloc.free(old);
                         self.last_error_message = self.alloc.dupe(u8, le) catch null;
@@ -1379,8 +1528,8 @@ pub const Session = struct {
             defer assistant_msg.deinit();
             assistant_msg.role = .assistant;
             assistant_msg.timestamp_ms = ss.nowMs(self.io);
-            assistant_msg.provider = self.alloc.dupe(u8, self.model.provider) catch null;
-            assistant_msg.model_id = self.alloc.dupe(u8, self.model.id) catch null;
+            assistant_msg.provider = self.alloc.dupe(u8, round_model.provider) catch null;
+            assistant_msg.model_id = self.alloc.dupe(u8, round_model.id) catch null;
             if (self.stream_usage) |u| {
                 assistant_msg.usage = u;
                 self.totals.add(u);

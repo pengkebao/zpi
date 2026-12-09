@@ -34,7 +34,6 @@ const Fixture = struct {
     lock_b: []u8,
     foreign: sl.Lock,
     model: config.Config.Model,
-    provider: aiprovider.AnyProvider,
     registry: tools.Registry,
     session: agent.Session,
     cfg: config.Config,
@@ -47,8 +46,7 @@ const Fixture = struct {
     fn deinit(self: *Fixture) void {
         self.rpc.deinit();
         if (self.session.store) |st| st.deinit();
-        self.session.deinit();
-        self.provider.deinit();
+        self.session.deinit(); // releases the provider it owns
         self.registry.deinit();
         self.cfg.models.deinit();
         self.foreign.deinit();
@@ -103,10 +101,10 @@ fn initFixture(alloc: std.mem.Allocator) !*Fixture {
         .api_key = try alloc.dupe(u8, ""),
         .api = try alloc.dupe(u8, "openai-completions"),
     };
-    f.provider = try aiprovider.buildFromModel(alloc, io, &f.model);
+    const provider = try aiprovider.buildFromModel(alloc, io, &f.model);
     f.registry = tools.Registry.init(alloc);
     try tools.registerAll(&f.registry);
-    f.session = try agent.Session.init(alloc, io, &f.model, &f.registry, f.provider, "test");
+    f.session = try agent.Session.init(alloc, io, &f.model, &f.registry, provider, "test");
     f.cfg = config.Config{ .base_dir = @constCast(root), .models = .init(alloc) };
     f.rpc = rpcmod.Rpc.init(alloc, io, &f.session, &f.cfg, f.sess_dir, root, std.Io.File.stdout());
     f.rpc.lock_pid = myPid();
@@ -390,7 +388,6 @@ test "per-session abort: the session flag stops only its own turn" {
     try tools.registerAll(&registry);
     defer registry.deinit();
     var session = try agent.Session.init(alloc, io, &model, &registry, provider, "test");
-    defer provider.deinit();
     defer session.deinit();
     // No flag installed: fallback semantics (global flag drives isAborted).
     agent.clearAbort();

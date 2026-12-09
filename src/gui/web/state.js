@@ -198,7 +198,12 @@ export function reduce(state, ev) {
       // its transcript state lives backend-side until the tab is shown).
       return;
     }
-    return reduce(state, inner);
+    // Recurse with the tag PRESERVED: handlers that map events onto a tab
+    // (get_state writes the requesting tab's sessionId) used to see tag
+    // undefined and fall back to tab 0 — a tagged get_state from tab N
+    // cross-wired the boot engine's mapping (spinner jumped onto the
+    // session just opened in tab N, the real running session went dark).
+    return reduce(state, { ...inner, tag: evTag });
   }
   switch (ev.type) {
 
@@ -513,6 +518,13 @@ export function reduce(state, ev) {
 
 function applyResponse(state, ev) {
   const { command, success, data } = ev;
+  // Tagged responses: the tag is the tab that ISSUED the request (rpc()
+  // stamps activeTag; the SSE wrapper carries it through). Untagged = the
+  // boot engine (tag 0). Only the ACTIVE tab's responses may rewrite the
+  // view-wide fields (model/theme/usage/session/streaming): a late
+  // response from a hidden tab used to clobber the current view.
+  const rtag = ev.tag != null ? ev.tag : 0;
+  const isView = rtag === state.activeTag;
   if (!success) {
     if (ev.error === 'locked' || /locked/.test(ev.error || '')) {
       // The holder JSON is `data` itself ({frontend,pid}); accept a nested
@@ -527,28 +539,33 @@ function applyResponse(state, ev) {
   }
   switch (command) {
     case 'get_state':
-      state.model = data.model || '';
-      state.thinking = data.thinkingLevel || 'off';
-      state.approvalEnabled = !!data.approvalEnabled;
-      state.zeroModel = !data.model;
-      state.theme = data.theme || null; // null → keep built-in CSS defaults
-      // Page (re)loaded while a turn is mid-flight: the SSE deltas for that
-      // turn will arrive on the fresh stream, so enter streaming state now —
-      // otherwise the composer stays enabled and 工作中 never shows.
-      if (data.isStreaming && !state.streaming) { state.streaming = true; state.workStartedAt = Date.now(); }
-      // Usage stats for the footer (pi footer statsLine).
-      if (data.usage) state.usage = data.usage;
-      if (data.queued) state.queued = data.queued;
-      else if (data.pendingMessageCount === 0) state.queued = [];
+      if (isView) {
+        state.model = data.model || '';
+        state.thinking = data.thinkingLevel || 'off';
+        state.approvalEnabled = !!data.approvalEnabled;
+        state.zeroModel = !data.model;
+        state.theme = data.theme || null; // null → keep built-in CSS defaults
+        // Page (re)loaded while a turn is mid-flight: the SSE deltas for that
+        // turn will arrive on the fresh stream, so enter streaming state now —
+        // otherwise the composer stays enabled and 工作中 never shows.
+        if (data.isStreaming && !state.streaming) { state.streaming = true; state.workStartedAt = Date.now(); }
+        // Usage stats for the footer (pi footer statsLine).
+        if (data.usage) state.usage = data.usage;
+      }
+      if (isView) {
+        if (data.queued) state.queued = data.queued;
+        else if (data.pendingMessageCount === 0) state.queued = [];
+      }
       if (data.sessionId) {
-        state.session = { id: data.sessionId, path: data.sessionFile || null, name: data.sessionName || null, cwd: data.cwd || null };
-        // get_state responses are TAGGED per tab (rpc() stamps activeTag):
-        // update the REQUESTING tab's sessionId, not tab 0's — a get_state
-        // from tab N cross-wired the boot engine's mapping and moved the
-        // spinner onto the wrong session row.
-        const t = state.tabs.find((x) => x.tag === (ev.tag != null ? ev.tag : 0));
-        if (t) { if (t.sessionId !== data.sessionId)  t.sessionId = data.sessionId; }
-        else if (state.tabs[0] && (ev.tag == null || ev.tag === 0)) {  state.tabs[0].sessionId = data.sessionId; }
+        if (isView) state.session = { id: data.sessionId, path: data.sessionFile || null, name: data.sessionName || null, cwd: data.cwd || null };
+        // The tab that asked keeps ITS sessionId — never tab 0's: a
+        // get_state from tab N used to cross-wire the boot engine's mapping
+        // (spinner jumped onto the session just opened in tab N, the real
+        // running session went dark, and clicking back opened a FRESH idle
+        // engine instead of switching to the live one).
+        const t = state.tabs.find((x) => x.tag === rtag);
+        if (t) { if (t.sessionId !== data.sessionId) t.sessionId = data.sessionId; }
+        else if (rtag === 0 && state.tabs[0]) state.tabs[0].sessionId = data.sessionId;
       }
       // Lock state (spec §5.3): the server is authoritative on who writes.
       if (data.lock === 'locked') state.lock = { holder: data.lockHolder || null, state: 'locked' };

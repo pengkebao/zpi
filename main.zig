@@ -1625,8 +1625,9 @@ pub fn main(init: std.process.Init) !void {
     };
 
     // Init provider (wire protocol selected by the model's api field)
-    var provider = try aiprovider.buildFromModel(alloc, io, &model);
-    defer provider.deinit();
+    // The session owns the provider from Session.init on (it releases it,
+    // plus any provider a later model swap replaces, in Session.deinit).
+    const provider = try aiprovider.buildFromModel(alloc, io, &model);
 
     // Init tools
     var registry = tools.Registry.init(alloc);
@@ -2162,11 +2163,14 @@ pub fn main(init: std.process.Init) !void {
                             // restored model id to the default provider's
                             // gateway ("model not found").
                             if (!std.mem.eql(u8, m.id, model.id) or
-                                !std.mem.eql(u8, m.provider, model.provider)) {
+                                !std.mem.eql(u8, m.provider, model.provider))
+                            {
+                                const p2 = try aiprovider.buildFromModel(alloc, io, m);
+                                _ = session.swapModel(m, p2, model.thinking_level, m.provider, m.id) catch |e| {
+                                    p2.deinit();
+                                    return e;
+                                };
                                 model = m.*;
-                                provider.deinit();
-                                provider = try aiprovider.buildFromModel(alloc, io, m);
-                                session.provider = provider;
                             }
                         }
                     }

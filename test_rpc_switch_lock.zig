@@ -90,7 +90,6 @@ test "switch_session into a locked session twice does not double-free the holder
     try tools.registerAll(&registry);
     defer registry.deinit();
     var session = try agent.Session.init(alloc, io, &model, &registry, provider, "test");
-    defer provider.deinit();
     // Order mirrors main.zig: the store outlives nothing — release it
     // BEFORE the session (Session.deinit itself doesn't own the store).
     defer if (session.store) |st| st.deinit();
@@ -168,7 +167,6 @@ test "switch_session applies the model recorded in the session file" {
     try tools.registerAll(&registry);
     defer registry.deinit();
     var session = try agent.Session.init(alloc, io, &model_a, &registry, provider, "test");
-    defer provider.deinit();
     defer if (session.store) |st| st.deinit();
     defer session.deinit();
     var cfg = config.Config{ .base_dir = @constCast(root), .models = .init(alloc) };

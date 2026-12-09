@@ -232,7 +232,9 @@ test "pending rows wrap long text and budget counts the same wraps" {
     };
     var registry2 = tools.Registry.init(alloc);
     try tools.registerAll(&registry2);
-    var session2 = try agent.Session.init(alloc, io, &model2, &registry2, provider, "test");
+    // Session owns its provider (frees it in deinit) — never share one.
+    const provider2 = try aiprovider.buildFromModel(alloc, io, &model2);
+    var session2 = try agent.Session.init(alloc, io, &model2, &registry2, provider2, "test");
     defer session2.deinit();
     var t2 = tui.TUI.init(io, alloc, &session2, "test-model", "/tmp/sessions", "/tmp", null, null, .empty, null, null);
     defer t2.deinit();

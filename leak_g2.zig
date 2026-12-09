@@ -99,7 +99,6 @@ test "TUI batch2 leak" {
     t.deinit();
     session.deinit();
     registry.deinit();
-    provider.deinit();
     alloc.free(model.provider);
     alloc.free(model.id);
     alloc.free(model.name);

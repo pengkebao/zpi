@@ -73,9 +73,6 @@ pub const Rpc = struct {
     /// written directly — the stdio RPC contract, byte for byte. The GUI
     /// sets a sink that broadcasts to its SSE hub instead.
     out_sink: ?agent.JsonSink = null,
-    /// Owned by the Rpc until the session outlives it (the TUI-free path):
-    /// set_model builds a fresh provider the way TUI.switchModel does.
-    owned_provider: ?aiprovider.AnyProvider = null,
 
     /// Session lock (spec §5.3): one writer per session. The GUI owns one
     /// per connected process; `prompt` re-checks it before every write.
@@ -158,8 +155,6 @@ pub const Rpc = struct {
 
     pub fn deinit(self: *Rpc) void {
         self.releaseLock();
-        if (self.owned_provider) |p| p.deinit();
-        self.owned_provider = null;
         // Jobs still queued at shutdown (the GUI can be stopped with POSTs
         // in flight) own their strings; free them and the queue itself.
         for (self.jobs.items) |*job| self.freeJob(job);
@@ -1017,6 +1012,16 @@ pub const Rpc = struct {
             self.freeJob(&job);
             return;
         }
+        // set_model / cycle_model bypass too: a job-queued swap would only
+        // apply AFTER the running prompt finished — exactly when the user
+        // asked for it to apply on the NEXT round. Session.swapModel takes
+        // model_mutex and never touches the context, so it is safe inline
+        // (the TUI swaps from its keyboard thread the same way).
+        if (std.mem.eql(u8, type_raw, "set_model") or std.mem.eql(u8, type_raw, "cycle_model")) {
+            self.cmdSetModelBypass(&job, cmdEnum(job.type));
+            self.freeJob(&job);
+            return;
+        }
         if (isReadOnlyCommand(type_raw)) {
             self.read_mutex.lock(self.io) catch {
                 self.fail(job.id, type_raw, "lock unavailable") catch {};
@@ -1459,12 +1464,15 @@ pub const Rpc = struct {
 
     fn cmdGetState(self: *Rpc, job: *const Job) !void {
         const s = self.session;
+        // Snapshot under the swap mutex: a mid-turn set_model may be
+        // installing a new model while we read.
+        const snap = s.modelSnapshot();
         var o = std.array_list.Managed(u8).init(self.alloc);
         defer o.deinit();
         try o.appendSlice("{\"model\":");
-        try escape(&o, s.model.id);
+        try escape(&o, snap.model.id);
         try o.appendSlice(",\"thinkingLevel\":\"");
-        try o.appendSlice(s.thinking_level.name());
+        try o.appendSlice(snap.thinking.name());
         try o.appendSlice(if (s.turn_running.load(.acquire)) "\",\"isStreaming\":true,\"isCompacting\":false,\"steeringMode\":\"" else "\",\"isStreaming\":false,\"isCompacting\":false,\"steeringMode\":\"");
         try o.appendSlice(if (s.steering_mode_all) "all" else "one-at-a-time");
         try o.appendSlice("\",\"followUpMode\":\"");
@@ -1607,17 +1615,7 @@ pub const Rpc = struct {
             self.fail(job.id, "set_model", mm) catch {};
             return;
         };
-        const p = aiprovider.buildFromModel(self.alloc, self.io, m) catch {
-            self.fail(job.id, "set_model", "failed to build provider") catch {};
-            return;
-        };
-        if (self.owned_provider) |old| old.deinit();
-        self.owned_provider = p;
-        self.session.provider = p;
-        self.session.model = m;
-        self.session.thinking_level = m.thinking_level;
-        if (self.session.store) |st| st.recordModelChange(m.provider, m.id);
-        self.ok(job.id, "set_model") catch {};
+        self.applyModelSwap(job.id, "set_model", m, m.provider, m.id);
     }
 
     fn cmdCycleModel(self: *Rpc, job: *const Job) !void {
@@ -1627,24 +1625,43 @@ pub const Rpc = struct {
             return;
         }
         var idx: usize = 0;
+        const snap = self.session.modelSnapshot();
         for (models, 0..) |m, i| {
-            if (std.mem.eql(u8, m.id, self.session.model.id) and std.mem.eql(u8, m.provider, self.session.model.provider)) {
+            if (std.mem.eql(u8, m.id, snap.model.id) and std.mem.eql(u8, m.provider, snap.model.provider)) {
                 idx = i;
                 break;
             }
         }
         const m = models[(idx + 1) % models.len];
-        const p = aiprovider.buildFromModel(self.alloc, self.io, &m) catch {
-            self.fail(job.id, "cycle_model", "failed to build provider") catch {};
+        self.applyModelSwap(job.id, "cycle_model", &m, m.provider, m.id);
+    }
+
+    /// Bypass-path entry (HTTP thread, mid-turn safe): same swap, no job
+    /// queue. See the set_model/cycle_model bypass in handleLine.
+    fn cmdSetModelBypass(self: *Rpc, job: *const Job, cmd: @TypeOf(cmdEnum(""))) void {
+        switch (cmd) {
+            .set_model => self.cmdSetModel(job) catch {},
+            .cycle_model => self.cmdCycleModel(job) catch {},
+            else => self.fail(job.id, "set_model", "unsupported command") catch {},
+        }
+    }
+
+    /// Shared model-swap core (idle + mid-turn). Session.swapModel stages
+    /// the swap when a turn is running (the next round picks up the new
+    /// model) and applies it immediately otherwise; the session owns the
+    /// provider from here on.
+    fn applyModelSwap(self: *Rpc, id: ?[]const u8, op: []const u8, m: *const config.Config.Model, prov: []const u8, mid: []const u8) void {
+        const p = aiprovider.buildFromModel(self.alloc, self.io, m) catch {
+            self.fail(id, op, "failed to build provider") catch {};
             return;
         };
-        if (self.owned_provider) |old| old.deinit();
-        self.owned_provider = p;
-        self.session.provider = p;
-        self.session.model = &m;
-        self.session.thinking_level = m.thinking_level;
-        if (self.session.store) |st| st.recordModelChange(m.provider, m.id);
-        self.ok(job.id, "cycle_model") catch {};
+        _ = self.session.swapModel(m, p, m.thinking_level, prov, mid) catch {
+            p.deinit();
+            self.fail(id, op, "model swap failed") catch {};
+            return;
+        };
+        if (self.session.store) |st| st.recordModelChange(prov, mid);
+        self.ok(id, op) catch {};
     }
 
     fn cmdAvailableModels(self: *Rpc, job: *const Job) !void {
@@ -1904,22 +1921,24 @@ pub const Rpc = struct {
     /// switch, so the next prompt went to the wrong model and the <select>
     /// lied. Only an entry that names a model still present in models.json
     /// is applied; anything else leaves the current model alone.
-    fn applyRecordedModel(self: *Rpc, st: *ss.Store) void {
+    fn applyRecordedModel(self: *Rpc, st: *ss.Store) !void {
         if (st.latestModelChange(self.alloc)) |mc| {
             defer {
                 self.alloc.free(mc.provider);
                 self.alloc.free(mc.model_id);
             }
             if (self.findModel(mc.provider, mc.model_id)) |m| {
-                if (!std.mem.eql(u8, m.id, self.session.model.id) or
-                    !std.mem.eql(u8, m.provider, self.session.model.provider))
+                const cur = self.session.modelSnapshot().model;
+                if (!std.mem.eql(u8, m.id, cur.id) or
+                    !std.mem.eql(u8, m.provider, cur.provider))
                 {
                     if (aiprovider.buildFromModel(self.alloc, self.io, m)) |p| {
-                        if (self.owned_provider) |old| old.deinit();
-                        self.owned_provider = p;
-                        self.session.provider = p;
-                        self.session.model = m;
-                        self.session.thinking_level = m.thinking_level;
+                        // swapModel installs the pair AND the thinking
+                        // level (session-owned provider).
+                        _ = self.session.swapModel(m, p, m.thinking_level, m.provider, m.id) catch |e| {
+                            p.deinit();
+                            return e;
+                        };
                     } else |_| {}
                 }
             }
@@ -1987,7 +2006,7 @@ pub const Rpc = struct {
             return;
         };
         if (old) |o| o.deinit();
-        self.applyRecordedModel(new_st);
+        self.applyRecordedModel(new_st) catch {};
         self.emitHeader(new_st);
         if (locked_holder) |h| {
             // rememberHolder takes ownership of h's strings (they live in
@@ -2052,7 +2071,7 @@ pub const Rpc = struct {
             return;
         };
         if (old) |o| o.deinit();
-        self.applyRecordedModel(cloned);
+        self.applyRecordedModel(cloned) catch {};
         self.emitHeader(cloned);
         self.ok(job.id, "clone") catch {};
     }

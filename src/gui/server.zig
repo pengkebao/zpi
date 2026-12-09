@@ -712,18 +712,6 @@ pub const GuiServer = struct {
     /// frontend rebuilds its sidebar spinners from this after a page reload
     /// (SSE agent_start events are gone by then) and after each turn ends.
     fn handleGetRunning(self: *GuiServer, id: []const u8) !void {
-        if (self.rpc) |r| {
-            if (r.session.store) |st| {
-                std.debug.print("[get_running] tag0 store={s} running={}\n", .{ st.id, r.session.turn_running.load(.acquire) });
-            }
-        }
-        self.tags_mutex.lock(self.io) catch {};
-        for (self.tags.items) |slot| {
-            if (slot.rpc.session.store) |st| {
-                std.debug.print("[get_running] tag{d} store={s} running={}\n", .{ slot.tag, st.id, slot.rpc.session.turn_running.load(.acquire) });
-            }
-        }
-        self.tags_mutex.unlock(self.io);
         var out = std.array_list.Managed(u8).init(self.alloc);
         defer out.deinit();
         out.appendSlice("{\"type\":\"response\",\"id\":") catch return error.OutOfMemory;

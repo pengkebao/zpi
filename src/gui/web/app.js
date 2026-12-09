@@ -128,7 +128,12 @@ function connect() {
     // their pending promise resolved (open_tab / get_messages issued from a
     // now-inactive tab), so resolve BEFORE the active-tag filter in reduce.
     const inner = ev.event || ev;
-    if (inner.type === 'response') resolvePending(inner);
+    // Responses for OTHER tabs still need their pending promise resolved
+    // (open_tab / get_messages issued from a now-inactive tab). Carry the
+    // tag through so the resolve-side reduce maps the response onto the
+    // REQUESTING tab — stripping it made a tagged get_state from tab N fall
+    // back to tab 0 and cross-wire the boot engine's session mapping.
+    if (inner.type === 'response') resolvePending(ev.tag != null ? { ...inner, tag: ev.tag } : inner);
     reduce(state, ev);
     syncWorkTimer();
     onEvent(ev.event || inner); // US-005: notifications on turn-end / approval
