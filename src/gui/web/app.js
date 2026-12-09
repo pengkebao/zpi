@@ -133,6 +133,12 @@ function connect() {
     syncWorkTimer();
     onEvent(ev.event || inner); // US-005: notifications on turn-end / approval
     if (state.needsResync) { state.needsResync = false; resync(); }
+    if (inner.type === 'agent_start' || inner.type === 'agent_settled' || inner.type === 'turn_start' || inner.type === 'turn_end') syncRunning();
+    // A brand-new session's file exists from its first prompt (store.create);
+    // refresh the lists at turn START too so the running row (with its
+    // spinner) is actually IN the sidebar — waiting for agent_settled left
+    // a fresh running session invisible for the whole first turn.
+    if (inner.type === 'agent_start') refreshLists();
     paint();
     // The first prompt of a fresh session is when its file is created (empty
     // sessions never touch the disk), so this is the moment the sidebar can
@@ -155,6 +161,7 @@ async function resync() {
     appendSystem(state, state.pendingNotice);
     state.pendingNotice = null;
   }
+  syncRunning();
   paint();
 }
 
@@ -322,6 +329,10 @@ async function refreshAll() {
   // Slash commands incl. the discovered `/skill:<name>` entries (the "/"
   // palette). Failure is harmless: the palette just stays empty.
   if (cmds.success) reduce(state, cmds);
+  // Which engines are mid-turn RIGHT NOW (page reload loses the SSE
+  // agent_start bookkeeping): restore the sidebar spinners from the
+  // server's live table.
+  syncRunning();
   // All sessions across projects (for restore/lookup); the sidebar itself
   // renders the project tree from state.projects.
   const allSessions = state.projects.length
@@ -488,7 +499,14 @@ async function selectSession(x, quiet) {
 async function newSession(cwd) {
   // cwd (a project path) starts the new session in THAT project; omitted it
   // starts in the process cwd (the default top-bar button).
-  await settleIfStreaming();
+  // Mid-turn: DON'T abort the running task — open the fresh session in a
+  // hidden tab (its own engine) and switch there. The old turn keeps
+  // running, its sidebar spinner stays live (user request: a new chat must
+  // never kill a running task).
+  if (state.streaming || state.compacting) {
+    await openTab({ ...(cwd ? { cwd } : {}), new_session: true });
+    return;
+  }
   const r1 = await rpc('new_session', cwd ? { cwd } : {});
   if (r1.success) localStorage.removeItem('zpi.session');
   // get_state refreshes state.session (id/path) so the header cwd + sidebar
@@ -531,6 +549,16 @@ let appliedThemeName = undefined; // last theme actually applied to the DOM
 // advances (paint() is otherwise event-driven; SSE can be quiet during a
 // long tool call). Stops itself when streaming ends.
 let workTimer = null;
+// Server-side truth about which engines are mid-turn (get_running): rebuilds
+// the sidebar spinners after a page reload — the SSE agent_start events that
+// normally feed tabBusy are gone by the time the fresh page connects — and
+// after every turn starts/ends so hidden tabs stay accurate.
+async function syncRunning() {
+  const r = await rpc('get_running');
+  if (r.success && r.data) reduce(state, { type: 'running_tabs', tabs: r.data.tabs });
+  paint();
+}
+
 // pi's braille working spinner (src/ui/spinner.zig BRAILLE_FRAMES): drives
 // every .sess-run in the sidebar AND the header working-indicator glyph.
 const BRAILLE_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];

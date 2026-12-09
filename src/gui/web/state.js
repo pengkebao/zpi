@@ -188,6 +188,29 @@ export function reduce(state, ev) {
   }
   switch (ev.type) {
 
+    case 'running_tabs': {
+      // Server-side truth (get_running): every engine's {tag,sessionId,
+      // streaming}. Called after boot/resync and on turn start/end so the
+      // sidebar spinners survive a page reload (SSE agent_start events are
+      // gone by then) and stay accurate across hidden tabs.
+      const list = ev.tabs || [];
+      for (const r of list) {
+        let tab = state.tabs.find((t) => t.tag === r.tag);
+        if (!tab) {
+          if (!r.sessionId) continue; // idle anonymous engine: skip
+          tab = { tag: r.tag, name: (r.sessionId || '').slice(0, 8), sessionId: r.sessionId };
+          state.tabs.push(tab);
+        }
+        tab.sessionId = r.sessionId || tab.sessionId;
+        state.tabBusy[r.tag] = !!r.streaming;
+      }
+      // Drop busy flags for tags the server no longer knows (closed tabs).
+      for (const k of Object.keys(state.tabBusy)) {
+        if (!list.some((r) => String(r.tag) === String(k))) delete state.tabBusy[k];
+      }
+      return;
+    }
+
     case 'tab_opened': {
       // Server-confirmed new tab: {tag, name, session?}
       state.tabs.push({ tag: ev.tag, name: ev.name || ('会话 ' + ev.tag), sessionId: ev.session?.id || null });

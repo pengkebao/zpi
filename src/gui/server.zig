@@ -657,6 +657,14 @@ pub const GuiServer = struct {
         const id = self.alloc.dupe(u8, id_v.string) catch return null;
 
         // Multi-session tabs.
+        if (std.mem.eql(u8, t.string, "get_running")) {
+            self.handleGetRunning(id) catch {
+                const out = std.fmt.allocPrint(self.alloc, "{{\"type\":\"response\",\"id\":\"{s}\",\"command\":\"get_running\",\"success\":false}}", .{id}) catch return id;
+                defer self.alloc.free(out);
+                self.hub.publish(self.io, out);
+            };
+            return id;
+        }
         if (std.mem.eql(u8, t.string, "open_tab")) {
             self.handleOpenTab(parsed.value, id) catch |e| {
                 const out = std.fmt.allocPrint(self.alloc, "{{\"type\":\"response\",\"id\":\"{s}\",\"command\":\"open_tab\",\"success\":false,\"error\":\"{s}\"}}", .{ id, @errorName(e) }) catch return id;
@@ -698,6 +706,53 @@ pub const GuiServer = struct {
         defer self.alloc.free(out);
         self.hub.publish(self.io, out);
         return id;
+    }
+
+    /// Every engine's live-turn state: [{tag, sessionId, streaming}]. The
+    /// frontend rebuilds its sidebar spinners from this after a page reload
+    /// (SSE agent_start events are gone by then) and after each turn ends.
+    fn handleGetRunning(self: *GuiServer, id: []const u8) !void {
+        var out = std.array_list.Managed(u8).init(self.alloc);
+        defer out.deinit();
+        out.appendSlice("{\"type\":\"response\",\"id\":") catch return error.OutOfMemory;
+        const id_esc = jsonEscapePtr(self.alloc, id) catch return error.OutOfMemory;
+        defer self.alloc.free(id_esc);
+        out.appendSlice(id_esc) catch return error.OutOfMemory;
+        out.appendSlice(",\"command\":\"get_running\",\"success\":true,\"data\":{\"tabs\":[") catch return error.OutOfMemory;
+        var first = true;
+        // Boot engine = tag 0.
+        if (self.rpc) |r| {
+            if (r.session.store) |st| {
+                const sid = jsonEscapePtr(self.alloc, st.id) catch "";
+                defer if (sid.len > 0) self.alloc.free(sid);
+                out.appendSlice("{\"tag\":0,\"sessionId\":") catch return error.OutOfMemory;
+                out.appendSlice(sid) catch return error.OutOfMemory;
+                out.appendSlice(",\"streaming\":") catch return error.OutOfMemory;
+                out.appendSlice(if (r.session.turn_running.load(.acquire)) "true" else "false") catch return error.OutOfMemory;
+                out.appendSlice("}") catch return error.OutOfMemory;
+                first = false;
+            }
+        }
+        self.tags_mutex.lock(self.io) catch {};
+        defer self.tags_mutex.unlock(self.io);
+        for (self.tags.items) |slot| {
+            const st = slot.rpc.session.store orelse continue;
+            const sid = jsonEscapePtr(self.alloc, st.id) catch "";
+            defer if (sid.len > 0) self.alloc.free(sid);
+            if (!first) out.appendSlice(",") catch return error.OutOfMemory;
+            first = false;
+            out.appendSlice("{\"tag\":") catch return error.OutOfMemory;
+            var nbuf: [16]u8 = undefined;
+            const tn = std.fmt.bufPrint(&nbuf, "{d}", .{slot.tag}) catch "0";
+            out.appendSlice(tn) catch return error.OutOfMemory;
+            out.appendSlice(",\"sessionId\":") catch return error.OutOfMemory;
+            out.appendSlice(sid) catch return error.OutOfMemory;
+            out.appendSlice(",\"streaming\":") catch return error.OutOfMemory;
+            out.appendSlice(if (slot.rpc.session.turn_running.load(.acquire)) "true" else "false") catch return error.OutOfMemory;
+            out.appendSlice("}") catch return error.OutOfMemory;
+        }
+        out.appendSlice("]}}") catch return error.OutOfMemory;
+        self.hub.publish(self.io, out.items);
     }
 
     /// Open a new multi-session tab: build a fresh Session/Rpc for the
@@ -754,7 +809,15 @@ pub const GuiServer = struct {
                 const job = rpcmod.Rpc.Job{ .type = "new_session", .cwd = try alloc.dupe(u8, cv.string) };
                 rpc.cmdNewSessionPub(&job) catch {};
                 opened = "new";
+            } else {
+                const job = rpcmod.Rpc.Job{ .type = "new_session", .cwd = try alloc.dupe(u8, factory.cwd_abs) };
+                rpc.cmdNewSessionPub(&job) catch {};
+                opened = "new";
             }
+        } else {
+            const job = rpcmod.Rpc.Job{ .type = "new_session", .cwd = try alloc.dupe(u8, factory.cwd_abs) };
+            rpc.cmdNewSessionPub(&job) catch {};
+            opened = "new";
         }
 
         const tag = blk: {

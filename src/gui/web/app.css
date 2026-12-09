@@ -140,7 +140,7 @@ button, select, textarea, input { font: inherit; color: inherit; }
 /* Running session: pi's braille spinner replaces the delete ×. Animated by
    the shared frame ticker (spinner.js frames), accent-colored, always
    visible (not hover-only) so a live session is obvious at a glance. */
-.sess-run { flex: 0 0 auto; width: 26px; color: var(--accent); font-family: var(--mono); font-size: 14px; line-height: 1; text-align: center; animation: zpi-run-pulse 1.6s ease-in-out infinite; }
+.sess-run { flex: 0 0 auto; width: 26px; display: flex; align-items: center; justify-content: center; align-self: stretch; color: var(--accent); font-family: var(--mono); font-size: 14px; animation: zpi-run-pulse 1.6s ease-in-out infinite; }
 @keyframes zpi-run-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
 @media (prefers-reduced-motion: reduce) { .sess-run { animation: none; } }
 .sess .t { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
