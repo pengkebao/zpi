@@ -84,7 +84,7 @@ pub fn assets_body(i: usize) []const u8 {
 /// Gate → hub adapter (matches `Gate.notify`'s signature): `ctx` is the
 /// `*GuiServer`; the line is broadcast to every SSE subscriber.
 pub fn notifyViaHub(ctx: ?*anyopaque, line: []const u8) void {
-    const self: *GuiServer = @alignCast(@ptrCast(ctx.?));
+    const self: *GuiServer = @ptrCast(@alignCast(ctx.?));
     self.hub.publish(self.io, line);
 }
 
@@ -98,11 +98,11 @@ pub const TagSink = struct {
     tag: u32,
 
     pub fn sink(self: *TagSink) agent.JsonSink {
-        return .{ .ctx = self, .write = write }; 
+        return .{ .ctx = self, .write = write };
     }
 
     fn write(ctx: ?*anyopaque, line: []const u8) void {
-        const self: *TagSink = @alignCast(@ptrCast(ctx.?));
+        const self: *TagSink = @ptrCast(@alignCast(ctx.?));
         var buf: [40]u8 = undefined;
         const prefix = std.fmt.bufPrint(&buf, "{{\"tag\":{d},\"event\":", .{self.tag}) catch return;
         var out = std.array_list.Managed(u8).init(self.server.alloc);
@@ -197,7 +197,7 @@ pub const GuiServer = struct {
         n += 1;
         // The loopback alias: 127.0.0.1 ↔ localhost (browsers may use either).
         if (std.mem.eql(u8, self.opts.host, "127.0.0.1")) {
-            self.hosts_buf[n] = std.fmt.allocPrint(alloc, "localhost:{d}", .{ self.bound_port }) catch "";
+            self.hosts_buf[n] = std.fmt.allocPrint(alloc, "localhost:{d}", .{self.bound_port}) catch "";
             n += 1;
         }
         // Anything the operator allowed (remote mode: the public name).
@@ -327,7 +327,7 @@ pub const GuiServer = struct {
     }
 
     fn hubSinkWrite(ctx: ?*anyopaque, line: []const u8) void {
-        const self: *GuiServer = @alignCast(@ptrCast(ctx.?));
+        const self: *GuiServer = @ptrCast(@alignCast(ctx.?));
         self.hub.publish(self.io, line);
     }
 
@@ -457,6 +457,16 @@ pub const GuiServer = struct {
                     .{ .name = "cache-control", .value = "no-store" },
                     .{ .name = "x-content-type-options", .value = "nosniff" },
                 };
+                // sw.js: stamp a per-boot VERSION (see swStamp). A constant
+                // worker bytes-identical across builds never re-installed,
+                // so pages kept cache-first serving the PREVIOUS binary's
+                // app/state/render.js until a manual hard-refresh.
+                if (std.mem.eql(u8, a.path, "/sw.js")) {
+                    const stamped = self.swStamp() catch a.body;
+                    defer if (stamped.ptr != a.body.ptr) self.alloc.free(stamped);
+                    try req.respond(stamped, .{ .extra_headers = hdrs });
+                    return true;
+                }
                 try req.respond(a.body, .{ .extra_headers = hdrs });
                 return true;
             }
@@ -464,6 +474,46 @@ pub const GuiServer = struct {
 
         try req.respond("{\"error\":\"not_found\"}", .{ .status = .not_found, .extra_headers = &common_headers });
         return true;
+    }
+
+    /// sw.js with a per-boot cache VERSION: replace the `zpi-x.y.z` literal
+    /// in `const VERSION = '…'` with `<version>-<boot_ms>` so every restart
+    /// (and therefore every new binary) yields different worker bytes and
+    /// the browser re-installs + re-caches the shell.
+    fn swStamp(self: *GuiServer) ![]u8 {
+        const body = blk: {
+            for (assets) |a| {
+                if (std.mem.eql(u8, a.path, "/sw.js")) break :blk a.body;
+            }
+            return error.NoSw;
+        };
+        const marker = std.mem.indexOf(u8, body, "const VERSION = '") orelse return error.NoMarker;
+        const vstart = marker + "const VERSION = '".len;
+        const end = std.mem.indexOfScalarPos(u8, body, vstart, '\'') orelse return error.NoMarker;
+        const ns = std.Io.Timestamp.now(self.io, .real).nanoseconds;
+        var ms: u64 = @intCast(@divTrunc(ns, std.time.ns_per_ms));
+        var nbuf: [24]u8 = undefined;
+        var nlen: usize = 0;
+        if (ms == 0) {
+            nbuf[nlen] = '0';
+            nlen += 1;
+        }
+        while (ms > 0) {
+            nbuf[nlen] = '0' + @as(u8, @intCast(ms % 10));
+            nlen += 1;
+            ms /= 10;
+        }
+        var out = std.array_list.Managed(u8).init(self.alloc);
+        errdefer out.deinit();
+        try out.appendSlice(body[0..vstart]);
+        try out.appendSlice(body[vstart..end]);
+        try out.append('-');
+        while (nlen > 0) {
+            nlen -= 1;
+            try out.append(nbuf[nlen]);
+        }
+        try out.appendSlice(body[end..]);
+        return out.toOwnedSlice();
     }
 
     /// Pull the headers auth looks at off the parsed head.
@@ -686,7 +736,10 @@ pub const GuiServer = struct {
         rpc.configureSkills(factory.home_dir, factory.project_trusted);
 
         // Target: either a fresh session or an existing file.
-        const o = switch (obj) { .object => |x| x, else => return error.BadRequest };
+        const o = switch (obj) {
+            .object => |x| x,
+            else => return error.BadRequest,
+        };
         const cwd_v = o.get("cwd");
         const path_v = o.get("path");
         var opened: []const u8 = "new";
@@ -761,7 +814,7 @@ pub const GuiServer = struct {
         slot.rpc.deinit();
         alloc.destroy(slot.rpc);
         return true;
- }
+    }
 
     /// Job-loop thread body for tabs (mirrors main.zig's rpcThread).
     fn rpcThreadPub(rpc: *rpcmod.Rpc) void {
@@ -878,4 +931,3 @@ pub fn probeHealth(io: std.Io, base_url: []const u8) bool {
     }) catch return false;
     return res.status == .ok;
 }
-

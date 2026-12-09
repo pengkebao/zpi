@@ -179,7 +179,7 @@ export function reduce(state, ev) {
     const inner = ev.event;
     if (inner.type === 'agent_settled') state.tabBusy[evTag] = false;
     if (inner.type === 'agent_start') state.tabBusy[evTag] = true;
-    if (ev.tag !== state.activeTag) {
+    if (evTag !== state.activeTag) {
       // Other tab's events: only busy-dot bookkeeping (and nothing else —
       // its transcript state lives backend-side until the tab is shown).
       return;
@@ -322,14 +322,27 @@ export function reduce(state, ev) {
       const m = ev.message || {};
       // Final usage from the assistant message: live-update the footer
       // without waiting for the next get_state.
-      if (m.role === 'assistant' && m.usage && state.usage) {
+      if (m.role === 'assistant' && m.usage) {
+        // A brand-new session has state.usage === null (boot get_state ran
+        // before any turn): seed it here so the usage bar appears after the
+        // first turn instead of staying hidden until a manual get_state.
+        if (!state.usage) {
+          state.usage = { input: 0, output: 0, cached: 0, cost: 0, contextTokens: null, contextWindow: null, autoCompaction: false };
+        }
         const u = m.usage;
         const u0 = state.usage;
         u0.output = u.output ?? u0.output;
         u0.input = u.input ?? u0.input;
         u0.cached = u.cacheRead ?? u0.cached;
         if (u.cost?.total != null) u0.cost = u.cost.total;
-        if (u.totalTokens) u0.contextTokens = u.totalTokens;
+        // Context size ≈ THIS request's real token count (input + cache
+        // read + output — the request carried the whole context). There is
+        // no `totalTokens` field on the wire (that check never fired), so
+        // the percentage stayed stale after every turn and the post-
+        // compaction `?` never resolved until a manual get_state.
+        if (u.input != null || u.output != null) {
+          u0.contextTokens = (u.input || 0) + (u.cacheRead || 0) + (u.output || 0);
+        }
       }
       if (m.role === 'toolResult') {
         endTool(state, m.toolCallId, m.content || '', !!m.isError, m.durationMs ?? null);
@@ -509,13 +522,15 @@ function applyResponse(state, ev) {
       // estimate until the next turn.
       if (data && data.tokensBefore != null) {
         // contextTokens is ABSENT right after compaction (unknown until the
-        // next round) — keep whatever the field had, the UI renders ?/window.
+        // next round): null it explicitly so the footer shows ?/window —
+        // keeping the stale pre-compaction number showed a wrong percentage
+        // until the next get_state replaced the whole usage object.
         if (state.usage) {
           state.usage.input = data.input ?? state.usage.input;
           state.usage.output = data.output ?? state.usage.output;
           state.usage.cached = data.cached ?? state.usage.cached;
           if (data.cost != null) state.usage.cost = data.cost;
-          if (data.contextTokens != null) state.usage.contextTokens = data.contextTokens;
+          state.usage.contextTokens = data.contextTokens != null ? data.contextTokens : null;
           if (data.contextWindow != null) state.usage.contextWindow = data.contextWindow;
           if (data.autoCompaction != null) state.usage.autoCompaction = !!data.autoCompaction;
         } else {
