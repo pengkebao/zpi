@@ -203,7 +203,9 @@ export class Renderer {
         head.addEventListener('click', () => {
           const open = !this.expanded.has(item.callId);
           if (open) this.expanded.add(item.callId); else this.expanded.delete(item.callId);
-          this.patchToolBody(item, el);
+          // The caret lives in the key-guarded header patch; a plain
+          // patchToolBody call left ▸ while the block was expanded.
+          this.patchTool(item, el);
         });
         return el;
       }
@@ -323,6 +325,9 @@ export class Renderer {
       const pv = node.querySelector('.tprev');
       pv.innerHTML = this.expanded.has(item.callId) ? '' : (toolPreviewHtml(item) || '');
       pv.hidden = !pv.innerHTML;
+      // Caret follows the fold state: down = expanded, right = collapsed
+      // (same convention as the code-fold and thinking blocks).
+      node.querySelector('.mark').textContent = this.expanded.has(item.callId) ? '▾' : '▸';
       const st = node.querySelector('.st');
       st.textContent =
         item.status === 'running' ? '⟳' :
