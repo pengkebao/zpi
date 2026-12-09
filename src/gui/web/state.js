@@ -179,6 +179,15 @@ export function reduce(state, ev) {
     const inner = ev.event;
     if (inner.type === 'agent_settled') state.tabBusy[evTag] = false;
     if (inner.type === 'agent_start') state.tabBusy[evTag] = true;
+    // A session switch INSIDE a tab updates THAT tab's session id — the
+    // event carries the source tag, and mapping it onto tab 0 unconditionally
+    // cross-wired the spinner: clicking session B while A ran retargeted
+    // tab 0's (A's, busy) sessionId to B, so B's idle row spun and A's
+    // running row went dark.
+    if (inner.type === 'session' && inner.id) {
+      const tab = state.tabs.find((t) => t.tag === evTag);
+      if (tab) tab.sessionId = inner.id;
+    }
     if (evTag !== state.activeTag) {
       // Other tab's events: only busy-dot bookkeeping (and nothing else —
       // its transcript state lives backend-side until the tab is shown).
@@ -238,8 +247,8 @@ export function reduce(state, ev) {
 
     case 'session':
       state.session = { id: ev.id, path: null, name: null };
-      // tag 0 (the boot engine) follows the switched session: the sidebar
-      // maps a session to its running indicator via tabs[].sessionId.
+      // Untagged = the boot engine (tag 0): it follows the switched session.
+      // Tagged session events are mapped to their own tab above.
       if (state.tabs[0]) state.tabs[0].sessionId = ev.id;
       return;
 
@@ -527,7 +536,13 @@ function applyResponse(state, ev) {
       else if (data.pendingMessageCount === 0) state.queued = [];
       if (data.sessionId) {
         state.session = { id: data.sessionId, path: data.sessionFile || null, name: data.sessionName || null, cwd: data.cwd || null };
-        if (state.tabs[0]) state.tabs[0].sessionId = data.sessionId;
+        // get_state responses are TAGGED per tab (rpc() stamps activeTag):
+        // update the REQUESTING tab's sessionId, not tab 0's — a get_state
+        // from tab N cross-wired the boot engine's mapping and moved the
+        // spinner onto the wrong session row.
+        const t = state.tabs.find((x) => x.tag === (ev.tag != null ? ev.tag : 0));
+        if (t) t.sessionId = data.sessionId;
+        else if (state.tabs[0] && (ev.tag == null || ev.tag === 0)) state.tabs[0].sessionId = data.sessionId;
       }
       // Lock state (spec §5.3): the server is authoritative on who writes.
       if (data.lock === 'locked') state.lock = { holder: data.lockHolder || null, state: 'locked' };
