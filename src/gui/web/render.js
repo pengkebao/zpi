@@ -164,9 +164,16 @@ export class Renderer {
         el.className = 'tool running';
         el.innerHTML =
           '<button class="tool-head" aria-expanded="false">' +
-          '<span class="mark">▸</span><span class="name"></span><span class="args"></span>' +
+          '<span class="mark">▸</span><span class="thead"></span>' +
           '<span class="st"></span><span class="dur"></span></button>' +
+          '<div class="tprev"></div>' +
           '<div class="tool-body" hidden></div>';
+        // Programmatic identity (e2e selectors, styling hooks); visually the
+        // TUI-style thead carries the whole line.
+        const nm = d.createElement('span');
+        nm.className = 'name';
+        nm.hidden = true;
+        el.appendChild(nm);
         const head = el.querySelector('.tool-head');
         head.addEventListener('click', () => {
           const open = !this.expanded.has(item.callId);
@@ -275,11 +282,18 @@ export class Renderer {
   }
 
   patchTool(item, node) {
-    const key = `${item.status}|${item.dur}|${item.args}|${item.name}`;
+    // Output preview changes as the result lands; the full key covers it.
+    const key = `${item.status}|${item.dur}|${item.args}|${item.name}|${(item.output || '').length}|${this.expanded.has(item.callId)}`;
     if (this.renderedText.get(item.id) !== key) {
       node.className = `tool ${item.status}`;
-      node.querySelector('.name').textContent = item.name;
-      node.querySelector('.args').textContent = summarize(item.name, item.args);
+      node.querySelector('.thead').innerHTML = toolHeadHtml(item);
+      const nm = node.querySelector('.name');
+      if (nm) nm.textContent = item.name;
+      // Collapsed inline preview (TUI parity): bash tail, edit diff, write
+      // content, list tails — visible WITHOUT expanding.
+      const pv = node.querySelector('.tprev');
+      pv.innerHTML = this.expanded.has(item.callId) ? '' : (toolPreviewHtml(item) || '');
+      pv.hidden = !pv.innerHTML;
       const st = node.querySelector('.st');
       st.textContent =
         item.status === 'running' ? '⟳' :
@@ -770,22 +784,114 @@ export class Renderer {
 
 // ---- helpers -------------------------------------------------------------
 
-function summarize(name, argsJson) {
-  let a = argsJson;
-  try { a = JSON.parse(argsJson || '{}'); } catch { return (argsJson || '').slice(0, 80); }
-  switch (name) {
-    case 'read': return a.path || a.file_path || '';
-    case 'write': case 'edit': return a.path || a.file_path || '';
-    case 'bash': return (a.command || '').split('\n')[0].slice(0, 100);
-    case 'grep': return a.pattern ? `${a.pattern}${a.path ? '  ' + a.path : ''}` : '';
-    case 'ls': case 'find': return a.path || a.pattern || '';
-    default: {
-      const s = JSON.stringify(a);
-      return s.length > 80 ? s.slice(0, 77) + '…' : s;
-    }
-  }
-}
-
 function prettyArgs(argsJson) {
   try { return JSON.stringify(JSON.parse(argsJson || '{}'), null, 2); } catch { return argsJson || ''; }
 }
+
+// ---- TUI-style per-tool blocks (tool_block.zig parity) ----
+// ==== TUI-style tool block rendering (web) ====
+// Escaped text node helper
+function tesc(s) { const d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+
+function argsOf(a) { try { return JSON.parse(a || '{}'); } catch { return {}; } }
+function homeShort(p) {
+  if (!p) return '';
+  const h = window.__HOME || ''; // injected by index/template? fallback below
+  return p;
+}
+function trunc(s, n) { s = String(s == null ? '' : s); return s.length > n ? s.slice(0, n - 1) + '…' : s; }
+function linesOf(s) { return String(s == null ? '' : s).replace(/\s+$/, '').split('\n'); }
+
+// TUI header per tool (tool_block.zig renderers)
+function toolHeadHtml(item) {
+  const a = argsOf(item.args);
+  const name = item.name || '';
+  const path = a.path || a.file_path || '';
+  if (name === 'bash') {
+    const cmd = String(a.command || '...');
+    const ls = cmd.split('\n');
+    let h = '';
+    for (let i = 0; i < ls.length; i++) h += tesc(i === 0 ? '$ ' + ls[i] : ls[i]) + '\n';
+    const to = a.timeout ? `<span class="mut"> (timeout ${tesc(a.timeout)}s)</span>` : '';
+    return h + to;
+  }
+  if (name === 'read') {
+    let range = '';
+    if (a.offset != null || a.limit != null) {
+      const off = a.offset != null ? Number(a.offset) + 1 : 1;
+      const lim = a.limit != null ? Number(a.limit) : '';
+      range = `:${off}${lim !== '' ? '-' + (Number(a.offset) + Number(a.limit)) : ''}`;
+    }
+    return `read <b>${tesc(path)}</b><span class="rng">${tesc(range)}</span>`;
+  }
+  if (name === 'edit') return `edit <b>${tesc(path)}</b>`;
+  if (name === 'write') return `write <b>${tesc(path)}</b>`;
+  if (name === 'grep') {
+    const g = a.glob ? ` (${tesc(a.glob)})` : '';
+    const lim = a.limit != null ? ` limit ${tesc(a.limit)}` : '';
+    return `grep <span class="pat">/${tesc(a.pattern || '')}/</span> in ${tesc(a.path || '.')}<span class="mut">${g}${lim}</span>`;
+  }
+  if (name === 'find') return `find <span class="pat">${tesc(a.pattern || '')}</span> in ${tesc(a.path || '')}${a.limit != null ? `<span class="mut"> (limit ${tesc(a.limit)})</span>` : ''}`;
+  if (name === 'ls') return `ls <b>${tesc(a.path || '.')}</b>${a.limit != null ? `<span class="mut"> (limit ${tesc(a.limit)})</span>` : ''}`;
+  // generic: name + collapsed args pairs
+  const pairs = Object.entries(a).map(([k, v]) => `${k}=${trunc(JSON.stringify(v), 40)}`).join(', ');
+  return `${tesc(name)} <span class="mut">${tesc(trunc(pairs, 100))}</span>`;
+}
+
+// diff line class (tool_block diffKind)
+function diffClass(l) {
+  const m = /^[+-]\d+ /.exec(l);
+  if (m) return l[0] === '+' ? 'd-add' : 'd-del';
+  if (/^\d+ /.test(l)) return 'd-ctx';
+  return 'd-other';
+}
+
+// Collapsed preview (pi per-tool rules). Returns '' when nothing to show.
+function toolPreviewHtml(item) {
+  const a = argsOf(item.args);
+  const out = String(item.output || '');
+  const name = item.name || '';
+  if (item.status === 'pending') return '';
+  if (item.status === 'failed') {
+    const ls = linesOf(out).slice(0, 8);
+    return ls.length ? `<pre class="tp err">${tesc(ls.join('\n'))}</pre>` : '';
+  }
+  if (name === 'bash') {
+    if (!out.trim()) return '';
+    let ls = linesOf(out);
+    const skip = ls.length - 5;
+    let head = skip > 0 ? `<div class="tp-hint">…前面 ${skip} 行</div>` : '';
+    if (skip > 0) ls = ls.slice(-5);
+    return head + `<pre class="tp">${tesc(ls.join('\n'))}</pre>`;
+  }
+  if (name === 'edit') {
+    let d = out;
+    const m = /^Successfully applied[^\n]*\n\n/.exec(d);
+    if (m) d = d.slice(m[0].length);
+    const ls = linesOf(d).filter(x => x.trim() !== '');
+    if (!ls.length) return '';
+    return `<pre class="tp diff">${ls.map(l => `<span class="${diffClass(l)}">${tesc(l)}</span>`).join('\n')}</pre>`;
+  }
+  if (name === 'write') {
+    const c = String(a.content || '');
+    if (!c) return '';
+    const ls = linesOf(c);
+    const total = ls.length > 10 ? `<span class="mut">, ${ls.length} total</span>` : '';
+    return `<pre class="tp">${tesc(ls.slice(0, 10).join('\n'))}</pre>${total}`;
+  }
+  if (name === 'read') return ''; // read collapses to header only (TUI)
+  if (name === 'grep' || name === 'find' || name === 'ls') {
+    if (!out.trim()) return '';
+    const max = name === 'grep' ? 15 : 20;
+    let ls = linesOf(out);
+    const skip = ls.length - max;
+    let head = skip > 0 ? `<div class="tp-hint">…前面 ${skip} 行</div>` : '';
+    if (skip > 0) ls = ls.slice(-max);
+    return head + `<pre class="tp">${tesc(ls.join('\n'))}</pre>`;
+  }
+  // generic fallback: first 10 lines of output
+  if (!out.trim()) return '';
+  const ls = linesOf(out);
+  return `<pre class="tp">${tesc(ls.slice(0, 10).join('\n'))}</pre>${ls.length > 10 ? '<div class="tp-hint">…</div>' : ''}`;
+}
+

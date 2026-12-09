@@ -270,20 +270,24 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
 @media (prefers-reduced-motion: reduce) { .cursor { animation: none; } }
 
 /* tool call: one row, expandable (pi's tool block) */
-.tool { margin: 2px auto; max-width: var(--content-w); font-family: var(--mono); font-size: 12.5px; border-left: 2px solid var(--line); }
+.tool { margin: 6px auto; max-width: var(--content-w); font-family: var(--mono); font-size: 12.5px; border-left: 2px solid var(--line); background: color-mix(in srgb, var(--bg-hover) 40%, transparent); border-radius: 0 6px 6px 0; }
 .tool.running { border-left-color: var(--accent); }
 .tool.pending { border-left-color: var(--warning); }
 .tool.failed { border-left-color: var(--error); }
+.tool.done { border-left-color: color-mix(in srgb, var(--success) 55%, var(--line)); }
 .tool-head {
-  display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
-  background: none; border: 0; padding: 5px 10px; cursor: pointer; color: var(--muted);
+  display: flex; align-items: baseline; gap: 8px; width: 100%; text-align: left;
+  background: none; border: 0; padding: 6px 10px 2px; cursor: pointer; color: var(--muted);
 }
 .tool-head:hover { background: var(--bg-hover); color: var(--text); }
-.tool-head .mark { color: var(--accent); width: 1em; }
-.tool-head .name { color: var(--text); }
-.tool-head .args { color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
-.tool-head .dur { color: var(--dim); font-size: 11px; }
-.tool-head .st { font-size: 11px; }
+.tool-head .mark { color: var(--accent); width: 1em; flex: none; }
+.tool-head .thead { flex: 1; min-width: 0; color: var(--text); white-space: pre-wrap; word-break: break-all; }
+.tool-head .thead b { font-weight: 600; color: var(--text); }
+.tool-head .thead .mut { color: var(--dim); font-size: 11px; }
+.tool-head .thead .rng { color: var(--warning); font-size: 11px; }
+.tool-head .thead .pat { color: var(--accent); }
+.tool-head .dur { color: var(--dim); font-size: 11px; flex: none; }
+.tool-head .st { font-size: 11px; flex: none; }
 .tool.running .st { color: var(--accent); }
 .tool.pending .st { color: var(--warning); }
 .tool.failed .st { color: var(--error); }
@@ -291,10 +295,19 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
 .spin { display: inline-block; animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
-.tool-body { padding: 4px 10px 10px 20px; color: var(--muted); }
+.tool-body { padding: 2px 10px 10px 20px; color: var(--muted); }
 .tool-body pre { margin: 4px 0; padding: 8px 10px; background: var(--bg-term); border: 1px solid var(--line); border-radius: 4px; overflow: auto; max-height: 320px; white-space: pre-wrap; word-break: break-all; font-size: 12px; }
 .tool-body .k { color: var(--dim); }
 .tool-approve { display: flex; gap: 8px; margin-top: 6px; }
+/* Collapsed inline preview (TUI tool_block parity) */
+.tprev { padding: 0 10px 6px 28px; color: var(--muted); }
+.tprev .tp { margin: 2px 0 0; padding: 6px 9px; background: var(--bg-term); border: 1px solid var(--line); border-radius: 4px; overflow: auto; max-height: 200px; white-space: pre-wrap; word-break: break-all; font-size: 12px; }
+.tprev .tp-hint { color: var(--dim); font-size: 11px; margin-top: 2px; }
+.tprev .tp.err { border-color: color-mix(in srgb, var(--error) 50%, var(--line)); }
+.tprev .tp.diff .d-add { color: var(--success); }
+.tprev .tp.diff .d-del { color: var(--error); }
+.tprev .tp.diff .d-ctx { color: var(--muted); }
+.tprev .tp.diff .d-other { color: var(--dim); }
 
 /* thinking: collapsed by default, like the TUI's reasoning block */
 .thinking { margin: 2px auto; max-width: var(--content-w); font-family: var(--mono); font-size: 12px; color: var(--dim); }
