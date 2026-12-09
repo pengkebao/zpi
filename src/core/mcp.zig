@@ -44,6 +44,10 @@ pub const ServerConfig = struct {
     exposure: ?[]const u8 = null,
     /// "user" or "project" — the file that defined (or overrode) this entry.
     source: []const u8 = "user",
+    /// pi 1.8 mcp.json `protocol`: "auto" (default — initialize first, fall
+    /// back to the stateless revision when rejected) or "2026-07-28"
+    /// (stateless only, for servers that speak both).
+    protocol: ?[]const u8 = null,
 };
 
 /// A tool advertised by a connected server.
@@ -91,6 +95,17 @@ pub const Server = struct {
     stderr_tail: std.array_list.Managed(u8),
 
     connected: bool = false,
+    /// mcp.json `protocol` ("auto"/null or "2026-07-28"), persisted for reconnects.
+    protocol_cfg: ?[]const u8 = null,
+    /// Owned backing store for the stateless Mcp-Name header value; replaced
+    /// per tools/call and freed in deinit (the header list borrows it only
+    /// for the duration of the request).
+    last_header_copy: ?[]u8 = null,
+    /// MCP 2026-07-28 stateless revision: no initialize handshake, every
+    /// request carries Mcp-Protocol-Version / Mcp-Method / Mcp-Name headers
+    /// (HTTP) and the server may exit after rejecting initialize (stdio —
+    /// we restart it once). pi 1.8 parity.
+    stateless: bool = false,
     error_msg: ?[]const u8 = null,
     /// Last MCP `error` response message (transient, replaced per request).
     last_error: ?[]const u8 = null,
@@ -104,6 +119,7 @@ pub const Server = struct {
     }
 
     pub fn deinit(self: *Server) void {
+        if (self.last_header_copy) |lc| self.alloc.free(lc);
         // child.kill closes the pipe fds; closing them first is a use-after-free.
         if (self.child) |*c| {
             c.kill(self.io);
@@ -303,6 +319,7 @@ pub const Manager = struct {
                 .headers = dupEnvVars(self.alloc, cfg.headers),
                 .source = self.alloc.dupe(u8, cfg.source) catch "user",
                 .enabled = cfg.enabled,
+                .protocol_cfg = if (cfg.protocol) |pr| self.alloc.dupe(u8, pr) catch null else null,
                 .stderr_tail = .init(self.alloc),
                 .http_client = .{ .allocator = self.alloc, .io = self.io },
             };
@@ -333,6 +350,24 @@ pub const Manager = struct {
         return null;
     }
 
+    /// Match by the SANITIZED name (what makeToolName embeds in
+    /// `mcp__<server>__<tool>`): a server named "sl-stdio" appears in tool
+    /// names as "sl_stdio", so the raw lookup missed and every tool call on
+    /// such a server failed with "unknown MCP server".
+    pub fn findBySanitized(self: *Manager, sanitized: []const u8) ?*Server {
+        var buf: [128]u8 = undefined;
+        for (self.servers.items) |s| {
+            if (s.name.len > 96) continue;
+            @memcpy(buf[0..s.name.len], s.name);
+            for (buf[0..s.name.len]) |*c| {
+                const ok = (c.* >= 'a' and c.* <= 'z') or (c.* >= 'A' and c.* <= 'Z') or (c.* >= '0' and c.* <= '9') or c.* == '_';
+                if (!ok) c.* = '_';
+            }
+            if (std.mem.eql(u8, buf[0..s.name.len], sanitized)) return s;
+        }
+        return null;
+    }
+
     /// Register every connected server's tools into `registry` as
     /// `mcp__<server>__<tool>`. Returns the number registered.
     pub fn registerTools(self: *Manager, registry: *tools.Registry) usize {
@@ -359,7 +394,10 @@ pub fn isMcpToolName(name: []const u8) bool {
 
 // ── stdio connection + JSON-RPC ──────────────────────────────────────
 
-fn connectStdio(self: *Server, cfg: ServerConfig) !void {
+/// Spawn the server process and wire stdin/stdout/stderr. Split from
+/// connectStdio so the stateless fallback can restart the process once
+/// after a rejected initialize (rmcp-style servers exit on it).
+fn connectStdioSpawn(self: *Server, cfg: ServerConfig) !void {
     const command = cfg.command orelse return error.NoCommand;
 
     // argv: [command, ...args]
@@ -405,12 +443,34 @@ fn connectStdio(self: *Server, cfg: ServerConfig) !void {
     self.stdin = stdin;
     self.stdout = stdout;
     self.stderr = stderr;
+}
 
-    // 1) initialize
-    const init_params = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"zpi\",\"version\":\"0.1.0\"}}";
+fn connectStdio(self: *Server, cfg: ServerConfig) !void {
+    try connectStdioSpawn(self, cfg);
+
+    // 1) initialize (pi parity: pi 1.8 advertises 2025-11-25; a stdio
+    // server that REJECTS initialize is restarted once and spoken to with
+    // the stateless MCP 2026-07-28 revision — rmcp-style servers exit on
+    // the rejected initialize, so the restart is required).
+    const forced_stateless = cfg.protocol != null and std.mem.eql(u8, cfg.protocol.?, "2026-07-28");
+    if (forced_stateless) {
+        self.stateless = true;
+        try statelessDiscover(self);
+        return;
+    }
+    const init_params = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"zpi\",\"version\":\"0.2.0\"}}";
     const init_res = request(self, "initialize", init_params) catch |e| {
+        // pi: not after a timeout (that server ignores unknown requests) —
+        // but a rejection (error / EOF right after spawn) is the stateless
+        // signal. Restart the process once and probe server/discover.
         teardownProcess(self);
-        return e;
+        self.stateless = true;
+        connectStdioSpawn(self, cfg) catch return e;
+        statelessDiscover(self) catch |e2| {
+            teardownProcess(self);
+            return e2;
+        };
+        return;
     };
     // Capture serverInfo for /mcp display.
     if (parseServerInfo(self.alloc, init_res)) |info| {
@@ -461,9 +521,17 @@ pub fn teardownProcess(self: *Server) void {
 // ── streamable HTTP connection + JSON-RPC ────────────────────────────
 
 fn connectHttp(self: *Server, cfg: ServerConfig) !void {
-    _ = cfg;
     if (self.url == null) return error.NoUrl;
     self.http_client = .{ .allocator = self.alloc, .io = self.io };
+
+    // pi 1.8 `protocol: "2026-07-28"`: skip the handshake entirely. Every
+    // request then carries the stateless headers (see buildHeaders).
+    const forced_stateless = cfg.protocol != null and std.mem.eql(u8, cfg.protocol.?, "2026-07-28");
+    if (forced_stateless) {
+        self.stateless = true;
+        try statelessDiscover(self);
+        return;
+    }
 
     // If no Authorization header is configured, use a stored token (mcp login).
     var has_auth = false;
@@ -484,9 +552,24 @@ fn connectHttp(self: *Server, cfg: ServerConfig) !void {
         }
     }
 
-    // 1) initialize
-    const init_params = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"zpi\",\"version\":\"0.1.0\"}}";
-    const init_res = httpRequest(self, "initialize", init_params) catch return;
+    // 1) initialize (pi parity: latest advertised revision; a server that
+    // rejects it is probed with `server/discover` — the MCP 2026-07-28
+    // stateless revision, no handshake and no session).
+    const init_params = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"zpi\",\"version\":\"0.2.0\"}}";
+    const init_res = httpRequest(self, "initialize", init_params) catch {
+        // HTTP 4xx / transport rejection: probe the stateless revision.
+        self.stateless = true;
+        try statelessDiscover(self);
+        return;
+    };
+    // A JSON-RPC error (method-not-found, malformed init) is also a
+    // rejection: retry stateless before giving up.
+    if (init_res.len == 0 or std.mem.indexOf(u8, init_res, "serverInfo") == null) {
+        self.alloc.free(init_res);
+        self.stateless = true;
+        try statelessDiscover(self);
+        return;
+    }
     if (parseServerInfo(self.alloc, init_res)) |info| {
         self.server_info = info;
     }
@@ -515,6 +598,13 @@ fn httpRequest(self: *Server, method: []const u8, params_json: []const u8) ![]u8
         "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}",
         .{ id, method, params_json }) catch return error.OutOfMemory;
     defer self.alloc.free(body);
+    // MCP 2026-07-28: Mcp-Method / Mcp-Name ride the HTTP headers.
+    if (self.stateless) {
+        var extra = try buildStatelessMethodHeaders(self, method, params_json);
+        defer extra.deinit();
+        if (false) std.debug.print("[mcp] req {s} host={s}\n", .{ method, self.url orelse "?" });
+        return doHttpPostExtra(self, uri, body, id, extra.items);
+    }
     return doHttpPost(self, uri, body, id);
 }
 
@@ -536,13 +626,71 @@ fn buildHeaders(self: *Server) !std.array_list.Managed(std.http.Header) {
     for (self.headers) |h| {
         extra.append(.{ .name = h.key, .value = h.value }) catch return error.OutOfMemory;
     }
-    if (self.session_id) |sid| {
-        extra.append(.{ .name = "Mcp-Session-Id", .value = sid }) catch return error.OutOfMemory;
+    // MCP 2026-07-28 stateless revision: no session id; every request
+    // declares the protocol version (pi standardRequestHeaders parity).
+    if (self.stateless) {
+        extra.append(.{ .name = "Mcp-Protocol-Version", .value = "2026-07-28" }) catch return error.OutOfMemory;
+    }
+    if (!self.stateless) {
+        if (self.session_id) |sid| {
+            extra.append(.{ .name = "Mcp-Session-Id", .value = sid }) catch return error.OutOfMemory;
+        }
     }
     if (self.auth_header) |auth| {
         extra.append(.{ .name = "Authorization", .value = auth }) catch return error.OutOfMemory;
     }
     return extra;
+}
+
+/// MCP 2026-07-28 headers that mirror the request body: `Mcp-Method` always,
+/// `Mcp-Name` for the tool name on tools/call (pi standardRequestHeaders).
+fn buildStatelessMethodHeaders(self: *Server, method: []const u8, params_json: []const u8) !std.array_list.Managed(std.http.Header) {
+    var extra = try buildHeaders(self);
+    errdefer extra.deinit();
+    extra.append(.{ .name = "Mcp-Method", .value = method }) catch return error.OutOfMemory;
+    if (std.mem.eql(u8, method, "tools/call")) {
+        // params: {"name":"<raw>","arguments":...} — pull the name value.
+        if (std.json.parseFromSlice(std.json.Value, self.alloc, params_json, .{})) |parsed| {
+            var p = parsed;
+            defer p.deinit();
+            if (p.value == .object) {
+                if (p.value.object.get("name")) |nv| {
+                    if (nv == .string) {
+                        // COPY into Server-owned storage: the parsed arena
+                        // dies at p.deinit() while the header list outlives
+                        // this function. Replaced per call; freed in deinit.
+                        if (self.last_header_copy) |old_c| self.alloc.free(old_c);
+                        self.last_header_copy = self.alloc.dupe(u8, nv.string) catch return error.OutOfMemory;
+                        extra.append(.{ .name = "Mcp-Name", .value = self.last_header_copy.? }) catch return error.OutOfMemory;
+                    }
+                }
+            }
+        } else |_| {}
+    }
+    return extra;
+}
+
+/// MCP 2026-07-28 stateless discovery (pi Client.discover): one
+/// `server/discover` request replaces the whole handshake. Its result is an
+/// initialize-shaped description (serverInfo, capabilities, instructions).
+fn statelessDiscover(self: *Server) !void {
+    const res = request(self, "server/discover", "{}") catch |e| {
+        return e;
+    };
+    defer self.alloc.free(res);
+    if (parseServerInfo(self.alloc, res)) |info| {
+        if (self.server_info) |old_si| self.alloc.free(old_si);
+        self.server_info = info;
+    }
+    // tools/list — same shape as the post-initialize listing.
+    const list_res = request(self, "tools/list", "{}") catch |e| {
+        return e;
+    };
+    defer self.alloc.free(list_res);
+    const new_tools = parseTools(self.alloc, self.name, list_res) catch return error.ToolsParse;
+    freeTools(self.alloc, &self.tools);
+    self.tools = new_tools;
+    self.connected = true;
 }
 
 /// Read a stored bearer token for `server` from an mcp-auth.json file.
@@ -676,9 +824,23 @@ pub fn removeAuthToken(alloc: std.mem.Allocator, io: Io, path: []const u8, serve
 fn doHttpPost(self: *Server, uri: std.Uri, body: []const u8, id: u64) ![]u8 {
     var extra = try buildHeaders(self);
     defer extra.deinit();
-    var req = self.http_client.request(.POST, uri, .{
+    return doHttpPostExtra(self, uri, body, id, extra.items);
+}
+
+/// The POST itself with caller-owned headers (stateless method headers).
+fn doHttpPostExtra(self: *Server, uri: std.Uri, body: []const u8, id: u64, extra_items: []const std.http.Header) ![]u8 {
+    const extra_headers = extra_items;
+    // Stateless requests never share a connection: a rejected initialize
+    // (405) leaves the server closing that socket, and a pooled half-closed
+    // connection made the next POST fail with a bogus 400 (node's parse
+    // error on a pipelined byte — never reaching the handler). One-shot
+    // client per request, like pi's fetch.
+    var one_shot: ?std.http.Client = if (self.stateless) .{ .allocator = self.alloc, .io = self.io } else null;
+    defer if (one_shot) |*c| c.deinit();
+    const client: *std.http.Client = if (one_shot) |*c| c else &self.http_client;
+    var req = client.request(.POST, uri, .{
         .headers = .{ .content_type = .{ .override = "application/json" } },
-        .extra_headers = extra.items,
+        .extra_headers = extra_headers,
         .keep_alive = false,
     }) catch return error.HttpError;
     // keep_alive=false, enforced: std marks the connection closing only on a
@@ -1049,13 +1211,18 @@ fn appendSanitized(out: *std.array_list.Managed(u8), s: []const u8) !void {
 fn executeMcpTool(tool: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionContext) tools.ToolResult {
     const mgr = Manager.getGlobal() orelse
         return err0(ctx.alloc, "error: MCP not available");
-    // Parse server name: mcp__<server>__<tool>
+    // Parse server name: mcp__<server>__<tool>. The separator is a DOUBLE
+    // underscore; splitting at the first single '_' chopped names like
+    // "sl_stdio" into "sl" and made every call on such a server fail.
     const n = tool.name;
-    if (std.mem.indexOfScalar(u8, n, '_') == null) return err0(ctx.alloc, "error: bad MCP tool name");
+    if (!std.mem.startsWith(u8, n, "mcp__")) return err0(ctx.alloc, "error: bad MCP tool name");
     const after_prefix = n[5..]; // strip "mcp__"
-    const second = std.mem.indexOfScalar(u8, after_prefix, '_') orelse return err0(ctx.alloc, "error: bad MCP tool name");
-    const server_name = after_prefix[0..second];
+    const sep = std.mem.indexOf(u8, after_prefix, "__") orelse return err0(ctx.alloc, "error: bad MCP tool name");
+    const server_name = after_prefix[0..sep];
+    // The name segment is SANITIZED (makeToolName) — "sl-stdio" became
+    // "sl_stdio" on the wire, so a raw-name lookup misses. Match either.
     const srv = mgr.findByName(server_name) orelse
+        mgr.findBySanitized(server_name) orelse
         return err0(ctx.alloc, "error: unknown MCP server");
     if (!srv.connected)
         return err0(ctx.alloc, "error: MCP server not connected");
@@ -1491,6 +1658,7 @@ pub fn parseEntry(alloc: std.mem.Allocator, name: []const u8, entry: std.json.Va
     if (strVal(o.get("cwd"))) |s| cfg.cwd = alloc.dupe(u8, s) catch return error.OutOfMemory;
     if (strVal(o.get("description"))) |s| cfg.description = alloc.dupe(u8, s) catch return error.OutOfMemory;
     if (strVal(o.get("exposure"))) |s| cfg.exposure = alloc.dupe(u8, s) catch return error.OutOfMemory;
+    if (strVal(o.get("protocol"))) |s| cfg.protocol = alloc.dupe(u8, s) catch return error.OutOfMemory;
     if (o.get("headers")) |hv| {
         const ho = switch (hv) {
             .object => |o2| o2,
