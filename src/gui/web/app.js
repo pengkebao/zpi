@@ -973,6 +973,19 @@ document.getElementById('transcript').addEventListener('click', (e) => {
   setTimeout(() => { b.textContent = '复制'; }, 1200);
 });
 
+// long code blocks fold by default; the button toggles. The caret points
+// DOWN while expanded and RIGHT while collapsed — unambiguous at a glance.
+document.getElementById('transcript').addEventListener('click', (e) => {
+  const btn = e.target.closest('.code-fold');
+  if (!btn) return;
+  const pre = btn.closest('pre');
+  const open = pre.dataset.folded === '1';
+  pre.dataset.folded = open ? '0' : '1';
+  btn.setAttribute('aria-expanded', String(open));
+  const n = (pre.querySelector('code')?.textContent || '').split('\n').length;
+  btn.textContent = open ? `收起（${n} 行）` : `展开（${n} 行）`;
+});
+
 // ---- zero-model onboarding ---------------------------------------------------
 
 const origTranscript = r.transcript.bind(r);

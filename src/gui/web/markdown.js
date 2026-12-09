@@ -27,7 +27,12 @@ export function renderMarkdown(src) {
       i++; // closing fence
       const escaped = esc(code.join('\n'));
       const copy = `<button class="copy-code" type="button" aria-label="复制代码">复制</button>`;
-      out.push(`<pre data-lang="${esc(lang)}"><code>${escaped}</code>${copy}</pre>`);
+      // Long code blocks fold by default (pi TUI keeps scrollback compact);
+      // short ones render open. The caret on the fold button points down
+      // while OPEN and right while COLLAPSED so the state is unambiguous.
+      const n = code.length;
+      const folded = n > 25;
+      out.push(`<pre data-lang="${esc(lang)}" data-folded="${folded ? '1' : '0'}"><code>${escaped}</code>${copy}${folded ? `<button class="code-fold" type="button" aria-expanded="false">展开（${n} 行）</button>` : ''}</pre>`);
       continue;
     }
 

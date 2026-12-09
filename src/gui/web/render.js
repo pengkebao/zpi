@@ -152,7 +152,7 @@ export class Renderer {
       case 'thinking': {
         const el = d.createElement('details');
         el.className = 'thinking';
-        el.innerHTML = '<summary>思考</summary><div class="body"></div>';
+        el.innerHTML = '<summary><span class="t-label">思考</span><span class="t-peek"></span></summary><div class="body"></div>';
         // Keep dataset.open in sync with USER toggles so paint() only applies
         // model-driven state changes (streaming open → thinking_end close) and
         // never fights a manual open/close.
@@ -261,6 +261,10 @@ export class Renderer {
         const body = node.querySelector('.body');
         if (last !== item.text) {
           body.textContent = item.text;
+          // First non-empty line as the collapsed peek, so several collapsed
+          // thinking blocks are distinguishable at a glance.
+          const peek = node.querySelector('.t-peek');
+          if (peek) peek.textContent = (item.text || '').split('\n').find((l) => l.trim()) || '';
           this.renderedText.set(item.id, item.text);
         }
         // Sync the open state when it CHANGES: endThinking flips it without a
@@ -864,13 +868,19 @@ function toolPreviewHtml(item) {
     if (skip > 0) ls = ls.slice(-5);
     return head + `<pre class="tp">${tesc(ls.join('\n'))}</pre>`;
   }
+
   if (name === 'edit') {
     let d = out;
     const m = /^Successfully applied[^\n]*\n\n/.exec(d);
     if (m) d = d.slice(m[0].length);
     const ls = linesOf(d).filter(x => x.trim() !== '');
     if (!ls.length) return '';
-    return `<pre class="tp diff">${ls.map(l => `<span class="${diffClass(l)}">${tesc(l)}</span>`).join('\n')}</pre>`;
+    // Collapsed preview: cap the diff, keep the FIRST lines (the change
+    // usually starts at the top of the hunk) and hint at the rest.
+    const cap = 12;
+    const shown = ls.slice(0, cap);
+    const hint = ls.length > cap ? `<div class="tp-hint">…其余 ${ls.length - cap} 行（点开查看全部）</div>` : '';
+    return `<pre class="tp diff">${shown.map(l => `<span class="${diffClass(l)}">${tesc(l)}</span>`).join('\n')}</pre>` + hint;
   }
   if (name === 'write') {
     const c = String(a.content || '');
@@ -882,7 +892,7 @@ function toolPreviewHtml(item) {
   if (name === 'read') return ''; // read collapses to header only (TUI)
   if (name === 'grep' || name === 'find' || name === 'ls') {
     if (!out.trim()) return '';
-    const max = name === 'grep' ? 15 : 20;
+    const max = 8;
     let ls = linesOf(out);
     const skip = ls.length - max;
     let head = skip > 0 ? `<div class="tp-hint">…前面 ${skip} 行</div>` : '';

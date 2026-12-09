@@ -597,7 +597,10 @@ function fromHistory(messages) {
       out.push({ id: nid(), kind: 'user', text, images });
     } else if (m.role === 'assistant') {
       const thinking = (m.blocks || []).find((b) => b.type === 'thinking');
-      if (thinking) out.push({ id: nid(), kind: 'thinking', text: thinking.thinking || '', open: false });
+      // get_messages serializes the thinking block as {type,text}; the live
+      // stream path uses {thinking}. Accept both — one of them was always
+      // empty, so historical thinking blocks opened to nothing.
+      if (thinking) out.push({ id: nid(), kind: 'thinking', text: thinking.text || thinking.thinking || '', open: false });
       const text = (m.blocks || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n');
       if (text) out.push({ id: nid(), kind: 'assistant', text, open: false });
       for (const b of m.blocks || []) {
