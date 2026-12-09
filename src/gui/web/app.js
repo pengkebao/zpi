@@ -415,6 +415,11 @@ async function selectSession(x, quiet) {
   // While a turn is running, switching would abort it — PREVIEW instead,
   // and let the user decide (banner button) whether to really switch.
   if (state.streaming) { await peekSession(x); return; }
+  // While compacting, a queued switch_session would wait out the whole
+  // summary round (tens of seconds, no feedback — the click looked dead)
+  // and the compact's own resync raced the switch afterwards. PREVIEW too;
+  // 真正切换等压缩结束后再点（或并行运行 ↗ 开 tab）。
+  if (state.compacting) { await peekSession(x); return; }
   const r1 = await rpc('switch_session', { name: x.path }); // pi rpc: `name` carries the path
   if (!r1.success) { paint(); return; }
   localStorage.setItem('zpi.session', x.id);

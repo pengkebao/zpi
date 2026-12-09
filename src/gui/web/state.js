@@ -480,9 +480,25 @@ function applyResponse(state, ev) {
       return;
     case 'compact':
       state.compacting = false;
-      // data = {tokensBefore} when something was compacted, {} when there was
-      // too little to summarize. Never silent: the user clicked a button.
+      // data = {tokensBefore, input, output, cached, cost, contextTokens,
+      // contextWindow, autoCompaction} when something was compacted (the
+      // same usage block get_state carries). Apply it NOW: the context just
+      // shrank and the footer would otherwise show the pre-compaction
+      // estimate until the next turn.
       if (data && data.tokensBefore != null) {
+        // contextTokens is ABSENT right after compaction (unknown until the
+        // next round) — keep whatever the field had, the UI renders ?/window.
+        if (state.usage) {
+          state.usage.input = data.input ?? state.usage.input;
+          state.usage.output = data.output ?? state.usage.output;
+          state.usage.cached = data.cached ?? state.usage.cached;
+          if (data.cost != null) state.usage.cost = data.cost;
+          if (data.contextTokens != null) state.usage.contextTokens = data.contextTokens;
+          if (data.contextWindow != null) state.usage.contextWindow = data.contextWindow;
+          if (data.autoCompaction != null) state.usage.autoCompaction = !!data.autoCompaction;
+        } else {
+          state.usage = { input: data.input || 0, output: data.output || 0, cached: data.cached || 0, cost: data.cost || 0, contextTokens: data.contextTokens ?? null, contextWindow: data.contextWindow || 0, autoCompaction: !!data.autoCompaction };
+        }
         // The active branch now starts with the summary: reload the transcript
         // so the view matches what the model will see, THEN show the outcome
         // (a resync replaces state.messages, so the line is deferred — see

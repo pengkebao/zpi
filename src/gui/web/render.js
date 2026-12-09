@@ -381,7 +381,11 @@ export class Renderer {
     if (u.cost) parts.push('$' + Number(u.cost).toFixed(3));
     let pct = null;
     let ctx = '';
-    if (u.contextWindow) {
+    if (u.contextTokens == null) {
+      // Post-compaction: the next context size is unknown until the next
+      // assistant round (pi ?/window).
+      if (u.contextWindow) ctx = '?/' + fmtT(u.contextWindow) + (u.autoCompaction ? ' (auto)' : '');
+    } else if (u.contextWindow) {
       pct = u.contextTokens * 100 / u.contextWindow;
       ctx = pct.toFixed(1) + '%/' + fmtT(u.contextWindow) + (u.autoCompaction ? ' (auto)' : '');
     } else if (u.contextTokens) {

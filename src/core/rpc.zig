@@ -1483,9 +1483,19 @@ pub const Rpc = struct {
             }
             const ctx_tokens = compact.estimateContextTokens(s.context.messages.items);
             const window = s.model.context_window;
-            const p3 = std.fmt.allocPrint(self.alloc, ",\"usage\":{{\"input\":{d},\"output\":{d},\"cached\":{d},\"cost\":{d:.3},\"contextTokens\":{d},\"contextWindow\":{d},\"autoCompaction\":{}}}", .{
-                input, output, cached, cost, ctx_tokens, window, s.compaction.enabled,
-            }) catch return;
+            // Right after a compaction the live context is the synthetic
+            // summary, whose usage reflects the PRE-compaction size — the
+            // estimate would show the old 223% until the next round. pi
+            // shows ?/window in that state (context_unknown); mirror it by
+            // omitting contextTokens and letting the UI render ?/window.
+            const p3 = if (s.context_unknown)
+                std.fmt.allocPrint(self.alloc, ",\"usage\":{{\"input\":{d},\"output\":{d},\"cached\":{d},\"cost\":{d:.3},\"contextWindow\":{d},\"autoCompaction\":{}}}", .{
+                    input, output, cached, cost, window, s.compaction.enabled,
+                }) catch return
+            else
+                std.fmt.allocPrint(self.alloc, ",\"usage\":{{\"input\":{d},\"output\":{d},\"cached\":{d},\"cost\":{d:.3},\"contextTokens\":{d},\"contextWindow\":{d},\"autoCompaction\":{}}}", .{
+                    input, output, cached, cost, ctx_tokens, window, s.compaction.enabled,
+                }) catch return;
             defer self.alloc.free(p3);
             try o.appendSlice(p3);
         }
@@ -1674,9 +1684,42 @@ pub const Rpc = struct {
         var o = std.array_list.Managed(u8).init(self.alloc);
         defer o.deinit();
         if (info) |i| {
-            const tb = std.fmt.allocPrint(self.alloc, "{s}{d}{s}", .{ "{\"tokensBefore\":", i.tokens_before, "}" }) catch return;
-            defer self.alloc.free(tb);
-            try o.appendSlice(tb);
+            // Post-compaction usage goes along so the web footer updates the
+            // moment compaction lands: the context just shrank, the stale
+            // 485M-in estimate would sit there until the next turn
+            // otherwise. Same shape as get_state's usage block.
+            const s = self.session;
+            var input: u64 = 0;
+            var output: u64 = 0;
+            var cached: u64 = 0;
+            var cost: f64 = 0;
+            if (s.store) |st| {
+                var stats = st.collectStats(self.alloc);
+                defer stats.deinit(self.alloc);
+                input = stats.tokens_input;
+                output = stats.tokens_output;
+                cached = stats.tokens_cached;
+                cost = stats.cost_total;
+            }
+            const ctx_tokens = compact.estimateContextTokens(s.context.messages.items);
+            const window = s.model.context_window;
+            try o.appendSlice("{\"tokensBefore\":");
+            try o.print("{d}", .{i.tokens_before});
+            // contextTokens omitted right after compaction: the next real
+            // context size is unknown until the next assistant round (pi
+            // shows ?/window). Reporting the stale pre-compaction estimate
+            // made the footer sit at e.g. 223% forever.
+            if (!s.context_unknown) {
+                try o.print(",\"contextTokens\":{d},\"contextWindow\":{d},\"autoCompaction\":{s}}}", .{
+                    ctx_tokens, window,
+                    if (s.compaction.enabled) "true" else "false",
+                });
+            } else {
+                try o.print(",\"contextWindow\":{d},\"autoCompaction\":{s}}}", .{
+                    window,
+                    if (s.compaction.enabled) "true" else "false",
+                });
+            }
         } else {
             try o.appendSlice("{}");
         }
