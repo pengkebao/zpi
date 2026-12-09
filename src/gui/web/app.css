@@ -137,6 +137,12 @@ button, select, textarea, input { font: inherit; color: inherit; }
 .sess-del { flex: 0 0 auto; width: 26px; border: 0; background: none; color: var(--dim); font-size: 15px; line-height: 1; cursor: pointer; opacity: 0; transition: opacity .12s; }
 .sess:hover .sess-del, .sess-del:focus-visible { opacity: 1; }
 .sess-del:hover { color: var(--error); background: var(--bg-hover); }
+/* Running session: pi's braille spinner replaces the delete ×. Animated by
+   the shared frame ticker (spinner.js frames), accent-colored, always
+   visible (not hover-only) so a live session is obvious at a glance. */
+.sess-run { flex: 0 0 auto; width: 26px; color: var(--accent); font-family: var(--mono); font-size: 14px; line-height: 1; text-align: center; animation: zpi-run-pulse 1.6s ease-in-out infinite; }
+@keyframes zpi-run-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+@media (prefers-reduced-motion: reduce) { .sess-run { animation: none; } }
 .sess .t { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sess .m { display: block; font-family: var(--mono); font-size: 10.5px; color: var(--dim); margin-top: 2px; }
 /* project tree header (two-level sidebar) */
@@ -572,6 +578,6 @@ body.resizing iframe, body.resizing textarea { pointer-events: none; }
    soft accent pulse on the chip keeps drawing the eye while a turn runs. */
 .working { display: inline-flex; align-items: center; gap: 6px; margin-left: 10px; padding: 3px 10px; border-radius: 999px; font-family: var(--mono); font-size: 12px; font-weight: 600; color: var(--text); background: color-mix(in srgb, var(--accent) 22%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent); white-space: nowrap; animation: zpi-working-pulse 1.6s ease-in-out infinite; }
 @keyframes zpi-working-pulse { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 45%, transparent); } 50% { box-shadow: 0 0 0 5px transparent; } }
-.working .spin { color: var(--accent); font-size: 13px; }
+.working .spin { color: var(--accent); font-size: 13px; animation: none; /* braille frames tick via JS — no rotation */ }
 .working .t { font-variant-numeric: tabular-nums; min-width: 2.2em; text-align: right; color: var(--text); }
 @media (prefers-reduced-motion: reduce) { .working .spin, .working { animation: none; } }

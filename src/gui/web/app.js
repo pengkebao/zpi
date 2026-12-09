@@ -64,6 +64,12 @@ async function openTab(opts) {
   if (r2.success) reduce(state, r2);
   const r3 = await rpc('get_state');
   if (r3.success) reduce(state, r3);
+  // get_state reset state.streaming for the NEW tab; the previous view's
+  // busy state lives on in tabBusy (its engine keeps running). Recompute
+  // like switchTab does, so the composer never steers into an idle engine.
+  const busyNew = !!state.tabBusy[state.activeTag];
+  if (busyNew && !state.streaming) { state.streaming = true; state.workStartedAt = Date.now(); }
+  else if (!busyNew && state.streaming) { state.streaming = false; state.workStartedAt = null; }
   paint();
 }
 
@@ -424,18 +430,47 @@ function closePreview() {
   paint();
 }
 
+// Sidebar-first UX (tab pills are gone): every session is just a click.
+//  - Session already has an engine (a tab): switch the VIEW to it. If its
+//    turn is live, the transcript streams live and Enter steers — exactly
+//    like the TUI switching into a running session.
+//  - Otherwise: while THIS session is streaming/compacting, keep its engine
+//    alive and open the target in a fresh hidden tab; while idle, switch the
+//    boot engine (tag 0) to it. Either way the user lands IN the session —
+//    no preview, no confirm dialogs.
+function findTabBySession(id) {
+  return (state.tabs || []).find((t) => t.sessionId === id) || null;
+}
+
 async function selectSession(x, quiet) {
-  // Clicking the CURRENT session: just close any open preview (back to the
-  // live view).
-  if (state.session && x.id === state.session.id) { closePreview(); return; }
-  // While a turn is running, switching would abort it — PREVIEW instead,
-  // and let the user decide (banner button) whether to really switch.
-  if (state.streaming) { await peekSession(x); return; }
-  // While compacting, a queued switch_session would wait out the whole
-  // summary round (tens of seconds, no feedback — the click looked dead)
-  // and the compact's own resync raced the switch afterwards. PREVIEW too;
-  // 真正切换等压缩结束后再点（或并行运行 ↗ 开 tab）。
-  if (state.compacting) { await peekSession(x); return; }
+  if (state.session && x.id === state.session.id && state.activeTag === 0) { closePreview(); return; }
+  // 1) The session already has an engine → just view it.
+  const tab = findTabBySession(x.id);
+  if (tab) {
+    if (tab.tag === state.activeTag) { paint(); return; }
+    await switchTab(tab.tag);
+    if (!quiet) appendSystem(state, `已切换到会话 ${x.name || x.id.slice(0, 8)}${state.streaming ? '（运行中）' : ''}`);
+    paint();
+    return;
+  }
+  // 2) No engine yet. While the current view runs, its engine must keep
+  //    running: open the target in a new (hidden) tab. The SSE tag routing
+  //    keeps feeding the old tab's busy spinner while we watch the new one.
+  if (state.streaming || state.compacting) {
+    await openTab({ path: x.path });
+    if (!quiet) appendSystem(state, `已进入会话 ${x.name || x.id.slice(0, 8)}${state.streaming ? '（运行中）' : ''}`);
+    paint();
+    return;
+  }
+  // 3) Idle current view: if we are on a hidden tab, return to the boot
+  //    engine and drop the idle tab (it would otherwise leak engines).
+  if (state.activeTag !== 0) {
+    const oldTag = state.activeTag;
+    state.activeTag = 0;
+    state.messages = [];
+    await rpc('close_tab', { tag: oldTag });
+    reduce(state, { type: 'tab_closed', tag: oldTag });
+  }
   const r1 = await rpc('switch_session', { name: x.path }); // pi rpc: `name` carries the path
   if (!r1.success) { paint(); return; }
   localStorage.setItem('zpi.session', x.id);
@@ -443,6 +478,9 @@ async function selectSession(x, quiet) {
   if (r2.success) reduce(state, r2);
   const r3 = await rpc('get_state');
   if (r3.success) reduce(state, r3);
+  // tab 0's engine now carries this session — keep the mapping fresh even
+  // when the backend session event raced ahead of these RPCs.
+  if (state.tabs[0]) state.tabs[0].sessionId = x.id;
   if (!quiet) appendSystem(state, `已切换到会话 ${x.name || x.id.slice(0, 8)}`);
   paint();
 }
@@ -493,6 +531,19 @@ let appliedThemeName = undefined; // last theme actually applied to the DOM
 // advances (paint() is otherwise event-driven; SSE can be quiet during a
 // long tool call). Stops itself when streaming ends.
 let workTimer = null;
+// pi's braille working spinner (src/ui/spinner.zig BRAILLE_FRAMES): drives
+// every .sess-run in the sidebar AND the header working-indicator glyph.
+const BRAILLE_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+let brailleIdx = 0;
+setInterval(() => {
+  if (document.hidden) return; // background tab: skip the DOM churn
+  brailleIdx = (brailleIdx + 1) % BRAILLE_FRAMES.length;
+  const f = BRAILLE_FRAMES[brailleIdx];
+  for (const el of document.querySelectorAll('.sess-run')) el.textContent = f;
+  const wiSpin = document.querySelector('#working-indicator .spin');
+  if (wiSpin && !document.getElementById('working-indicator')?.hidden) wiSpin.textContent = f;
+}, 120);
+
 function syncWorkTimer() {
   if (state.streaming && workTimer === null) {
     workTimer = setInterval(() => { if (!state.streaming) { clearInterval(workTimer); workTimer = null; return; } paint(); }, 1000);

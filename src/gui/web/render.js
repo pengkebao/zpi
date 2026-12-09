@@ -489,26 +489,13 @@ export class Renderer {
   }
 
   tabs() {
-    const s = this.state;
+    // Tab strip is GONE from the UX: sessions are switched in the sidebar,
+    // a running session keeps its (hidden) engine and shows the spinner on
+    // its sidebar row. The tab machinery itself stays (state.tabs,
+    // switchTab, per-tag SSE routing) — we just never show the pills.
     const bar = this.el.tabBar;
     if (!bar) return;
-    const key = s.tabs.map((t) => t.tag + ':' + (s.tabBusy[t.tag] ? 'b' : 'i')).join('|') + '|' + s.activeTag;
-    if (bar.dataset.key === key) return;
-    bar.dataset.key = key;
-    bar.textContent = '';
-    if (s.tabs.length <= 1) { bar.hidden = true; return; }
-    bar.hidden = false;
-    for (const t of s.tabs) {
-      const b = this.doc.createElement('button');
-      b.type = 'button';
-      b.className = 'tab' + (t.tag === s.activeTag ? ' active' : '');
-      const busy = s.tabBusy[t.tag];
-      b.innerHTML = '<span class="dot' + (busy ? ' busy' : '') + '"></span><span class="tn"></span><span class="tx">×</span>';
-      b.querySelector('.tn').textContent = t.name;
-      b.querySelector('.tx').addEventListener('click', (e) => { e.stopPropagation(); this.onCloseTab && this.onCloseTab(t.tag); });
-      b.addEventListener('click', () => this.onSwitchTab && this.onSwitchTab(t.tag));
-      bar.appendChild(b);
-    }
+    bar.hidden = true;
   }
 
   chrome() {
@@ -679,11 +666,20 @@ export class Renderer {
     const nav = this.el.sessions;
     const s = this.state;
     const projects = s.projects && s.projects.length ? s.projects : null;
+    // Which sessions are RUNNING (their tab's turn is live): the sidebar
+    // row shows a braille spinner instead of the delete ×.
+    const busyIds = new Set();
+    for (const t of s.tabs) {
+      if (s.tabBusy[t.tag] && t.sessionId) busyIds.add(t.sessionId);
+    }
+    window.__busyIds = [...busyIds]; window.__tabs = s.tabs; window.__tabBusy = s.tabBusy;
+    const busyKey = [...busyIds].join(',');
     const key = (projects
       ? projects.map((p) => p.cwd + ':' + p.sessions.map((x) => x.id).join(',')).join(';')
       : s.sessions.map((x) => x.id).join('|'))
       + '|' + (s.session?.id || '')
-      + '|' + Object.keys(s.openProjects || {}).join(',');
+      + '|' + Object.keys(s.openProjects || {}).join(',')
+      + '|' + busyKey;
     if (nav.dataset.key === key) return;
     nav.dataset.key = key;
     nav.textContent = '';
@@ -707,17 +703,29 @@ export class Renderer {
       row.appendChild(b);
       // A click anywhere else on the row (padding, a programmatic row.click())
       // selects too — the row used to BE the button, keep that contract.
-      const del = d.createElement('button');
-      del.type = 'button';
-      del.className = 'sess-del';
-      del.title = '删除此会话';
-      del.setAttribute('aria-label', '删除会话 ' + title);
-      del.textContent = '×';
-      del.addEventListener('click', (e) => {
-        e.stopPropagation();
-        this.onDeleteSession && this.onDeleteSession(x);
-      });
-      row.appendChild(del);
+      if (busyIds.has(x.id)) {
+        // Running: the × becomes pi's braille working spinner. No delete
+        // while a turn is live; clicking does nothing (the row switches to
+        // the live view like any other session).
+        const run = d.createElement('span');
+        run.className = 'sess-run';
+        run.title = '正在运行';
+        run.setAttribute('aria-label', '会话 ' + title + ' 正在运行');
+        run.textContent = '⠋';
+        row.appendChild(run);
+      } else {
+        const del = d.createElement('button');
+        del.type = 'button';
+        del.className = 'sess-del';
+        del.title = '删除此会话';
+        del.setAttribute('aria-label', '删除会话 ' + title);
+        del.textContent = '×';
+        del.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.onDeleteSession && this.onDeleteSession(x);
+        });
+        row.appendChild(del);
+      }
       row.addEventListener('click', (e) => {
         if (e.target.closest('button')) return; // main / delete handle themselves
         this.onSelectSession && this.onSelectSession(x);

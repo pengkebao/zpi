@@ -1468,13 +1468,20 @@ pub const Session = struct {
                 // (pi: the outer loop continues with followUpQueue.drain();
                 // mode "all" takes them all at once, "one-at-a-time" the
                 // oldest).
+                // pi parity (runLoop): remaining STEERING messages also
+                // start a new turn — a steer queued during a single-round
+                // turn (no tool rounds, no injection point) would otherwise
+                // hang until the next manual prompt. They join the context
+                // as REAL user blocks (appendAndRecord + steering_injected
+                // event), exactly like a mid-round injection, so both
+                // transcript and pending-row display stay consistent.
+                self.drainSteeringIntoContext() catch {};
                 const fus = self.drainFollowUpAll() catch &.{};
                 defer {
                     for (fus) |fu| self.alloc.free(fu);
                     self.alloc.free(fus);
                 }
                 if (fus.len > 0) {
-                    // More than one (mode "all"): join like a steering drain.
                     var prompt2: []u8 = fus[0];
                     if (fus.len > 1) {
                         var joined = std.ArrayListUnmanaged(u8).empty;

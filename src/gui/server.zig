@@ -627,7 +627,12 @@ pub const GuiServer = struct {
             return id;
         }
 
-        if (!std.mem.eql(u8, t.string, "set_approval")) return null;
+        if (!std.mem.eql(u8, t.string, "set_approval")) {
+            // Not a server-level command: the id dupe would leak (the
+            // caller only frees a non-null return).
+            self.alloc.free(id);
+            return null;
+        }
         const gate = self.approval orelse {
             const out = std.fmt.allocPrint(self.alloc, "{{\"type\":\"response\",\"id\":\"{s}\",\"command\":\"set_approval\",\"success\":false,\"error\":\"approval not available\"}}", .{id}) catch return id;
             defer self.alloc.free(out);

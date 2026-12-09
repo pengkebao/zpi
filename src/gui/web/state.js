@@ -16,7 +16,7 @@ export const initialState = () => ({
   pendingAssistant: null,  // slot opened by message_start, consumed at message_end
   flushedTextIds: new Set(), // assistant slots whose text was flushed before a tool call (message_end replays must not duplicate them)
   preview: null,           // {path, name, streaming, messages} when PREVIEWING another session (read-only; live turn unaffected)
-  tabs: [{ tag: 0, name: '本页' }], // multi-session tabs; tag 0 = boot session
+  tabs: [{ tag: 0, name: '本页', sessionId: null }], // multi-session tabs; tag 0 = boot session
   activeTag: 0,            // which tab the composer/transcript shows
   tabBusy: {},             // tag -> bool (that tab's turn is running)
   usage: null,             // {input,output,cached,cost,contextTokens,contextWindow,autoCompaction}
@@ -172,10 +172,13 @@ export function reduce(state, ev) {
   // Tagged envelope (multi-session): {"tag":N,"event":{...}}. Events for
   // OTHER tabs only update that tab's busy dot; events for the ACTIVE tag
   // (or untagged legacy/server-level) flow through normally.
-  if (ev.tag != null && ev.event) {
+  // The boot engine's events are untagged — they belong to tag 0. Track its
+  // busy flag the same way so the sidebar's running spinner covers it.
+  const evTag = ev.tag != null ? ev.tag : (ev.event ? 0 : null);
+  if (evTag != null && ev.event) {
     const inner = ev.event;
-    if (inner.type === 'agent_settled') state.tabBusy[ev.tag] = false;
-    if (inner.type === 'agent_start') state.tabBusy[ev.tag] = true;
+    if (inner.type === 'agent_settled') state.tabBusy[evTag] = false;
+    if (inner.type === 'agent_start') state.tabBusy[evTag] = true;
     if (ev.tag !== state.activeTag) {
       // Other tab's events: only busy-dot bookkeeping (and nothing else —
       // its transcript state lives backend-side until the tab is shown).
@@ -187,7 +190,7 @@ export function reduce(state, ev) {
 
     case 'tab_opened': {
       // Server-confirmed new tab: {tag, name, session?}
-      state.tabs.push({ tag: ev.tag, name: ev.name || ('会话 ' + ev.tag) });
+      state.tabs.push({ tag: ev.tag, name: ev.name || ('会话 ' + ev.tag), sessionId: ev.session?.id || null });
       state.activeTag = ev.tag;
       state.messages = [];
       state.session = ev.session || null;
@@ -212,6 +215,9 @@ export function reduce(state, ev) {
 
     case 'session':
       state.session = { id: ev.id, path: null, name: null };
+      // tag 0 (the boot engine) follows the switched session: the sidebar
+      // maps a session to its running indicator via tabs[].sessionId.
+      if (state.tabs[0]) state.tabs[0].sessionId = ev.id;
       return;
 
     case 'agent_start':
@@ -483,7 +489,10 @@ function applyResponse(state, ev) {
       if (data.usage) state.usage = data.usage;
       if (data.queued) state.queued = data.queued;
       else if (data.pendingMessageCount === 0) state.queued = [];
-      if (data.sessionId) state.session = { id: data.sessionId, path: data.sessionFile || null, name: data.sessionName || null, cwd: data.cwd || null };
+      if (data.sessionId) {
+        state.session = { id: data.sessionId, path: data.sessionFile || null, name: data.sessionName || null, cwd: data.cwd || null };
+        if (state.tabs[0]) state.tabs[0].sessionId = data.sessionId;
+      }
       // Lock state (spec §5.3): the server is authoritative on who writes.
       if (data.lock === 'locked') state.lock = { holder: data.lockHolder || null, state: 'locked' };
       else if (data.lock === 'acquired') state.lock = null;

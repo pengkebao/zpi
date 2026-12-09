@@ -349,14 +349,14 @@ test "abort bypasses the job queue: the flag is set before the queued prompt wou
         alloc.destroy(f);
     }
     agent.clearAbort();
-    // Queue a prompt (it would need a provider to actually run; we never
-    // execJob it), then an abort. The abort must NOT sit behind the prompt.
+    // Since dev.46 steer/follow_up execute INLINE (queue ops only take the
+    // queue mutex — never the context), the steer never enters the queue.
+    // The abort must also not sit behind anything.
     f.rpc.submit("{\"type\":\"steer\",\"id\":\"1\",\"message\":\"x\"}");
     f.rpc.submit("{\"type\":\"abort\",\"id\":\"2\"}");
     try std.testing.expect(agent.isAbortedGlobal());
-    // Only the steer is still queued — the abort was handled inline.
-    try std.testing.expectEqual(@as(usize, 1), f.rpc.jobs.items.len);
-    try std.testing.expectEqualStrings("steer", f.rpc.jobs.items[0].type);
+    // Both were handled inline — the job queue stays empty.
+    try std.testing.expectEqual(@as(usize, 0), f.rpc.jobs.items.len);
     agent.clearAbort();
 }
 
