@@ -473,8 +473,19 @@ async function selectSession(x, quiet) {
     paint();
     return;
   }
-  // 3) Idle current view: if we are on a hidden tab, return to the boot
-  //    engine and drop the idle tab (it would otherwise leak engines).
+  // 3) Idle current view: switch the BOOT engine (tag 0) to the target —
+  //    but ONLY if the boot engine itself is idle. Switching a RUNNING
+  //    engine mid-turn corrupts it (the turn keeps writing into the NEW
+  //    session's store) and its busy flag then lands on the freshly
+  //    clicked row — the "spinner jumps to the session I just clicked"
+  //    bug. A busy boot engine routes through openTab like any other.
+  const bootBusy = !!state.tabBusy[0];
+  if (bootBusy) {
+    await openTab({ path: x.path });
+    if (!quiet) appendSystem(state, `已进入会话 ${x.name || x.id.slice(0, 8)}${state.streaming ? '（运行中）' : ''}`);
+    paint();
+    return;
+  }
   if (state.activeTag !== 0) {
     const oldTag = state.activeTag;
     state.activeTag = 0;
@@ -502,8 +513,10 @@ async function newSession(cwd) {
   // Mid-turn: DON'T abort the running task — open the fresh session in a
   // hidden tab (its own engine) and switch there. The old turn keeps
   // running, its sidebar spinner stays live (user request: a new chat must
-  // never kill a running task).
-  if (state.streaming || state.compacting) {
+  // never kill a running task). This also covers "current view idle but
+  // the boot engine busy" (a hidden tab is running): new_session goes to
+  // the boot engine and would corrupt that turn the same way.
+  if (state.streaming || state.compacting || state.tabBusy[0]) {
     await openTab({ ...(cwd ? { cwd } : {}), new_session: true });
     return;
   }

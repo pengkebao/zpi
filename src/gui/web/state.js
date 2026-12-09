@@ -187,6 +187,11 @@ export function reduce(state, ev) {
     if (inner.type === 'session' && inner.id) {
       const tab = state.tabs.find((t) => t.tag === evTag);
       if (tab) tab.sessionId = inner.id;
+      // Handle it here and STOP: recursing with the tag stripped would hit
+      // case 'session' again, whose untagged path writes tab 0 — every
+      // tagged session event double-processed and re-cross-wired the map.
+      if (evTag === state.activeTag) state.session = { id: inner.id, path: null, name: null };
+      return;
     }
     if (evTag !== state.activeTag) {
       // Other tab's events: only busy-dot bookkeeping (and nothing else —
@@ -210,6 +215,7 @@ export function reduce(state, ev) {
           tab = { tag: r.tag, name: (r.sessionId || '').slice(0, 8), sessionId: r.sessionId };
           state.tabs.push(tab);
         }
+        if (tab.sessionId !== r.sessionId) 
         tab.sessionId = r.sessionId || tab.sessionId;
         state.tabBusy[r.tag] = !!r.streaming;
       }
@@ -541,8 +547,8 @@ function applyResponse(state, ev) {
         // from tab N cross-wired the boot engine's mapping and moved the
         // spinner onto the wrong session row.
         const t = state.tabs.find((x) => x.tag === (ev.tag != null ? ev.tag : 0));
-        if (t) t.sessionId = data.sessionId;
-        else if (state.tabs[0] && (ev.tag == null || ev.tag === 0)) state.tabs[0].sessionId = data.sessionId;
+        if (t) { if (t.sessionId !== data.sessionId)  t.sessionId = data.sessionId; }
+        else if (state.tabs[0] && (ev.tag == null || ev.tag === 0)) {  state.tabs[0].sessionId = data.sessionId; }
       }
       // Lock state (spec §5.3): the server is authoritative on who writes.
       if (data.lock === 'locked') state.lock = { holder: data.lockHolder || null, state: 'locked' };
