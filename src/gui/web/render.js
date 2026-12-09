@@ -31,6 +31,7 @@ export class Renderer {
       model: doc.getElementById('model'),
       thinking: doc.getElementById('thinking'),
       approval: doc.getElementById('approval'),
+      queuedBanner: doc.getElementById('queued-banner'),
       input: doc.getElementById('input'),
       send: doc.getElementById('send'),
       composer: doc.getElementById('composer'),
@@ -368,6 +369,35 @@ export class Renderer {
     }
   }
 
+  // pi updatePendingMessagesDisplay: dim "Steering: / Follow-up:" rows
+  // above the editor, each with a ✕ that restores ALL queued messages to
+  // the composer (pi alt+up semantics, via the unqueue RPC).
+  queued(onUnqueue) {
+    const el = this.el.queuedBanner;
+    if (!el) return;
+    const q = this.state.queued || [];
+    if (!q.length) { el.hidden = true; el.textContent = ''; return; }
+    el.hidden = false;
+    el.textContent = '';
+    for (const item of q) {
+      const row = this.doc.createElement('div');
+      row.className = 'queued-row';
+      const tag = this.doc.createElement('span');
+      tag.className = 'q-tag ' + (item.mode === 'follow_up' ? 'q-fu' : 'q-st');
+      tag.textContent = item.mode === 'follow_up' ? 'follow-up' : 'steering';
+      const txt = this.doc.createElement('span');
+      txt.className = 'q-text';
+      txt.textContent = item.text;
+      const x = this.doc.createElement('button');
+      x.className = 'q-x';
+      x.title = '全部退回输入框（= TUI alt+up）';
+      x.textContent = '✕';
+      x.addEventListener('click', () => onUnqueue && onUnqueue());
+      row.append(tag, txt, x);
+      el.appendChild(row);
+    }
+  }
+
   // Keep the transcript pinned to the bottom while late layout settles
   // (history load). Stops after `ms` or as soon as the user scrolls up.
   pinToBottom(ms) {
@@ -540,7 +570,10 @@ export class Renderer {
     const locked = !!s.lock;
     this.el.composer.classList.toggle('disabled', locked || s.zeroModel || !!pv);
     this.el.input.disabled = locked || s.zeroModel || !!pv;
-    this.el.input.placeholder = pv ? '正在预览其它会话（只读）' : locked ? '此会话正在其它窗口中使用' : (s.zeroModel ? '还没有配置模型' : '输入消息…  @ 引用文件 · / 调用 skill · Shift+Enter 换行');
+    this.el.input.placeholder = pv ? '正在预览其它会话（只读）' : locked ? '此会话正在其它窗口中使用' : (s.zeroModel ? '还没有配置模型' : (s.streaming ? '流式中：Enter 插队(steer) · Alt+Enter 排队(follow-up) · Shift+Enter 换行' : '输入消息…  @ 引用文件 · / 调用 skill · Shift+Enter 换行'));
+    // The follow-up queue button only makes sense while a turn is running.
+    const qfu = this.doc.getElementById('queue-fu');
+    if (qfu) qfu.hidden = !s.streaming || !!pv || locked;
     if (this.el.previewBanner) {
       if (pv) {
         const name = pv.name || (pv.path ? (pv.path.split('/').pop() || '').replace(/\.jsonl$/, '').slice(0, 42) : '');

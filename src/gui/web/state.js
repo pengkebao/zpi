@@ -25,6 +25,7 @@ export const initialState = () => ({
   session: null,           // {id, path, name}
   sessions: [],            // [{id, path, timestamp, messageCount, name?, firstMessage?}]
   messages: [],            // rendered transcript: {kind:'user'|'assistant'|'tool'|'system'|'error'|'thinking', ...}
+  queued: [],              // pending steering/follow-up rows [{mode,text}] (pi pendingMessage display)
   models: [],              // [{provider, id}]
   thinkingLevels: [],
   commands: [],            // [{name, desc}]
@@ -412,6 +413,16 @@ export function reduce(state, ev) {
       appendError(state, ev.error?.message || ev.message || JSON.stringify(ev), null);
       return;
 
+    case 'steering_injected': {
+      // The injected message just became a real user block in the live
+      // context. Append it now (resync would also find it, but this paints
+      // instantly) and drop our local pending row.
+      const txt = ev.text || '';
+      state.queued = state.queued.filter((q) => q.text !== txt);
+      appendUser(state, txt, []);
+      return;
+    }
+
     case 'compaction_start':
       // Manual or automatic compaction is summarizing (an LLM round-trip,
       // seconds to tens of seconds): show the busy indicator.
@@ -470,6 +481,8 @@ function applyResponse(state, ev) {
       if (data.isStreaming && !state.streaming) { state.streaming = true; state.workStartedAt = Date.now(); }
       // Usage stats for the footer (pi footer statsLine).
       if (data.usage) state.usage = data.usage;
+      if (data.queued) state.queued = data.queued;
+      else if (data.pendingMessageCount === 0) state.queued = [];
       if (data.sessionId) state.session = { id: data.sessionId, path: data.sessionFile || null, name: data.sessionName || null, cwd: data.cwd || null };
       // Lock state (spec §5.3): the server is authoritative on who writes.
       if (data.lock === 'locked') state.lock = { holder: data.lockHolder || null, state: 'locked' };

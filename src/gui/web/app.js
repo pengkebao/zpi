@@ -342,12 +342,27 @@ async function refreshAll() {
 
 // ---- actions ------------------------------------------------------------
 
-async function send(text) {
+async function send(text, queueMode) {
   // Note: NOT guarded by state.streaming — a prompt that fails after its
-  // agent_start already ran must still surface its error. Double-sends are
-  // impossible anyway: the composer is disabled while streaming.
+  // agent_start already ran must still surface its error.
   if ((!text.trim() && !state.attachments.length) || state.lock || state.zeroModel) return;
   requestNotifPermission(); // US-005: first send is a user gesture → ask once
+  // pi TUI: enter while streaming queues a STEER (injected before the next
+  // LLM request of the running turn); alt+enter queues a FOLLOW-UP (a new
+  // turn after this one ends). Both show as dim pending rows until the
+  // backend reports them as real messages (steering_injected / new turn).
+  if (state.streaming && (queueMode || true)) {
+    const mode = queueMode === 'follow_up' ? 'follow_up' : 'steer';
+    const r = await rpc(mode, { message: text });
+    if (r.success) {
+      state.queued.push({ mode, text });
+      paint();
+    } else {
+      appendError(state, r.error || '排队失败', text);
+      paint();
+    }
+    return;
+  }
   lastPrompt = text;
   appendUser(state, text, state.attachments.map((a) => ({ mime: a.mime, dataUrl: a.dataUrl })));
   // Attach pending images (issue #16): [{data: base64, mime}].
@@ -487,6 +502,18 @@ function syncWorkTimer() {
   }
 }
 
+// pi alt+up: restore every queued steering/follow-up message into the
+// composer (backend 'unqueue' returns and clears the queue).
+async function unqueueAll() {
+  const r = await rpc('unqueue');
+  if (r.success && r.data && r.data.text) {
+    input.value = input.value ? input.value + '\n\n' + r.data.text : r.data.text;
+    autosize();
+  }
+  state.queued = [];
+  paint();
+}
+
 function paint() {
   if (scheduled) return;
   scheduled = true;
@@ -507,6 +534,7 @@ function paint() {
     r.models(state.models, state.model);
     r.thinkingLevels(state.thinkingLevels, state.thinking);
     r.sessions();
+    r.queued(unqueueAll);
     r.changes();
     r.attachments();
     // A tool may have touched a file: if the review pane is open, re-fetch.
@@ -568,10 +596,33 @@ input.addEventListener('keydown', (e) => {
     input.value = '';
     autosize();
     hidePalette();
-    send(v);
+    // pi TUI: alt+enter (web: alt or ctrl+enter) queues a FOLLOW-UP —
+    // a new turn after the current one. Plain enter queues a steer when
+    // streaming, or starts a turn when idle.
+    const queueMode = (e.altKey || e.ctrlKey) && state.streaming ? 'follow_up' : undefined;
+    send(v, queueMode);
   }
 });
-sendBtn.addEventListener('click', () => { if (state.streaming) stop(); else { const v = input.value; input.value = ''; autosize(); send(v); } });
+sendBtn.addEventListener('click', () => {
+  const v = input.value;
+  if (state.streaming) { stop(); return; }  // ■ = abort (unchanged)
+  input.value = ''; autosize();
+  send(v);
+});
+// 排队按钮（streaming 时出现）：把输入框内容作为 follow-up 排队（= alt+enter）
+const queueFuBtn = document.createElement('button');
+queueFuBtn.id = 'queue-fu';
+queueFuBtn.className = 'btn ghost';
+queueFuBtn.hidden = true;
+queueFuBtn.title = '排队为 follow-up（本轮结束后自动开始新轮，相当于 Alt+Enter）';
+queueFuBtn.textContent = '⏭ 排队';
+sendBtn.after(queueFuBtn);
+queueFuBtn.addEventListener('click', () => {
+  const v = input.value;
+  if (!v.trim()) return;
+  input.value = ''; autosize();
+  send(v, 'follow_up');
+});
 
 function autosize() {
   input.style.height = 'auto';

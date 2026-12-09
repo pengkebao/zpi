@@ -997,6 +997,26 @@ pub const Rpc = struct {
         // the HTTP thread, serialized against the agent thread with
         // read_mutex (the agent holds it for the duration of a turn; the
         // getters only hold it for their brief read of context/state).
+        // unqueue must answer while a turn runs (a queued job would run
+        // AFTER the turn ends — useless for "give my message back now").
+        if (std.mem.eql(u8, type_raw, "unqueue")) {
+            self.execJobType(&job, cmdEnum(job.type));
+            self.freeJob(&job);
+            return;
+        }
+        // steer / follow_up too: a job-queued steer would execute only
+        // after the running prompt finishes — exactly when steering is
+        // meaningless. queueSteering/queueFollowUp take only queue_mutex
+        // and never touch the context, so they are safe inline (pi TUI
+        // enqueues them from the watcher thread the same way). This is
+        // also what makes the web's pending row paint instantly: the ok()
+        // response rides the SSE stream right away instead of starving
+        // behind the prompt job for the whole turn.
+        if (std.mem.eql(u8, type_raw, "steer") or std.mem.eql(u8, type_raw, "follow_up")) {
+            self.execJobType(&job, cmdEnum(job.type));
+            self.freeJob(&job);
+            return;
+        }
         if (isReadOnlyCommand(type_raw)) {
             self.read_mutex.lock(self.io) catch {
                 self.fail(job.id, type_raw, "lock unavailable") catch {};
@@ -1017,7 +1037,7 @@ pub const Rpc = struct {
 
     /// Command name → enum (Zig has no string switch).
     pub fn cmdEnum(t: []const u8) enum {
-        prompt, steer, follow_up, abort, clear_queue, new_session, get_state,
+        prompt, steer, follow_up, abort, clear_queue, unqueue, new_session, get_state,
         set_model, cycle_model, get_available_models, set_thinking_level,
         cycle_thinking_level, get_available_thinking_levels, set_steering_mode,
         set_follow_up_mode, compact, set_auto_compaction, bash,
@@ -1032,6 +1052,7 @@ pub const Rpc = struct {
         else if (std.mem.eql(u8, t, "follow_up")) .follow_up
         else if (std.mem.eql(u8, t, "abort")) .abort
         else if (std.mem.eql(u8, t, "clear_queue")) .clear_queue
+        else if (std.mem.eql(u8, t, "unqueue")) .unqueue
         else if (std.mem.eql(u8, t, "new_session")) .new_session
         else if (std.mem.eql(u8, t, "get_state")) .get_state
         else if (std.mem.eql(u8, t, "set_model")) .set_model
@@ -1091,6 +1112,22 @@ pub const Rpc = struct {
             .clear_queue => {
                 const n = s.clearQueue();
                 self.okData(job.id, "clear_queue", self.alloc.dupe(u8, std.fmt.allocPrint(self.alloc, "{d}", .{n}) catch "0") catch "0") catch {};
+            },
+            .unqueue => {
+                // pi alt+up / restoreQueuedMessagesToEditor: return every
+                // queued message to the caller (the web fills the composer).
+                const joined = self.session.restoreQueued();
+                defer if (joined) |j| self.alloc.free(j);
+                var o2 = std.array_list.Managed(u8).init(self.alloc);
+                defer o2.deinit();
+                o2.appendSlice("{\"text\":") catch {};
+                if (joined) |j| {
+                    escape(&o2, j) catch {};
+                } else {
+                    o2.appendSlice("\"\"") catch {};
+                }
+                o2.append('}') catch {};
+                self.okData(job.id, "unqueue", o2.items) catch {};
             },
             .new_session => {
                 self.cmdNewSession(job) catch {};
@@ -1464,6 +1501,26 @@ pub const Rpc = struct {
         const p2 = std.fmt.allocPrint(self.alloc, ",\"pendingMessageCount\":{d}", .{s.queuedPeekLen() + s.followUpCount()}) catch return;
         defer self.alloc.free(p2);
         try o.appendSlice(p2);
+        // Full queue contents (pi updatePendingMessagesDisplay): the web
+        // renders the dim "Steering: / Follow-up:" rows from this, and can
+        // restore them to the composer without a dedicated RPC.
+        {
+            const q = s.queuedPeek();
+            defer {
+                for (q) |qm| self.alloc.free(qm.text);
+                self.alloc.free(q);
+            }
+            try o.appendSlice(",\"queued\":[");
+            for (q, 0..) |qm, i| {
+                if (i > 0) try o.append(',');
+                try o.appendSlice("{\"mode\":\"");
+                try o.appendSlice(if (qm.mode == .steer) "steer" else "follow_up");
+                try o.appendSlice("\",\"text\":");
+                try escape(&o, qm.text);
+                try o.append('}');
+            }
+            try o.append(']');
+        }
         // Usage block for the web footer (pi footer statsLine: ↑in ↓out R
         // cache-read W cache-write CH% $cost ctx%/window (auto)). Numbers
         // come from the session file's accumulated usage; context tokens

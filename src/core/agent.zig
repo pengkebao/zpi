@@ -577,6 +577,12 @@ pub const Session = struct {
             try self.appendAndRecord(&user_msg);
             const ev_copy = self.alloc.dupe(u8, t) catch continue;
             self.pushTurnEvent(.{ .steering_injected = ev_copy });
+            // Live web clients upgrade their dim "Steering:" pending row to
+            // a real user block on this event (the TUI learns it via the
+            // recorded turn event instead).
+            const esc = self.jsonEscaped(t) catch continue;
+            defer self.alloc.free(esc);
+            self.jsonEvent("{{\"type\":\"steering_injected\",\"text\":\"{s}\",\"role\":\"user\"}}", .{esc});
         }
     }
 
