@@ -467,6 +467,27 @@ pub const Session = struct {
         return true;
     }
 
+    /// Set the thinking level from another thread (GUI <select>). The level
+    /// is captured at the start of every round, so a change made mid-turn
+    /// takes effect at the NEXT round boundary — never mid-request. A staged
+    /// model swap carries the level along, so a later model swap cannot undo
+    /// this change; without a pending swap the plain field is written under
+    /// the swap mutex (the round loop reads it under the same lock).
+    pub fn setThinkingLevel(self: *Session, level: config.ThinkingLevel) void {
+        self.model_mutex.lock(self.io) catch {
+            // Mutex broken (should not happen): best-effort direct write,
+            // same as the pre-mutex behavior.
+            self.thinking_level = level;
+            return;
+        };
+        defer self.model_mutex.unlock(self.io);
+        if (self.pending_model_swap != null) {
+            self.pending_model_swap.?.thinking = level;
+            return;
+        }
+        self.thinking_level = level;
+    }
+
     /// Snapshot of the active (model, thinking level) under the swap mutex —
     /// safe to read from another thread mid-turn. Reports the STAGED model
     /// when a mid-turn swap is pending: from the user's point of view the

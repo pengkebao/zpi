@@ -672,7 +672,6 @@ export class Renderer {
     for (const t of s.tabs) {
       if (s.tabBusy[t.tag] && t.sessionId) busyIds.add(t.sessionId);
     }
-    window.__busyIds = [...busyIds]; window.__tabs = s.tabs; window.__tabBusy = s.tabBusy;
     const busyKey = [...busyIds].join(',');
     const key = (projects
       ? projects.map((p) => p.cwd + ':' + p.sessions.map((x) => x.id).join(',')).join(';')

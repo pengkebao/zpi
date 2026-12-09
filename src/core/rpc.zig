@@ -1022,6 +1022,15 @@ pub const Rpc = struct {
             self.freeJob(&job);
             return;
         }
+        // set_thinking_level / cycle_thinking_level bypass too: the level is
+        // captured at each round boundary, so a mid-turn change applies at
+        // the next round — queueing it would delay that until the turn ENDS
+        // (the GUI's <select> would lie for the rest of the turn).
+        if (std.mem.eql(u8, type_raw, "set_thinking_level") or std.mem.eql(u8, type_raw, "cycle_thinking_level")) {
+            self.execJobType(&job, cmdEnum(job.type));
+            self.freeJob(&job);
+            return;
+        }
         if (isReadOnlyCommand(type_raw)) {
             self.read_mutex.lock(self.io) catch {
                 self.fail(job.id, type_raw, "lock unavailable") catch {};
@@ -1693,18 +1702,29 @@ pub const Rpc = struct {
             self.fail(job.id, "set_thinking_level", lm) catch {};
             return;
         };
-        self.session.thinking_level = lvl;
-        self.ok(job.id, "set_thinking_level") catch {};
+        self.session.setThinkingLevel(lvl);
+        if (self.session.store) |st| st.recordThinkingLevel(lvl.name());
+        const d = std.fmt.allocPrint(self.alloc, "{{\"level\":\"{s}\"}}", .{lvl.name()}) catch null;
+        if (d) |dd| {
+            defer self.alloc.free(dd);
+            self.okData(job.id, "set_thinking_level", dd) catch {};
+        } else self.ok(job.id, "set_thinking_level") catch {};
     }
 
     fn cmdCycleThinking(self: *Rpc, job: *const Job) !void {
         const levels = [_]config.ThinkingLevel{ .off, .low, .medium, .high, .xhigh, .max };
         var idx: usize = 0;
         for (levels, 0..) |l, i| {
-            if (l == self.session.thinking_level) idx = i;
+            if (l == self.session.modelSnapshot().thinking) idx = i;
         }
-        self.session.thinking_level = levels[(idx + 1) % levels.len];
-        self.ok(job.id, "cycle_thinking_level") catch {};
+        const next = levels[(idx + 1) % levels.len];
+        self.session.setThinkingLevel(next);
+        if (self.session.store) |st| st.recordThinkingLevel(next.name());
+        const d2 = std.fmt.allocPrint(self.alloc, "{{\"level\":\"{s}\"}}", .{next.name()}) catch null;
+        if (d2) |dd| {
+            defer self.alloc.free(dd);
+            self.okData(job.id, "cycle_thinking_level", dd) catch {};
+        } else self.ok(job.id, "cycle_thinking_level") catch {};
     }
 
     fn cmdAvailableThinking(self: *Rpc, job: *const Job) !void {
