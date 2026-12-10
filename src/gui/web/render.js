@@ -709,11 +709,17 @@ export class Renderer {
     const projects = s.projects && s.projects.length ? s.projects : null;
     // Which sessions are RUNNING (their tab's turn is live): the sidebar
     // row shows a braille spinner instead of the delete ×.
+    // A session is busy while its turn runs OR while it compacts (a manual
+    // /compact is an LLM round-trip of its own — the row used to go idle for
+    // the whole summary, "压缩中左侧没有显示工作中状态").
     const busyIds = new Set();
+    const compactIds = new Set();
     for (const t of s.tabs) {
-      if (s.tabBusy[t.tag] && t.sessionId) busyIds.add(t.sessionId);
+      if (!t.sessionId) continue;
+      if (s.tabCompacting[t.tag]) compactIds.add(t.sessionId);
+      if (s.tabBusy[t.tag] || s.tabCompacting[t.tag]) busyIds.add(t.sessionId);
     }
-    const busyKey = [...busyIds].join(',');
+    const busyKey = [...busyIds].join(',') + '|' + [...compactIds].join(',');
     const key = (projects
       ? projects.map((p) => p.cwd + ':' + p.sessions.map((x) => x.id).join(',')).join(';')
       : s.sessions.map((x) => x.id).join('|'))
@@ -731,6 +737,7 @@ export class Renderer {
       const d = this.doc;
       const row = d.createElement('div');
       row.className = 'sess' + (x.id === s.session?.id ? ' active' : '');
+      row.dataset.id = x.id; // stable hook for tests / automation
       const title = x.name || x.firstMessage || x.id.slice(0, 8);
       const b = d.createElement('button');
       b.type = 'button';
@@ -748,10 +755,11 @@ export class Renderer {
         // while a turn is live; clicking does nothing (the row switches to
         // the live view like any other session).
         const run = d.createElement('span');
-        run.className = 'sess-run';
-        run.title = '正在运行';
-        run.setAttribute('aria-label', '会话 ' + title + ' 正在运行');
-        run.textContent = '⠋';
+        const compacting = compactIds.has(x.id) && !s.tabBusy[s.tabs.find((t) => t.sessionId === x.id)?.tag];
+        run.className = compacting ? 'sess-run compacting' : 'sess-run';
+        run.title = compacting ? '正在压缩上下文' : '正在运行';
+        run.setAttribute('aria-label', '会话 ' + title + (compacting ? ' 正在压缩上下文' : ' 正在运行'));
+        run.textContent = compacting ? '✂' : '⠋';
         row.appendChild(run);
       } else {
         const del = d.createElement('button');

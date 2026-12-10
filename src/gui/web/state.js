@@ -19,6 +19,14 @@ export const initialState = () => ({
   tabs: [{ tag: 0, name: '本页', sessionId: null }], // multi-session tabs; tag 0 = boot session
   activeTag: 0,            // which tab the composer/transcript shows
   tabBusy: {},             // tag -> bool (that tab's turn is running)
+  // Per-tab busy state is the truth; `streaming` / `compacting` are the ACTIVE
+  // tab's view of it. One global flag leaked session B's compaction into
+  // session A's view (switching back to a WORKING session showed 压缩中).
+  syncViewBusy() {
+    const t = this.activeTag;
+    this.streaming = !!this.tabBusy[t];
+    this.compacting = !!this.tabCompacting[t];
+  },
   tabStartedAt: {},        // tag -> server wall-clock ms the tab's turn began (0 = idle); keeps the 工作中 timer across switches/reloads
   usage: null,             // {input,output,cached,cost,contextTokens,contextWindow,autoCompaction}
   _peekPath: null,         // scratch: path for the in-flight peek_messages rpc
@@ -41,7 +49,8 @@ export const initialState = () => ({
   projects: [],            // [{cwd, name, sessions:[...]}] from list_projects
   openProjects: {},        // cwd -> true when expanded (sidebar tree)
   theme: null,             // {name, appearance, tokens:{...}} from get_state
-  compacting: false,       // a compaction is running (summary generation)
+  compacting: false,       // DERIVED: is the ACTIVE tab's session compacting (see syncViewBusy)
+  tabCompacting: {},       // tag -> bool: that tab's session is compacting (server truth per engine)
   workStartedAt: null,     // Date.now() when the current agent turn began (for the "工作中 x s" indicator)
   pendingNotice: null,     // system line to append after the next resync
   jumpToLatest: false,     // one-shot: scroll to the bottom on the next paint
@@ -180,6 +189,18 @@ export function reduce(state, ev) {
     const inner = ev.event;
     if (inner.type === 'agent_settled') { state.tabBusy[evTag] = false; state.tabStartedAt[evTag] = 0; }
     if (inner.type === 'agent_start') { state.tabBusy[evTag] = true; state.tabStartedAt[evTag] = inner.startedAt || 0; }
+    if (inner.type === 'compaction_start') state.tabCompacting[evTag] = true;
+    if (inner.type === 'compaction_end') state.tabCompacting[evTag] = false;
+    // A busy flag is only useful if the tab knows WHICH session is busy: the
+    // sidebar keys its spinner by sessionId. switch_session returns (and the
+    // view records state.session) before the first prompt's agent_start, so
+    // when a turn starts on the ACTIVE tab make sure the tab's sessionId is
+    // the session the user is looking at — otherwise the spinner landed on
+    // the tab's previous session (or nowhere).
+    if ((inner.type === 'agent_start' || inner.type === 'compaction_start') && evTag === state.activeTag && state.session?.id) {
+      const tab = state.tabs.find((t) => t.tag === evTag);
+      if (tab && tab.sessionId !== state.session.id) tab.sessionId = state.session.id;
+    }
     // A session switch INSIDE a tab updates THAT tab's session id — the
     // event carries the source tag, and mapping it onto tab 0 unconditionally
     // cross-wired the spinner: clicking session B while A ran retargeted
@@ -225,11 +246,13 @@ export function reduce(state, ev) {
         tab.sessionId = r.sessionId || tab.sessionId;
         state.tabBusy[r.tag] = !!r.streaming;
         state.tabStartedAt[r.tag] = r.streaming ? (r.startedAt || 0) : 0;
+        state.tabCompacting[r.tag] = !!r.compacting;
       }
       // Drop busy flags for tags the server no longer knows (closed tabs).
       for (const k of Object.keys(state.tabBusy)) {
-        if (!list.some((r) => String(r.tag) === String(k))) { delete state.tabBusy[k]; delete state.tabStartedAt[k]; }
+        if (!list.some((r) => String(r.tag) === String(k))) { delete state.tabBusy[k]; delete state.tabStartedAt[k]; delete state.tabCompacting[k]; }
       }
+      state.syncViewBusy();
       return;
     }
 
@@ -248,11 +271,14 @@ export function reduce(state, ev) {
       // tab (tag 0 usually) and force a transcript reload.
       state.tabs = state.tabs.filter((t) => t.tag !== ev.tag);
       delete state.tabBusy[ev.tag];
+      delete state.tabStartedAt[ev.tag];
+      delete state.tabCompacting[ev.tag];
       if (state.activeTag === ev.tag) {
         const last = state.tabs[state.tabs.length - 1];
         state.activeTag = last ? last.tag : 0;
         state.messages = [];
         state.preview = null;
+        state.syncViewBusy();
         state.needsResync = true; // reload the now-active tab's transcript
       }
       return;
@@ -266,11 +292,18 @@ export function reduce(state, ev) {
       return;
 
     case 'agent_start':
-      state.streaming = true;
+      // This case only runs for the ACTIVE tab's engine (wrapped events for
+      // other tabs are routed at the top of reduce, and the tagged branch
+      // there has already set tabBusy/tabStartedAt for it).
+      // Derive from the per-tab truth (compaction may overlap a turn).
+      state.syncViewBusy();
       // Server wall-clock of the turn start (turn_started_ms): the timer
       // survives a tab switch + come-back, instead of restarting at zero.
-      state.workStartedAt = Number.isFinite(ev.startedAt) && ev.startedAt > 0 ? ev.startedAt : Date.now();
-      state.tabStartedAt[evTag] = state.workStartedAt;
+      {
+        const t0 = Number.isFinite(ev.startedAt) && ev.startedAt > 0 ? ev.startedAt : Date.now();
+        if (evTag != null) state.tabStartedAt[evTag] = t0;
+        state.workStartedAt = state.tabStartedAt[state.activeTag] || t0;
+      }
       state.pendingAssistant = null;
       state.flushedTextIds.clear();
       return;
@@ -443,13 +476,13 @@ export function reduce(state, ev) {
       return;
 
     case 'agent_end':
-      state.streaming = false;
+      state.syncViewBusy();
       endAssistant(state);
       return;
 
     case 'agent_settled': {
-      state.streaming = false;
-      state.workStartedAt = null;
+      state.syncViewBusy();
+      if (!state.streaming) state.workStartedAt = null;
       // A previewed session finished a background round (settled fires for
       // the CURRENT session only, but the preview banner needs no refresh —
       // the preview is static). Nothing to do here for previews.
@@ -476,7 +509,8 @@ export function reduce(state, ev) {
       return;
 
     case 'error':
-      state.streaming = false;
+      state.syncViewBusy();
+      if (!state.streaming) state.workStartedAt = null;
       appendError(state, ev.error?.message || ev.message || JSON.stringify(ev), null);
       return;
 
@@ -505,12 +539,16 @@ export function reduce(state, ev) {
 
     case 'compaction_start':
       // Manual or automatic compaction is summarizing (an LLM round-trip,
-      // seconds to tens of seconds): show the busy indicator.
-      state.compacting = true;
+      // seconds to tens of seconds). Recorded per tab (the tagged branch
+      // above already did it for wrapped events; this covers the untagged
+      // boot-engine form).
+      state.tabCompacting[state.activeTag] = true;
+      state.syncViewBusy();
       return;
 
     case 'compaction_end':
-      state.compacting = false;
+      state.tabCompacting[state.activeTag] = false;
+      state.syncViewBusy();
       return;
 
     case 'approval_required':
@@ -567,11 +605,23 @@ function applyResponse(state, ev) {
         state.approvalEnabled = !!data.approvalEnabled;
         state.zeroModel = !data.model;
         state.theme = data.theme || null; // null → keep built-in CSS defaults
-        // Page (re)loaded while a turn is mid-flight (or the tab was
-        // switched away and back): take the SERVER's turn-start wall clock
-        // so the 工作中 timer continues from the real start instead of
-        // restarting at zero.
-        if (data.isStreaming && !state.streaming) { state.streaming = true; state.workStartedAt = data.turnStartedAt > 0 ? data.turnStartedAt : Date.now(); }
+        // get_state describes the tab that ISSUED it (rtag). Record THAT
+        // tab's busy state, then refresh the ACTIVE view's derived flags —
+        // a response for a hidden tab must not touch what the user sees.
+        // Page (re)loaded mid-turn, or the tab was switched away and back:
+        // take the SERVER's turn-start wall clock so the 工作中 timer
+        // continues from the real start instead of restarting at zero.
+        // tabBusy is only ever SET here (cleared by agent_settled and by the
+        // authoritative get_running table): a get_state that was answered
+        // just before an agent_start must not wipe the fresh busy flag.
+        if (data.isStreaming) {
+          state.tabBusy[rtag] = true;
+          if (data.turnStartedAt > 0) state.tabStartedAt[rtag] = data.turnStartedAt;
+          else if (!state.tabStartedAt[rtag]) state.tabStartedAt[rtag] = Date.now();
+        }
+        if (data.isCompacting !== undefined) state.tabCompacting[rtag] = !!data.isCompacting;
+        state.syncViewBusy();
+        state.workStartedAt = state.streaming ? (state.tabStartedAt[state.activeTag] || Date.now()) : null;
         // Usage stats for the footer (pi footer statsLine).
         if (data.usage) state.usage = data.usage;
       }
@@ -598,7 +648,8 @@ function applyResponse(state, ev) {
       state.approvalEnabled = !!data?.approvalEnabled;
       return;
     case 'compact':
-      state.compacting = false;
+      state.tabCompacting[rtag] = false;
+      if (isView) state.syncViewBusy();
       // data = {tokensBefore, input, output, cached, cost, contextTokens,
       // contextWindow, autoCompaction} when something was compacted (the
       // same usage block get_state carries). Apply it NOW: the context just

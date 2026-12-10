@@ -746,6 +746,8 @@ pub const GuiServer = struct {
                 out.appendSlice(sid) catch return error.OutOfMemory;
                 out.appendSlice(",\"streaming\":") catch return error.OutOfMemory;
                 out.appendSlice(if (r.session.turn_running.load(.acquire)) "true" else "false") catch return error.OutOfMemory;
+                out.appendSlice(",\"compacting\":") catch return error.OutOfMemory;
+                out.appendSlice(if (r.session.compacting.load(.acquire)) "true" else "false") catch return error.OutOfMemory;
                 out.appendSlice(",\"startedAt\":") catch return error.OutOfMemory;
                 const t0 = r.session.turn_started_ms.load(.acquire);
                 out.appendSlice(std.fmt.bufPrint(&nbuf, "{d}", .{t0}) catch "0") catch return error.OutOfMemory;
@@ -768,6 +770,8 @@ pub const GuiServer = struct {
             out.appendSlice(sid) catch return error.OutOfMemory;
             out.appendSlice(",\"streaming\":") catch return error.OutOfMemory;
             out.appendSlice(if (slot.rpc.session.turn_running.load(.acquire)) "true" else "false") catch return error.OutOfMemory;
+            out.appendSlice(",\"compacting\":") catch return error.OutOfMemory;
+            out.appendSlice(if (slot.rpc.session.compacting.load(.acquire)) "true" else "false") catch return error.OutOfMemory;
             out.appendSlice(",\"startedAt\":") catch return error.OutOfMemory;
             const t0 = slot.rpc.session.turn_started_ms.load(.acquire);
             out.appendSlice(std.fmt.bufPrint(&nbuf, "{d}", .{t0}) catch "0") catch return error.OutOfMemory;

@@ -296,6 +296,12 @@ pub const Session = struct {
     /// True while this session's turn (prompt round loop) is running; read
     /// cross-thread by RPC get_state for THIS session only.
     turn_running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// True while a (manual or automatic) compaction is summarizing. Read
+    /// cross-thread by RPC get_state / the GUI's get_running, exactly like
+    /// turn_running — the web UI needs it PER SESSION (the sidebar spinner
+    /// and the composer status tag are per tab; one global flag made session
+    /// B's compaction leak into session A's view).
+    compacting: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Wall-clock ms (ss.nowMs) when the current turn started; 0 when idle.
     /// The web GUI derives the `工作中 Xs` timer from it after a session
     /// switch / page reload, instead of restarting the timer at zero.
@@ -1170,6 +1176,8 @@ pub const Session = struct {
     }
 
     pub fn runCompactionReasoned(self: *Session, custom: ?[]const u8, reason: []const u8) !?ss.CompactionInfo {
+        self.compacting.store(true, .release);
+        defer self.compacting.store(false, .release);
         self.jsonEvent("{{\"type\":\"compaction_start\",\"reason\":\"{s}\"}}", .{reason});
         defer self.jsonEvent("{{\"type\":\"compaction_end\",\"reason\":\"{s}\"}}", .{reason});
         if (events.getGlobal()) |bus| bus.emit(.compaction);

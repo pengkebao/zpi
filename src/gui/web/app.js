@@ -67,9 +67,10 @@ async function openTab(opts) {
   // get_state reset state.streaming for the NEW tab; the previous view's
   // busy state lives on in tabBusy (its engine keeps running). Recompute
   // like switchTab does, so the composer never steers into an idle engine.
-  const busyNew = !!state.tabBusy[state.activeTag];
-  if (busyNew && !state.streaming) { state.streaming = true; state.workStartedAt = state.tabStartedAt[state.activeTag] || Date.now(); }
-  else if (!busyNew && state.streaming) { state.streaming = false; state.workStartedAt = null; }
+  // Per-tab truth → the view's streaming/compacting (a new tab starts idle,
+  // but a tab opened onto a session whose engine is mid-turn is not).
+  state.syncViewBusy();
+  state.workStartedAt = state.streaming ? (state.tabStartedAt[state.activeTag] || Date.now()) : null;
   paint();
 }
 
@@ -88,12 +89,12 @@ async function switchTab(tag) {
   if (r2.success) reduce(state, r2);
   const r3 = await rpc('get_state');
   if (r3.success) reduce(state, r3);
-  // The header 工作中 indicator is the ACTIVE tab's: restore it from the
-  // per-tab busy map (get_state resets state.streaming unconditionally —
-  // switching away from a streaming tab used to show stale/spurious busy).
-  const busy = !!state.tabBusy[tag];
-  if (busy && !state.streaming) { state.streaming = true; state.workStartedAt = state.tabStartedAt[tag] || Date.now(); }
-  else if (!busy && state.streaming) { state.streaming = false; state.workStartedAt = null; }
+  // The composer status tag shows the ACTIVE tab's state, derived from the
+  // per-tab maps: session A working while session B compacts must show
+  // 工作中 when the user switches back to A (one global `compacting` flag
+  // used to leak B's compaction into A's view).
+  state.syncViewBusy();
+  state.workStartedAt = state.streaming ? (state.tabStartedAt[tag] || Date.now()) : null;
   paint();
 }
 
@@ -586,7 +587,7 @@ setInterval(() => {
   if (document.hidden) return; // background tab: skip the DOM churn
   brailleIdx = (brailleIdx + 1) % BRAILLE_FRAMES.length;
   const f = BRAILLE_FRAMES[brailleIdx];
-  for (const el of document.querySelectorAll('.sess-run')) el.textContent = f;
+  for (const el of document.querySelectorAll('.sess-run:not(.compacting)')) el.textContent = f;
   const csSpin = document.querySelector('#composer-status:not([hidden]) .spin');
   if (csSpin) csSpin.textContent = f;
 }, 120);

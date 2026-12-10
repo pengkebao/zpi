@@ -142,6 +142,9 @@ button, select, textarea, input { font: inherit; color: inherit; }
    visible (not hover-only) so a live session is obvious at a glance. */
 .sess-run { flex: 0 0 auto; width: 26px; display: flex; align-items: center; justify-content: center; align-self: stretch; color: var(--accent); font-family: var(--mono); font-size: 14px; -webkit-text-stroke: 1px var(--accent); animation: zpi-run-pulse 1.6s ease-in-out infinite; }
 @keyframes zpi-run-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+/* Compacting: a scissors glyph instead of the braille spinner (pi's
+   "✂ Context compacted"), same breathing so the row still reads as live. */
+.sess-run.compacting { -webkit-text-stroke: 0; font-family: var(--sans); font-size: 13px; }
 @media (prefers-reduced-motion: reduce) { .sess-run { animation: none; } }
 .sess .t { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sess .m { display: block; font-family: var(--mono); font-size: 10.5px; color: var(--dim); margin-top: 2px; }
