@@ -195,6 +195,31 @@ test "toolExposureFor: exact beats pattern, first pattern wins, else server expo
     try std.testing.expectEqualStrings("codemode", srv2.toolExposureFor("anything"));
 }
 
+test "compactSchema cuts descriptions, keeps structure" {
+    const alloc = std.testing.allocator;
+    const verbose = "Labels to associate with this issue. NOTE: Only users with push access can set labels for new issues; labels are silently dropped otherwise, so check the token scope first.";
+    const schema = try std.fmt.allocPrint(alloc,
+        "{{\"type\":\"object\",\"properties\":{{\"labels\":{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}},\"description\":\"{s}\"}},\"kind\":{{\"type\":\"string\",\"enum\":[\"a\",\"b\"],\"description\":\"Short one.\"}}}},\"required\":[\"labels\"]}}",
+        .{verbose});
+    defer alloc.free(schema);
+    const compact = mcp.compactSchema(alloc, schema) orelse return error.CompactFailed;
+    defer alloc.free(compact);
+
+    // Structure survives.
+    try std.testing.expect(std.mem.indexOf(u8, compact, "\"enum\":[\"a\",\"b\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, compact, "\"required\":[\"labels\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, compact, "\"items\":{\"type\":\"string\"}") != null);
+    // Long description cut with an ellipsis; short one keeps its text minus the trailing period.
+    try std.testing.expect(std.mem.indexOf(u8, compact, "…") != null);
+    try std.testing.expect(std.mem.indexOf(u8, compact, "check the token scope first") == null);
+    try std.testing.expect(std.mem.indexOf(u8, compact, "\"description\":\"Short one\"") != null);
+    // Strictly smaller.
+    try std.testing.expect(compact.len < schema.len);
+
+    // Unparseable → null (caller falls back to the full schema).
+    try std.testing.expect(mcp.compactSchema(alloc, "not json") == null);
+}
+
 test "addServer/removeServer round-trip" {
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();

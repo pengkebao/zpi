@@ -38,7 +38,7 @@ zpi 把 pi 的完整交互体验 —— 流式 Markdown、差分渲染 TUI、MCP
   - **无轮次上限**（对齐 pi `agent-loop` 的 `while(true)`）：工具轮循环只在模型停止调用工具或用户 ESC 中断时结束，长任务不会被中途切断
 - **失败可见性**（不再静默死回合）：重试 / 自动压缩等恢复提示同时写入转写（灰色 `·` 行，不再 1.5 秒闪没）；回合失败时错误行自动滚入视口（钉底跟随），并持久化为会话条目——重启后红色内联重放，事后可追溯
 - MCP 客户端：stdio + HTTP 传输、OAuth 登录、工具注册与热重载、`zpi mcp add/remove/list` 全套管理
-- **MCP 工具按需加载**（对齐 pi 1.9 Codemode 的上下文优化）：服务器默认 `exposure: codemode`/`deferred` 时工具**不进请求**，`tool_search`（BM25，自动激活）按需搜出并加载——实测 40 个 MCP 工具的 schema 从每请求 ~11.6K token 降到 ~0.9K；`toolExposure` 支持按工具名/`*` 模式单独覆盖（常用工具设 `direct` 直接声明，其余走搜索）
+- **MCP 工具按需加载**（对齐 pi 1.9 Codemode 的上下文优化）：服务器默认 `exposure: codemode`/`deferred` 时工具**不进请求**，`tool_search`（BM25，自动激活）按需搜出并加载——实测 40 个 MCP 工具的 schema 从每请求 ~11.6K token 降到 ~0.9K；加载后的声明用 **summary 模式**（pi `api()` 同款：描述只留首句、参数注释截到 120 字符，结构原样），每个工具再省 ~40%；`toolExposure` 支持按工具名/`*` 模式单独覆盖（常用工具设 `direct` 走完整声明，其余走搜索）
 - 技能（Skills）与提示模板（Prompts）：pi 同款发现机制与 `SKILL.md` 格式；`/skill:name` 调用时**完整技能体发给模型，但转写只占一行** `[skill] name (ctrl+o to expand)`——点击或 Ctrl+O 才展开正文（对齐 pi `SkillInvocationMessageComponent`，不再把整个 SKILL.md 刷屏）；**会话列表预览智能折叠**：`/skill:name` 提交后首条 user 消息是整块 `<skill>` XML，会话列表自动折叠为 `skill: <name>`（裸调用）或用户实际输入的参数（带 args），不再显示一大坨 SKILL.md 头
 - 事件总线 + hooks.json 钩子（session_start / pre_tool_call / post_tool_call / compaction）
 - **per-model thinking 默认值**（pi `modelThinkingLevels`）：`/settings` → Default thinking level per model，为每个模型单独设默认档位，切模型时优先于 models.json
@@ -220,7 +220,7 @@ zig test src/tools/image_resize.zig   #  32  缩放 + 重编码 + 尺寸注记
 zig test src/ui/keys.zig              #  20  按键 / 鼠标 / Kitty 协议序列解析
 zig test test_openai.zig              #  11  SSE 协议解析
 zig test src/ui/theme.zig             #   9  主题引擎
-zig test test_mcp.zig                 #  11  MCP 客户端（含 toolExposure）
+zig test test_mcp.zig                 #  12  MCP 客户端（toolExposure / schema 压缩）
 zig test test_tool_search.zig         #  13  tool_search（BM25 / 按需加载 / 首句摘要）
 zig test test_ss_list.zig             #   7  会话列表
 zig test src/ai/stream_guard.zig      #   5  流式看门狗（空闲 / data-line / 回绕）

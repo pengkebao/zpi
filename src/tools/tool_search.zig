@@ -22,9 +22,6 @@ const mcp = @import("../core/mcp.zig");
 
 pub const TOOL_SEARCH_TOOL_NAME = "tool_search";
 pub const DEFAULT_TOOL_SEARCH_LIMIT = 8;
-/// A search hit's summary is cut with an ellipsis past this many characters
-/// (pi `HIT_DESCRIPTION_CHARS`).
-pub const HIT_DESCRIPTION_CHARS = 600;
 
 /// Whether a tool with this exposure can be found/loaded by `tool_search`.
 pub fn isSearchable(exposure: []const u8) bool {
@@ -528,48 +525,6 @@ const SEARCH_SCHEMA =
     \\{"type":"object","properties":{"query":{"type":"string","description":"Search query for deferred tools."},"limit":{"type":"number","description":"Maximum number of tools to return. Defaults to 8."}},"required":["query"]}
 ;
 
-// First sentence of a description (pi `firstSentence()`): up to the first
-// period followed by whitespace, or the first line. "e.g." does not end it.
-// Cut with an ellipsis past `max` characters so a verbose MCP description
-// cannot flood the tool result.
-fn firstSentence(alloc: std.mem.Allocator, description: []const u8, max: usize) Error![]u8 {
-    const trimmed = std.mem.trim(u8, description, " \t\r\n");
-    if (trimmed.len == 0) return alloc.dupe(u8, "");
-    // Scan for a sentence end (pi `firstSentence()`): a '.' only ends the
-    // sentence when the next char is whitespace (so "e.g. this" continues),
-    // and a newline always does.
-    var end: usize = trimmed.len;
-    var i: usize = 0;
-    while (i < trimmed.len) : (i += 1) {
-        const c = trimmed[i];
-        if (c == '\n') {
-            end = i;
-            break;
-        }
-        if (c == '.') {
-            if (i + 1 >= trimmed.len) {
-                end = i + 1;
-                break;
-            }
-            const next = trimmed[i + 1];
-            if (next == ' ' or next == '\t' or next == '\n' or next == '\r') {
-                end = i + 1;
-                break;
-            }
-        }
-    }
-    var slice = std.mem.trim(u8, trimmed[0..end], " \t\r\n");
-    if (slice.len > max) {
-        // Cut at the last whitespace before the limit, append an ellipsis.
-        var cut = max;
-        while (cut > 0 and slice[cut] != ' ' and slice[cut] != '\t') cut -= 1;
-        if (cut == 0) cut = max;
-        slice = std.mem.trim(u8, slice[0..cut], " \t\r\n");
-        return std.fmt.allocPrint(alloc, "{s}…", .{slice});
-    }
-    return alloc.dupe(u8, slice);
-}
-
 /// Rank the searchable tools that are not active yet and activate the matches,
 /// so the next model call declares them (pi `searchAndLoad()`).
 pub fn searchAndLoad(registry: *tools.Registry, alloc: std.mem.Allocator, query: []const u8, limit: usize) Error![]Match {
@@ -644,7 +599,7 @@ pub fn runQuery(registry: *tools.Registry, args_json: []const u8, ctx: *tools.Ex
         var desc: []u8 = &[_]u8{};
         for (registry.tools.items) |*t| {
             if (std.mem.eql(u8, t.name, m.name)) {
-                desc = firstSentence(alloc, t.description, HIT_DESCRIPTION_CHARS) catch &[_]u8{};
+                desc = mcp.firstSentence(alloc, t.description, mcp.HIT_DESCRIPTION_CHARS) catch &[_]u8{};
                 break;
             }
         }
@@ -853,6 +808,7 @@ test "tool_search execute loads tools and reports them" {
 
 test "firstSentence: first sentence, abbreviation-safe, capped" {
     const a = testing.allocator;
+    const firstSentence = mcp.firstSentence;
     // Stops at the first period followed by whitespace.
     const s1 = try firstSentence(a, "Look up the weather for a city. Second sentence here.", 600);
     defer a.free(s1);

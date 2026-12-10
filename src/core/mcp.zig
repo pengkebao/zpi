@@ -98,7 +98,129 @@ pub const McpTool = struct {
     description: []const u8,
     /// JSON schema object for the tool's arguments.
     input_schema: []const u8,
+    /// The same schema with every `description` cut to `NOTE_CHARS` (pi
+    /// `api()` summary mode). Declared instead of `input_schema` for tools
+    /// the model discovers through `tool_search`, so a verbose MCP server
+    /// costs a fraction of the schema tokens per request. Structure (type,
+    /// enum, required, items) is untouched; only prose shrinks.
+    input_schema_compact: []const u8 = "",
+    /// `description` reduced to its first sentence (pi summary mode) for the
+    /// declaration of a tool_search-discovered tool: the search result already
+    /// showed the model this sentence, so the rest is pure repetition in every
+    /// later request. Empty when the description is empty.
+    description_summary: []const u8 = "",
 };
+
+/// Longest parameter note kept in a compact schema (pi `NOTE_CHARS`).
+pub const NOTE_CHARS = 120;
+
+/// Longest first-sentence summary kept for a discovered tool's description
+/// (pi `HIT_DESCRIPTION_CHARS`).
+pub const HIT_DESCRIPTION_CHARS = 600;
+
+/// First sentence of a description (pi `firstSentence()`): up to the first
+/// period followed by whitespace, or the first line; cut with `…` past `max`.
+/// "v2.3" and "e.g." do not end it (the dot is followed by a non-space).
+pub fn firstSentence(alloc: std.mem.Allocator, description: []const u8, max: usize) ![]u8 {
+    const trimmed = std.mem.trim(u8, description, " \t\r\n");
+    if (trimmed.len == 0) return alloc.dupe(u8, "");
+    var end: usize = trimmed.len;
+    var i: usize = 0;
+    while (i < trimmed.len) : (i += 1) {
+        const c = trimmed[i];
+        if (c == '\n') {
+            end = i;
+            break;
+        }
+        if (c == '.') {
+            if (i + 1 >= trimmed.len) {
+                end = i + 1;
+                break;
+            }
+            const next = trimmed[i + 1];
+            if (next == ' ' or next == '\t' or next == '\n' or next == '\r') {
+                end = i + 1;
+                break;
+            }
+        }
+    }
+    var slice = std.mem.trim(u8, trimmed[0..end], " \t\r\n");
+    if (slice.len > max) {
+        var cut = max;
+        while (cut > 0 and slice[cut] != ' ' and slice[cut] != '\t') cut -= 1;
+        if (cut == 0) cut = max;
+        slice = std.mem.trim(u8, slice[0..cut], " \t\r\n");
+        return std.fmt.allocPrint(alloc, "{s}…", .{slice});
+    }
+    return alloc.dupe(u8, slice);
+}
+
+/// `schema_json` with every `description` string cut to `NOTE_CHARS`
+/// (whitespace collapsed, trailing period dropped, `…` appended when cut).
+/// Returns the re-serialized JSON, or null when it does not parse.
+/// Structural keys are never touched.
+pub fn compactSchema(alloc: std.mem.Allocator, schema_json: []const u8) ?[]u8 {
+    var p = std.json.parseFromSlice(std.json.Value, alloc, schema_json, .{}) catch return null;
+    defer p.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const root = tryCompact(arena.allocator(), p.value) catch return null;
+    return std.json.Stringify.valueAlloc(alloc, root, .{}) catch null;
+}
+
+/// Deep-copy `v` into `alloc`, shortening `description` strings.
+fn tryCompact(alloc: std.mem.Allocator, v: std.json.Value) !std.json.Value {
+    switch (v) {
+        .object => |o| {
+            var out: std.json.ObjectMap = .{};
+            var it = o.iterator();
+            while (it.next()) |e| {
+                if (std.mem.eql(u8, e.key_ptr.*, "description")) {
+                    const s = switch (e.value_ptr.*) {
+                        .string => |s| s,
+                        else => "",
+                    };
+                    try out.put(alloc, e.key_ptr.*, .{ .string = try shortenNote(alloc, s) });
+                    continue;
+                }
+                try out.put(alloc, e.key_ptr.*, try tryCompact(alloc, e.value_ptr.*));
+            }
+            return .{ .object = out };
+        },
+        .array => |a| {
+            var out: std.json.Array = .init(alloc);
+            for (a.items) |item| try out.append(try tryCompact(alloc, item));
+            return .{ .array = out };
+        },
+        else => return v,
+    }
+}
+
+/// pi `note()`: collapse whitespace, drop the trailing period, cut with `…`
+/// past `NOTE_CHARS`.
+fn shortenNote(alloc: std.mem.Allocator, s: []const u8) ![]const u8 {
+    var buf = std.array_list.Managed(u8).init(alloc);
+    var prev_ws = false;
+    for (std.mem.trim(u8, s, " \t\r\n")) |c| {
+        const ws = c == ' ' or c == '\t' or c == '\n' or c == '\r';
+        if (ws) {
+            if (!prev_ws) try buf.append(' ');
+            prev_ws = true;
+        } else {
+            try buf.append(c);
+            prev_ws = false;
+        }
+    }
+    if (buf.items.len > 0 and buf.items[buf.items.len - 1] == '.') _ = buf.pop();
+    if (buf.items.len > NOTE_CHARS) {
+        var cut: usize = NOTE_CHARS - 1;
+        while (cut > 0 and buf.items[cut] != ' ') cut -= 1;
+        if (cut == 0) cut = NOTE_CHARS - 1;
+        buf.shrinkRetainingCapacity(std.mem.trimEnd(u8, buf.items[0..cut], " ").len);
+        try buf.appendSlice("…");
+    }
+    return buf.items;
+}
 
 /// A live MCP server (its child process + discovered tools).
 pub const Server = struct {
@@ -174,12 +296,7 @@ pub const Server = struct {
         self.stderr = null;
         if (self.line_buf) |b| self.alloc.free(b);
         self.stderr_tail.deinit();
-        for (self.tools) |t| {
-            self.alloc.free(t.full_name);
-            self.alloc.free(t.raw_name);
-            self.alloc.free(t.description);
-            self.alloc.free(t.input_schema);
-        }
+        for (self.tools) |t| freeTool(self.alloc, t);
         self.alloc.free(self.tools);
         if (self.error_msg) |e| self.alloc.free(e);
         if (self.last_error) |e| self.alloc.free(e);
@@ -239,10 +356,17 @@ pub const Server = struct {
             const exposure = self.toolExposureFor(t.raw_name);
             if (std.mem.eql(u8, exposure, "hidden")) continue;
             const active = std.mem.eql(u8, exposure, "direct");
+            // Discovered (codemode/deferred) tools are declared in summary form
+            // when tool_search loads them (pi `api()` summary mode): the search
+            // result already showed the description's first sentence, so the
+            // declaration keeps only that and cuts parameter notes to 120
+            // chars. `direct` tools keep the full form, like built-ins.
+            const schema = if (active or t.input_schema_compact.len == 0) t.input_schema else t.input_schema_compact;
+            const description = if (active or t.description_summary.len == 0) t.description else t.description_summary;
             registry.register(.{
                 .name = t.full_name,
-                .description = t.description,
-                .parameters_json = t.input_schema,
+                .description = description,
+                .parameters_json = schema,
                 .execute = executeMcpTool,
                 .exposure = exposure,
                 .active = active,
@@ -1238,6 +1362,10 @@ pub fn parseTools(alloc: std.mem.Allocator, server_name: []const u8, result_json
         if (schema_owned == null) {
             schema_owned = alloc.dupe(u8, "{}") catch continue;
         }
+        // Compact copies for tool_search-loaded declarations; null on failure
+        // falls back to the full schema / description.
+        const compact_owned: ?[]u8 = compactSchema(alloc, schema_owned.?);
+        const summary_owned: ?[]u8 = firstSentence(alloc, desc, HIT_DESCRIPTION_CHARS) catch null;
 
         const full_name = makeToolName(alloc, server_name, raw) catch continue;
         const raw_name = alloc.dupe(u8, raw) catch continue;
@@ -1247,7 +1375,16 @@ pub fn parseTools(alloc: std.mem.Allocator, server_name: []const u8, result_json
             .raw_name = raw_name,
             .description = desc_owned,
             .input_schema = schema_owned.?,
-        }) catch continue;
+            .input_schema_compact = if (compact_owned) |c| c else "",
+            .description_summary = if (summary_owned) |s| s else "",
+        }) catch {
+            if (compact_owned) |c| alloc.free(c);
+            if (summary_owned) |s| alloc.free(s);
+            alloc.free(full_name);
+            alloc.free(raw_name);
+            alloc.free(desc_owned);
+            continue;
+        };
     }
     return try out.toOwnedSlice();
 }
@@ -1818,13 +1955,19 @@ pub fn parseEntry(alloc: std.mem.Allocator, name: []const u8, entry: std.json.Va
 
 /// Free a `[]McpTool` returned by `parseTools`.
 pub fn freeTools(alloc: std.mem.Allocator, tools_list: *[]McpTool) void {
-    for (tools_list.*) |t| {
-        alloc.free(t.full_name);
-        alloc.free(t.raw_name);
-        alloc.free(t.description);
-        alloc.free(t.input_schema);
-    }
+    for (tools_list.*) |t| freeTool(alloc, t);
     alloc.free(tools_list.*);
+    tools_list.* = &[_]McpTool{};
+}
+
+/// Release one McpTool's owned fields (the struct itself is not owned).
+pub fn freeTool(alloc: std.mem.Allocator, t: McpTool) void {
+    alloc.free(t.full_name);
+    alloc.free(t.raw_name);
+    alloc.free(t.description);
+    alloc.free(t.input_schema);
+    if (t.input_schema_compact.len > 0) alloc.free(t.input_schema_compact);
+    if (t.description_summary.len > 0) alloc.free(t.description_summary);
 }
 
 /// A server entry from an mcp.json file, with its entry re-serialized to a
