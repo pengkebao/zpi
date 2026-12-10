@@ -173,9 +173,13 @@ async function resync() {
 // ---- US-005: turn / approval notifications ------------------------------
 //
 // A system notification fires when the agent finishes a turn (agent_end) or
-// when a tool is waiting for approval, BUT ONLY while the page is hidden
-// (document.hidden) — that's the whole point (phone locked / tab in the
-// background). While visible, the user already sees it, so nothing fires.
+// when a tool is waiting for approval, but only when the user is not looking
+// at the page: hidden (other tab / phone locked / window minimized) OR the
+// window simply lost focus (the zpi window is behind the terminal the user
+// is working in — document.hidden is FALSE there, and the old hidden-only
+// check meant those completions were never announced; "每次对话都问权限，完成
+// 时却什么都没有"). While the page is visible AND focused, the user sees
+// the stream live, so nothing fires.
 //
 // Dedup: agent_start resets the "notified this turn" flag; agent_end fires at
 // most once per turn. Approvals fire per pending tool (keyed by callId) and
@@ -192,6 +196,14 @@ let approvalBannerShown = false;   // in-page fallback banner state
 
 function notifAvailable() {
   return typeof Notification !== 'undefined' && Notification.permission === 'granted';
+}
+
+// Is the user actually LOOKING at the page right now? Hidden covers other
+// tabs / minimized / locked phone; hasFocus covers a visible window sitting
+// BEHIND the active app (the terminal the user is working in) — a common zpi
+// layout where the turn runs unattended even though document.hidden is false.
+function userWatching() {
+  return !document.hidden && document.hasFocus();
 }
 
 // Request permission once, the first time the user sends a message (the
@@ -254,7 +266,7 @@ function onEvent(ev) {
       return;
     case 'agent_end': {
       if (turnNotified) return;
-      if (!document.hidden) return; // visible → user sees it live
+      if (userWatching()) return; // visible + focused → user sees it live
       turnNotified = true;
       fireNotification('zpi 回合完成', lastAssistantText());
       return;
@@ -262,7 +274,7 @@ function onEvent(ev) {
     case 'approval_required': {
       const callId = ev.callId;
       if (approvalNotified.has(callId)) return;
-      if (!document.hidden) return; // visible → user sees the inline prompt
+      if (userWatching()) return; // visible + focused → the inline prompt shows
       approvalNotified.add(callId);
       const fired = fireNotification('zpi 等待审批：' + (ev.name || '工具'), '');
       if (!fired) showApprovalFallbackBanner(ev.name || '工具');
