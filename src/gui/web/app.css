@@ -654,3 +654,17 @@ body.resizing iframe, body.resizing textarea { pointer-events: none; }
 /* Larger dots for the sidebar cell (more room there). */
 .sess-run.zpi-spin { --zpi-spin-dot: 3px; --zpi-spin-gap: 1.5px; align-self: center; }
 @media (prefers-reduced-motion: reduce) { .zpi-spin i { opacity: 0.85; } }
+
+/* ---- tool-result images (read of an image file) --------------------------
+   Shown inline in the tool block like the TUI renders them: a capped
+   thumbnail in the collapsed preview / expanded body, click to zoom. */
+.tool-imgs { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 8px 20px; }
+.tool-img { padding: 0; border: 1px solid var(--line); border-radius: 4px; background: var(--bg-term); cursor: zoom-in; overflow: hidden; display: block; max-width: 100%; }
+.tool-img img { display: block; max-width: 240px; max-height: 160px; width: auto; height: auto; }
+.tool-img:hover { border-color: var(--accent-dim); }
+.tprev .tool-img { margin: 2px 0; }
+.lightbox { position: fixed; inset: 0; z-index: 1000; background: rgba(0, 0, 0, 0.85); display: flex; align-items: center; justify-content: center; cursor: zoom-out; padding: 24px; }
+.lightbox[hidden] { display: none; }
+.lightbox img { max-width: 100%; max-height: 100%; object-fit: contain; cursor: zoom-in; border-radius: 2px; }
+.lightbox.full { cursor: auto; overflow: auto; display: block; }
+.lightbox.full img { max-width: none; max-height: none; cursor: zoom-out; margin: 24px auto; }

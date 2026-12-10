@@ -77,6 +77,15 @@ export class Renderer {
         if (up) markUser();
         else if (t0.scrollHeight - t0.scrollTop - t0.clientHeight < 40) decay();
       }, { passive: true });
+      // Tool-result thumbnails (collapsed previews are innerHTML): open the
+      // lightbox on click, and never let it bubble to the tool header.
+      t0.addEventListener('click', (ev) => {
+        const btn = ev.target.closest && ev.target.closest('.tool-img');
+        if (!btn) return;
+        ev.stopPropagation();
+        const img = btn.querySelector('img');
+        if (img) openLightbox(this.doc, img.src);
+      });
     }
   }
 
@@ -357,7 +366,10 @@ export class Renderer {
       node.querySelector('.dur').textContent = item.dur != null ? `Took ${(item.dur / 1000).toFixed(1)}s` : '';
       this.renderedText.set(item.id, key);
     }
-    if (this.expanded.has(item.callId)) this.patchToolBody(item, node);
+    // Always sync the fold: the collapse path used to skip this (the key
+    // guard had already refreshed the header, so the caret flipped back to ▸
+    // while the body stayed open — "展开后收不起来").
+    this.patchToolBody(item, node);
   }
 
   patchToolBody(item, node) {
@@ -367,8 +379,32 @@ export class Renderer {
     head.setAttribute('aria-expanded', String(open));
     body.hidden = !open;
     if (!open) return;
+    // Rebuild only when the CONTENT changed: a paint that only moved the
+    // caret (or a timer tick) must not wipe the body, or the user's scroll
+    // position inside it resets on every frame.
+    const bodyKey = `${item.status}|${item.args}|${item.output || ''}`;
+    if (body.dataset.key === bodyKey) return;
+    body.dataset.key = bodyKey;
     const d = this.doc;
     body.textContent = '';
+    if (item.images && item.images.length) {
+      const wrap = d.createElement('div');
+      wrap.className = 'tool-imgs';
+      for (const im of item.images) {
+        const btn = d.createElement('button');
+        btn.type = 'button';
+        btn.className = 'tool-img';
+        const img = d.createElement('img');
+        img.src = `data:${im.mime};base64,${im.data}`;
+        img.alt = im.mime;
+        img.loading = 'lazy';
+        btn.title = '点击放大';
+        btn.appendChild(img);
+        btn.addEventListener('click', (ev) => { ev.stopPropagation(); openLightbox(this.doc, img.src); });
+        wrap.appendChild(btn);
+      }
+      body.appendChild(wrap);
+    }
     const pre = (label, text) => {
       const k = d.createElement('div'); k.className = 'k'; k.textContent = label;
       const p = d.createElement('pre'); p.textContent = text;
@@ -989,6 +1025,44 @@ function diffClass(l) {
 }
 
 // Collapsed preview (pi per-tool rules). Returns '' when nothing to show.
+// Lightbox for tool-result images: one overlay element per document,
+// opened by any .tool-img click (event delegation on the transcript covers
+// the innerHTML-built collapsed previews; the expanded body's buttons call
+// openLightbox directly). Clicking the picture toggles fit-to-screen ↔
+// natural pixels (a zoomed picture scrolls inside the overlay); clicking
+// the backdrop or pressing Esc closes.
+let lightboxEl = null;
+function openLightbox(doc, src) {
+  if (!lightboxEl) {
+    lightboxEl = doc.createElement('div');
+    lightboxEl.className = 'lightbox';
+    lightboxEl.hidden = true;
+    lightboxEl.innerHTML = '<img alt="">';
+    lightboxEl.addEventListener('click', (ev) => {
+      if (ev.target === lightboxEl) { closeLightbox(); return; }
+      lightboxEl.classList.toggle('full');
+    });
+    doc.body.appendChild(lightboxEl);
+    doc.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && !lightboxEl.hidden) closeLightbox(); });
+  }
+  lightboxEl.querySelector('img').src = src;
+  lightboxEl.classList.remove('full');
+  lightboxEl.hidden = false;
+}
+function closeLightbox() { if (lightboxEl) lightboxEl.hidden = true; }
+
+// Inline images of a tool result (read of an image file). Thumbnails are
+// capped; clicking opens the lightbox (see attachImageZoom). dataUrl is
+// built from the base64 the backend sends.
+function toolImagesHtml(item) {
+  const imgs = item.images || [];
+  if (!imgs.length) return '';
+  return imgs.map((im) => {
+    const src = `data:${im.mime};base64,${im.data}`;
+    return `<button type="button" class="tool-img" data-full="${src}" title="点击放大"><img src="${src}" alt="${tesc(im.mime)}" loading="lazy"></button>`;
+  }).join('');
+}
+
 function toolPreviewHtml(item) {
   const a = argsOf(item.args);
   const out = String(item.output || '');
@@ -1027,7 +1101,12 @@ function toolPreviewHtml(item) {
     const total = ls.length > 10 ? `<span class="mut">, ${ls.length} total</span>` : '';
     return `<pre class="tp">${tesc(ls.slice(0, 10).join('\n'))}</pre>${total}`;
   }
-  if (name === 'read') return ''; // read collapses to header only (TUI)
+  if (name === 'read') {
+    // A read of an image shows the picture itself — TUI parity (the tool
+    // block renders it inline, no need to expand). The text note alone
+    // ("Read image file [image/png]") told the user nothing.
+    return toolImagesHtml(item);
+  }
   if (name === 'grep' || name === 'find' || name === 'ls') {
     if (!out.trim()) return '';
     const max = 8;

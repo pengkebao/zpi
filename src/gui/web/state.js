@@ -126,12 +126,14 @@ export function updateTool(state, id, partial) {
   return t;
 }
 
-export function endTool(state, id, result, isError, durMs) {
+export function endTool(state, id, result, isError, durMs, images) {
   const t = state.messages.find((x) => x.kind === 'tool' && x.callId === id);
   if (!t) return null;
   t.output = result || t.output;
   t.status = isError ? 'failed' : 'done';
   t.dur = durMs;
+  // Images the read tool returned (TUI parity: rendered inline in the block).
+  if (images && images.length) t.images = images;
   return t;
 }
 export function setToolPending(state, callId, name, argsJson) {
@@ -426,7 +428,7 @@ export function reduce(state, ev) {
         }
       }
       if (m.role === 'toolResult') {
-        endTool(state, m.toolCallId, m.content || '', !!m.isError, m.durationMs ?? null);
+        endTool(state, m.toolCallId, m.content || '', !!m.isError, m.durationMs ?? null, m.images || null);
         // A tool (write/edit) may have touched a file → the review pane is
         // stale; app.js re-fetches get_changes if the pane is open.
         state.changesStale = true;
@@ -784,7 +786,11 @@ function fromHistory(messages) {
         }
       }
     } else if (m.role === 'tool' || m.role === 'toolResult') {
-      // History shape: {role:"tool", blocks:[{type:"toolResult", toolCallId, content, isError}]}
+      // History shape: {role:"tool", blocks:[{type:"toolResult", toolCallId, content, isError},
+      //                                    {type:"image", mime, data}]} — an image read by the
+      // read tool is a SIBLING block of the toolResult (pi message shape).
+      const imgs = (m.blocks || []).filter((b) => b.type === 'image' && b.data)
+        .map((b) => ({ mime: b.mime || 'image/png', data: b.data }));
       for (const b of m.blocks || []) {
         if (b.type !== 'toolResult') continue;
         const t = [...out].reverse().find((x) => x.kind === 'tool' && x.callId === b.toolCallId);
@@ -792,6 +798,7 @@ function fromHistory(messages) {
           t.output = b.content || '';
           t.status = b.isError ? 'failed' : 'done';
           if (b.durationMs != null) t.dur = b.durationMs;
+          if (imgs.length) t.images = imgs;
         }
       }
     }

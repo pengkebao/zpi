@@ -2130,10 +2130,28 @@ pub const Session = struct {
                 defer self.alloc.free(id_esc);
                 const content_esc = self.jsonEscaped(tr.content) catch return;
                 defer self.alloc.free(content_esc);
+                // An image read by the read tool rides along as an image
+                // block (same shape get_messages uses), so live clients can
+                // render it inline like the TUI does. Build it once.
+                var img_json: ?[]u8 = null;
+                defer if (img_json) |ij| self.alloc.free(ij);
+                for (m.blocks.items) |ob| switch (ob) {
+                    .image => |img| {
+                        const mime_esc = self.jsonEscaped(img.mime) catch break;
+                        defer self.alloc.free(mime_esc);
+                        const data_esc = self.jsonEscaped(img.data) catch break;
+                        defer self.alloc.free(data_esc);
+                        // jsonEscaped yields the escaped BODY (no quotes): add them.
+                        img_json = std.fmt.allocPrint(self.alloc, ",\"images\":[{{\"mime\":\"{s}\",\"data\":\"{s}\"}}]", .{ mime_esc, data_esc }) catch null;
+                        break;
+                    },
+                    else => {},
+                };
+                const img_part: []const u8 = img_json orelse "";
                 if (tr.duration_ms) |ms| {
-                    self.jsonEvent("{{\"type\":\"message_end\",\"message\":{{\"role\":\"toolResult\",\"toolCallId\":\"{s}\",\"content\":\"{s}\",\"isError\":{},\"durationMs\":{d}}}}}", .{ id_esc, content_esc, tr.is_error, ms });
+                    self.jsonEvent("{{\"type\":\"message_end\",\"message\":{{\"role\":\"toolResult\",\"toolCallId\":\"{s}\",\"content\":\"{s}\",\"isError\":{},\"durationMs\":{d}{s}}}}}", .{ id_esc, content_esc, tr.is_error, ms, img_part });
                 } else {
-                    self.jsonEvent("{{\"type\":\"message_end\",\"message\":{{\"role\":\"toolResult\",\"toolCallId\":\"{s}\",\"content\":\"{s}\",\"isError\":{}}}}}", .{ id_esc, content_esc, tr.is_error });
+                    self.jsonEvent("{{\"type\":\"message_end\",\"message\":{{\"role\":\"toolResult\",\"toolCallId\":\"{s}\",\"content\":\"{s}\",\"isError\":{}{s}}}}}", .{ id_esc, content_esc, tr.is_error, img_part });
                 }
                 return;
             },

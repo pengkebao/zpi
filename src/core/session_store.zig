@@ -452,7 +452,23 @@ pub fn writeMessageJson(out: *std.array_list.Managed(u8), m: *const msg.Message)
                         }
                         try out.appendSlice(",\"content\":[{\"type\":\"text\",\"text\":");
                         try writeJsonStr(out, tr.content);
-                        try out.appendSlice("}],\"isError\":");
+                        try out.append('}');
+                        // pi: an image read by the read tool is part of the
+                        // SAME message's content. The writer used to drop the
+                        // image block, so the picture was lost on reload AND
+                        // missing from the context replayed to the model on
+                        // the next request.
+                        for (m.blocks.items) |ob| switch (ob) {
+                            .image => |img| {
+                                try out.appendSlice(",{\"type\":\"image\",\"data\":");
+                                try writeJsonStr(out, img.data);
+                                try out.appendSlice(",\"mimeType\":");
+                                try writeJsonStr(out, img.mime);
+                                try out.append('}');
+                            },
+                            else => {},
+                        };
+                        try out.appendSlice("],\"isError\":");
                         try out.appendSlice(if (tr.is_error) "true" else "false");
                         if (tr.duration_ms) |d| {
                             try out.appendSlice(",\"durationMs\":");
@@ -712,6 +728,42 @@ pub fn messageFromJson(alloc: std.mem.Allocator, v: std.json.Value) !msg.Message
         }
         tr.content = try buf.toOwnedSlice();
         try m.blocks.append(.{ .tool_result = tr });
+        // Sibling image blocks (a picture read by the read tool) follow the
+        // result, as in memory. The reader used to drop them, so a reloaded
+        // session lost the picture — and so did the context replayed to the
+        // model on the next request. Same shape as the writer above.
+        if (o.get("content")) |cv| {
+            switch (cv) {
+                .array => |arr| {
+                    for (arr.items) |item| {
+                        switch (item) {
+                            .object => |io| {
+                                const t = if (io.get("type")) |tv| switch (tv) {
+                                    .string => |ts| ts,
+                                    else => "",
+                                } else "";
+                                if (!std.mem.eql(u8, t, "image")) continue;
+                                const data = if (io.get("data")) |dv| switch (dv) {
+                                    .string => |ds| ds,
+                                    else => "",
+                                } else "";
+                                const mime = if (io.get("mimeType")) |mv| switch (mv) {
+                                    .string => |ms| ms,
+                                    else => "",
+                                } else "";
+                                if (data.len == 0 or mime.len == 0) continue;
+                                try m.blocks.append(.{ .image = .{
+                                    .data = try alloc.dupe(u8, data),
+                                    .mime = try alloc.dupe(u8, mime),
+                                } });
+                            },
+                            else => {},
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
     } else {
         return error.UnknownRole;
     }
