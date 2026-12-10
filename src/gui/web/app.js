@@ -578,18 +578,20 @@ async function syncRunning() {
   paint();
 }
 
-// pi's braille working spinner (src/ui/spinner.zig BRAILLE_FRAMES): drives
-// every .sess-run in the sidebar AND the composer status tag's glyph
-// (`── ⠹ 工作中 ──` on the composer's top border).
-const BRAILLE_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-let brailleIdx = 0;
+// Working spinner: a CSS dot ring (see .zpi-spin in app.css) advanced by
+// swapping a frame class every 120ms — the same 10-step cadence as pi's
+// braille spinner, but drawn with real circles so every frame is visibly
+// different in every browser/font (font braille rendered as 1px specks, or
+// with a stroke as one solid block that never changed).
+const SPIN_FRAMES = 10;
+let spinIdx = 0;
 setInterval(() => {
   if (document.hidden) return; // background tab: skip the DOM churn
-  brailleIdx = (brailleIdx + 1) % BRAILLE_FRAMES.length;
-  const f = BRAILLE_FRAMES[brailleIdx];
-  for (const el of document.querySelectorAll('.sess-run:not(.compacting)')) el.textContent = f;
-  const csSpin = document.querySelector('#composer-status:not([hidden]) .spin');
-  if (csSpin) csSpin.textContent = f;
+  spinIdx = (spinIdx + 1) % SPIN_FRAMES;
+  const cls = 'f' + (spinIdx + 1);
+  for (const el of document.querySelectorAll('.sess-run:not(.compacting), #composer-status:not([hidden]) .spin')) {
+    el.className = el.className.replace(/\s*\bf(?:10|[1-9])\b/g, '') + ' ' + cls;
+  }
 }, 120);
 
 function syncWorkTimer() {

@@ -137,14 +137,15 @@ button, select, textarea, input { font: inherit; color: inherit; }
 .sess-del { flex: 0 0 auto; width: 26px; border: 0; background: none; color: var(--dim); font-size: 15px; line-height: 1; cursor: pointer; opacity: 0; transition: opacity .12s; }
 .sess:hover .sess-del, .sess-del:focus-visible { opacity: 1; }
 .sess-del:hover { color: var(--error); background: var(--bg-hover); }
-/* Running session: pi's braille spinner replaces the delete ×. Animated by
+/* Running session: the working spinner replaces the delete ×. Animated by
    the shared frame ticker (spinner.js frames), accent-colored, always
    visible (not hover-only) so a live session is obvious at a glance. */
-.sess-run { flex: 0 0 auto; width: 26px; display: flex; align-items: center; justify-content: center; align-self: stretch; color: var(--accent); font-family: var(--mono); font-size: 14px; -webkit-text-stroke: 1px var(--accent); animation: zpi-run-pulse 1.6s ease-in-out infinite; }
+.sess-run { flex: 0 0 auto; width: 26px; display: flex; align-items: center; justify-content: center; align-self: stretch; color: var(--accent); font-family: var(--mono); font-size: 13px; }
+.sess-run.zpi-spin { --zpi-spin-size: 12px; --zpi-spin-gap: 2.4px; /* the ring itself: sized for the 26px cell */ }
+/* Compacting: a scissors glyph instead of the spinner (pi's "✂ Context
+   compacted"), with the same breathing so the row still reads as live. */
+.sess-run.compacting { font-family: var(--sans); animation: zpi-run-pulse 1.6s ease-in-out infinite; }
 @keyframes zpi-run-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
-/* Compacting: a scissors glyph instead of the braille spinner (pi's
-   "✂ Context compacted"), same breathing so the row still reads as live. */
-.sess-run.compacting { -webkit-text-stroke: 0; font-family: var(--sans); font-size: 13px; }
 @media (prefers-reduced-motion: reduce) { .sess-run { animation: none; } }
 .sess .t { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sess .m { display: block; font-family: var(--mono); font-size: 10.5px; color: var(--dim); margin-top: 2px; }
@@ -367,16 +368,7 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
    opacity breathing is fine on its own (isolated glyph), but next to the
    工作中 text the breathing + frame swap read as blinking, not spinning
    ("看起来是在闪而不是在转动"). TUI parity = pure frame animation. */
-/* Braille dots in the macOS fallback fonts are ~1px specks: adjacent
-   frames differ by ONE dot, which anti-aliasing erases — the spin read as
-   blinking. A 1px text-stroke fattens every dot so each frame is visibly
-   distinct (measured: 10/10 frames told apart at 1x DPR; 4-5 before). */
-.composer-status .spin { color: var(--accent); font-size: 14px; animation: none; -webkit-text-stroke: 1px var(--accent); }
-.composer-status .t { font-variant-numeric: tabular-nums; color: var(--muted); font-weight: 400; }
-/* While the tag is on, the composer's top border renders in accent so the
-   line + tag read as one TUI-style status line. */
-.composer.working { border-top-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
-@media (prefers-reduced-motion: reduce) { .composer-status .spin { animation: none; } }
+.composer-status .spin { color: var(--accent); font-size: 14px; animation: none; }
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-bottom: 6px; font-size: 12px; color: var(--muted); }
 .toolbar .spacer { flex: 1 1 0; min-width: 0; }
 .toolbar .select { flex: 0 1 auto; width: auto; max-width: 48vw; text-overflow: ellipsis; }
@@ -605,3 +597,35 @@ body.resizing iframe, body.resizing textarea { pointer-events: none; }
 .modal-actions .btn:focus-visible, .modal .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) { .modal[open] { animation: none; } }
 
+
+/* ---- working spinner: a CSS-drawn dot ring --------------------------------
+   NOT font braille. The braille glyph depends on the fallback font: in
+   macOS fonts the dots are ~1px specks (adjacent frames differ by one dot,
+   anti-aliasing erased the difference → "it blinks"), and a text-stroke to
+   fatten them merged all eight dots into a solid block (⠿) on some
+   setups — identical every frame → "it does not move at all". Eight real
+   circles around a ring, faded by a rotating mask, render identically
+   everywhere. JS swaps the element CLASS per frame (no layout change). */
+.zpi-spin {
+  --zpi-spin-size: 13px;
+  --zpi-spin-gap: 2.6px;
+  position: relative; display: inline-block; flex: none;
+  width: var(--zpi-spin-size); height: var(--zpi-spin-size);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - var(--zpi-spin-gap)), #000 calc(100% - var(--zpi-spin-gap) + 0.5px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - var(--zpi-spin-gap)), #000 calc(100% - var(--zpi-spin-gap) + 0.5px));
+}
+.zpi-spin::before {
+  content: ''; position: absolute; inset: 0; border-radius: 50%;
+  background: conic-gradient(var(--accent) 0 12.5%, transparent 25% 100%);
+}
+.zpi-spin.f1  { transform: rotate(0deg); }
+.zpi-spin.f2  { transform: rotate(36deg); }
+.zpi-spin.f3  { transform: rotate(72deg); }
+.zpi-spin.f4  { transform: rotate(108deg); }
+.zpi-spin.f5  { transform: rotate(144deg); }
+.zpi-spin.f6  { transform: rotate(180deg); }
+.zpi-spin.f7  { transform: rotate(216deg); }
+.zpi-spin.f8  { transform: rotate(252deg); }
+.zpi-spin.f9  { transform: rotate(288deg); }
+.zpi-spin.f10 { transform: rotate(324deg); }
+@media (prefers-reduced-motion: reduce) { .zpi-spin { transform: none !important; } }

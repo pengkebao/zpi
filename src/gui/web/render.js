@@ -708,7 +708,7 @@ export class Renderer {
     const s = this.state;
     const projects = s.projects && s.projects.length ? s.projects : null;
     // Which sessions are RUNNING (their tab's turn is live): the sidebar
-    // row shows a braille spinner instead of the delete ×.
+    // row shows the working spinner instead of the delete ×.
     // A session is busy while its turn runs OR while it compacts (a manual
     // /compact is an LLM round-trip of its own — the row used to go idle for
     // the whole summary, "压缩中左侧没有显示工作中状态").
@@ -751,7 +751,7 @@ export class Renderer {
       // A click anywhere else on the row (padding, a programmatic row.click())
       // selects too — the row used to BE the button, keep that contract.
       if (busyIds.has(x.id)) {
-        // Running: the × becomes pi's braille working spinner. No delete
+        // Running: the × becomes the working spinner (CSS dot ring). No delete
         // while a turn is live; clicking does nothing (the row switches to
         // the live view like any other session).
         const run = d.createElement('span');
@@ -759,7 +759,12 @@ export class Renderer {
         run.className = compacting ? 'sess-run compacting' : 'sess-run';
         run.title = compacting ? '正在压缩上下文' : '正在运行';
         run.setAttribute('aria-label', '会话 ' + title + (compacting ? ' 正在压缩上下文' : ' 正在运行'));
-        run.textContent = compacting ? '✂' : '⠋';
+        if (compacting) {
+          run.textContent = '✂';
+        } else {
+          run.classList.add('zpi-spin', 'f1');
+          run.textContent = '';
+        }
         row.appendChild(run);
       } else {
         const del = d.createElement('button');
