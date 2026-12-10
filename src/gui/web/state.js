@@ -709,6 +709,16 @@ function applyResponse(state, ev) {
       }
       return;
     case 'set_model':
+    case 'set_theme':
+      // The backend already persisted the choice; the response carries the
+      // resolved colour JSON — apply it immediately (no get_state round-trip).
+      // state.theme is set too so the paint()-level applyTheme (keyed by
+      // theme.name) does not revert us on the next get_state.
+      if (data?.theme) {
+        state.theme = data.theme;
+        if (typeof window !== 'undefined' && window.__r) window.__r.applyTheme(data.theme);
+      }
+      return;
     case 'cycle_model':
       // The response carries the FULL ref now (provider + modelId).
       state.model = data?.provider ? `${data.provider}/${data.modelId}` : (ev.modelId || state.model);

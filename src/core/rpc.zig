@@ -59,7 +59,8 @@ fn isReadOnlyCommand(t: []const u8) bool {
         std.mem.eql(u8, t, "peek_messages") or
         std.mem.eql(u8, t, "list_sessions") or
         std.mem.eql(u8, t, "list_projects") or
-        std.mem.eql(u8, t, "search_files");
+        std.mem.eql(u8, t, "search_files") or
+        std.mem.eql(u8, t, "list_themes");
 }
 
 pub const Rpc = struct {
@@ -957,6 +958,10 @@ pub const Rpc = struct {
         if (std.mem.eql(u8, type_raw, "search_files")) {
             job.text = self.strField(v.value, "query") orelse job.text;
         }
+        // set_theme carries the theme NAME in `theme` (pi settings key).
+        if (std.mem.eql(u8, type_raw, "set_theme")) {
+            job.text = self.strField(v.value, "theme") orelse job.text;
+        }
         job.mode = self.strField(v.value, "mode");
         job.level = self.strField(v.value, "level");
         job.cwd = self.strField(v.value, "cwd");
@@ -1060,7 +1065,7 @@ pub const Rpc = struct {
         get_tree, get_last_assistant_text, set_session_name, get_messages,
         list_sessions, list_projects,
         get_commands, takeover_session, delete_session, get_changes, revert_file, search_files,
-        peek_messages, unknown,
+        peek_messages, list_themes, set_theme, unknown,
     } {
         return if (std.mem.eql(u8, t, "prompt")) .prompt
         else if (std.mem.eql(u8, t, "steer")) .steer
@@ -1099,6 +1104,8 @@ pub const Rpc = struct {
         else if (std.mem.eql(u8, t, "get_changes")) .get_changes
         else if (std.mem.eql(u8, t, "revert_file")) .revert_file
         else if (std.mem.eql(u8, t, "search_files")) .search_files
+        else if (std.mem.eql(u8, t, "list_themes")) .list_themes
+        else if (std.mem.eql(u8, t, "set_theme")) .set_theme
         else .unknown;
     }
 
@@ -1297,6 +1304,16 @@ pub const Rpc = struct {
                 self.cmdSearchFiles(job) catch {};
 
             },
+            .list_themes => {
+
+                self.cmdListThemes(job) catch {};
+
+            },
+            .set_theme => {
+
+                self.cmdSetTheme(job) catch {};
+
+            },
             .unknown => {
                 self.fail(job.id, job.type, "unknown command") catch {};
             },
@@ -1449,6 +1466,142 @@ pub const Rpc = struct {
         const custom = ui_theme.loadCustomTheme(alloc, self.io, themes_dir, name) orelse return null;
         defer ui_theme.deinit(custom, alloc);
         return custom.guiJson(alloc) catch null;
+    }
+
+    /// list_themes: every selectable theme — the two builtins plus each
+    /// `*.json` in `<base_dir>/themes/` — with the ACTIVE one flagged, a
+    /// coarse dark/light appearance for the GUI's data-theme switch, and an
+    /// accent/bg pair for the picker's swatch (the same name resolution as
+    /// themeJson: settings.json wins over the CLI default). Read-only, so it
+    /// answers mid-turn.
+    fn cmdListThemes(self: *Rpc, job: *const Job) !void {
+        const active = self.settingsThemeName(self.alloc) orelse (self.cfg.theme_name orelse "dark");
+        var o = std.array_list.Managed(u8).init(self.alloc);
+        defer o.deinit();
+        try o.appendSlice("{\"themes\":[");
+        var first = true;
+        const dark_json: []u8 = ui_theme.builtin_dark.guiJson(self.alloc) catch self.alloc.dupe(u8, "{}") catch unreachable;
+        defer self.alloc.free(dark_json);
+        const light_json: []u8 = ui_theme.builtin_light.guiJson(self.alloc) catch self.alloc.dupe(u8, "{}") catch unreachable;
+        defer self.alloc.free(light_json);
+        const builtin_list = [_]struct { name: []const u8, json: []u8 }{
+            .{ .name = "dark", .json = dark_json },
+            .{ .name = "light", .json = light_json },
+        };
+        for (builtin_list) |b| {
+            try self.appendThemeEntry(&o, &first, b.name, b.json, std.mem.eql(u8, b.name, active));
+        }
+        const themes_dir = std.fmt.allocPrint(self.alloc, "{s}/themes", .{self.cfg.base_dir}) catch return;
+        defer self.alloc.free(themes_dir);
+        const customs = ui_theme.listCustomThemes(self.alloc, self.io, themes_dir) catch &[_][]u8{};
+        defer {
+            for (customs) |c| self.alloc.free(c);
+            self.alloc.free(customs);
+        }
+        for (customs) |c| {
+            const tj: []u8 = if (ui_theme.loadCustomTheme(self.alloc, self.io, themes_dir, c)) |t| blk: {
+                defer ui_theme.deinit(t, self.alloc);
+                break :blk t.guiJson(self.alloc) catch self.alloc.dupe(u8, "{}") catch unreachable;
+            } else self.alloc.dupe(u8, "{}") catch unreachable;
+            defer self.alloc.free(tj);
+            try self.appendThemeEntry(&o, &first, c, tj, std.mem.eql(u8, c, active));
+        }
+        try o.appendSlice("]}");
+        self.okData(job.id, "list_themes", o.items) catch {};
+    }
+
+    /// One entry of list_themes: copy name/appearance/accent/bg out of the
+    /// theme's guiJson (`{"name":...,"appearance":...,"tokens":{...}}`) —
+    /// the picker only needs the swatch colours, not the full token set.
+    fn appendThemeEntry(self: *Rpc, o: *std.array_list.Managed(u8), first: *bool, name: []const u8, gui_json: []const u8, active: bool) !void {
+        _ = self;
+        if (!first.*) try o.append(',');
+        first.* = false;
+        try o.appendSlice("{\"name\":");
+        try escape(o, name);
+        // Pull appearance + the swatch pair out of the theme JSON. Keys are
+        // plain ASCII; the values are already quoted CSS strings.
+        const appearance = extractJsonString(gui_json, "appearance") orelse "dark";
+        const accent = extractJsonString(gui_json, "accent");
+        const bg = extractJsonString(gui_json, "bg");
+        try o.appendSlice(",\"appearance\":");
+        try escape(o, appearance);
+        if (accent) |a| {
+            try o.appendSlice(",\"accent\":");
+            try escape(o, a);
+        }
+        if (bg) |b| {
+            try o.appendSlice(",\"bg\":");
+            try escape(o, b);
+        }
+        try o.appendSlice(",\"active\":");
+        try o.appendSlice(if (active) "true" else "false");
+        try o.append('}');
+    }
+
+    /// Shallow string scan of one top-level key in a FLAT theme-guiJson
+    /// object (values are CSS strings / quoted names, no nesting below the
+    /// tokens object we care about). Returns the UNQUOTED value; null when
+    /// the key is absent. Good enough for the picker — guiJson is generated,
+    /// not user-written.
+    fn extractJsonString(obj_json: []const u8, key: []const u8) ?[]const u8 {
+        var pat_buf: [64]u8 = undefined;
+        const pat = std.fmt.bufPrint(&pat_buf, "\"{s}\":", .{key}) catch return null;
+        var start = std.mem.indexOf(u8, obj_json, pat) orelse return null;
+        start += pat.len;
+        if (start >= obj_json.len or obj_json[start] != '"') return null;
+        start += 1;
+        const end = std.mem.indexOfScalarPos(u8, obj_json, start, '"') orelse return null;
+        return obj_json[start..end];
+    }
+
+    /// set_theme: switch the GLOBAL pi theme by name (builtin or custom),
+    /// persist it to settings.json (pi /theme semantics — the TUI reads the
+    /// same key on its next start) and answer with the resolved colour JSON
+    /// so the requesting client can apply it immediately. The theme is a
+    /// process-wide setting, not per session.
+    fn cmdSetTheme(self: *Rpc, job: *const Job) !void {
+        const name = job.text orelse {
+            self.fail(job.id, "set_theme", "missing \"theme\"") catch {};
+            return;
+        };
+        // Resolve first: an unknown name must not overwrite settings.json.
+        const resolved: ?[]u8 = blk: {
+            if (std.mem.eql(u8, name, "dark"))
+                break :blk ui_theme.builtin_dark.guiJson(self.alloc) catch null;
+            if (std.mem.eql(u8, name, "light"))
+                break :blk ui_theme.builtin_light.guiJson(self.alloc) catch null;
+            const themes_dir = std.fmt.allocPrint(self.alloc, "{s}/themes", .{self.cfg.base_dir}) catch null;
+            if (themes_dir) |td| {
+                defer self.alloc.free(td);
+                if (ui_theme.loadCustomTheme(self.alloc, self.io, td, name)) |t| {
+                    defer ui_theme.deinit(t, self.alloc);
+                    break :blk t.guiJson(self.alloc) catch null;
+                }
+            }
+            break :blk null;
+        };
+        const tj = resolved orelse {
+            const em = std.fmt.allocPrint(self.alloc, "unknown theme: {s}", .{name}) catch "unknown theme";
+            defer self.alloc.free(em);
+            self.fail(job.id, "set_theme", em) catch {};
+            return;
+        };
+        defer self.alloc.free(tj);
+        // Persist (pi settings "theme"): update cfg.theme_name, then rewrite
+        // settings.json preserving unrelated keys. A TUI started later picks
+        // the theme up from the file.
+        if (self.cfg.theme_name) |old| self.alloc.free(old);
+        self.cfg.theme_name = self.alloc.dupe(u8, name) catch null;
+        self.cfg.persistSettings(self.alloc, self.io) catch {};
+        var o = std.array_list.Managed(u8).init(self.alloc);
+        defer o.deinit();
+        try o.appendSlice("{\"name\":");
+        try escape(&o, name);
+        try o.appendSlice(",\"theme\":");
+        try o.appendSlice(tj);
+        try o.append('}');
+        self.okData(job.id, "set_theme", o.items) catch {};
     }
 
     /// Read the "theme" key of `~/.pi/agent/settings.json` (owned dupe), or

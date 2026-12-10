@@ -849,6 +849,68 @@ window.addEventListener('keydown', (e) => {
   if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'o') { e.preventDefault(); newChatHere(); }
 });
 
+// ---- theme picker -------------------------------------------------------
+// ◐ in the chat header opens a dropdown of every pi theme (dark / light /
+// `~/.pi/agent/themes/*.json`); picking one calls set_theme, which persists
+// to settings.json (the TUI reads the same key) and answers with the resolved
+// colour JSON, applied live by the reducer. list_themes is fetched on OPEN,
+// so a theme dropped into the themes dir shows up without a reload.
+const themeBtn = document.getElementById('theme-btn');
+const themeDrop = document.getElementById('theme-drop');
+let themeOpen = false;
+
+function renderThemeMenu(themes) {
+  themeDrop.textContent = '';
+  for (const t of themes || []) {
+    const b = document.createElement('button');
+    b.className = 'theme-item' + (t.active ? ' active' : '');
+    const sw = document.createElement('span'); sw.className = 'sw';
+    // Swatch previews the theme: accent on top, page background below.
+    // (list_themes flattens the pair to the top level for the picker.)
+    const acc = t.accent || t.tokens?.accent;
+    const bgc = t.bg || t.tokens?.bg;
+    if (acc) sw.style.background = `linear-gradient(135deg, ${acc} 50%, ${bgc || '#0f1113'} 50%)`; else sw.style.background = bgc || 'transparent';
+    const nm = document.createElement('span'); nm.className = 'tname'; nm.textContent = t.name;
+    const ck = document.createElement('span'); ck.className = 'ck'; ck.textContent = '✓';
+    b.append(sw, nm, ck);
+    b.addEventListener('click', async () => {
+      closeThemeMenu();
+      if (t.active) return;
+      const r = await rpc('set_theme', { theme: t.name });
+      if (!r.success) { appendSystem(state, `主题切换失败：${r.error || '?'}`); paint(); }
+    });
+    themeDrop.appendChild(b);
+  }
+}
+
+function closeThemeMenu() {
+  themeOpen = false;
+  themeDrop.hidden = true;
+}
+
+async function openThemeMenu() {
+  themeOpen = true;
+  themeDrop.hidden = false;
+  themeDrop.textContent = '';
+  const loading = document.createElement('div');
+  loading.className = 'theme-item'; loading.style.color = 'var(--dim)';
+  loading.textContent = '加载中…';
+  themeDrop.appendChild(loading);
+  const r = await rpc('list_themes');
+  if (!themeOpen) return; // closed while fetching
+  if (r.success && r.data?.themes) renderThemeMenu(r.data.themes);
+  else { loading.textContent = '读取主题失败'; closeThemeMenu(); }
+}
+
+themeBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (themeOpen) closeThemeMenu(); else openThemeMenu();
+});
+document.addEventListener('click', (e) => {
+  if (themeOpen && !document.getElementById('theme-menu').contains(e.target)) closeThemeMenu();
+});
+window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && themeOpen) closeThemeMenu(); });
+
 // ---- resizable sidebars -----------------------------------------------------
 // The grid reads --side-w / --right-w on :root. Drag the edge handle to
 // change them; persist so the layout sticks across reloads. Clamp so the
