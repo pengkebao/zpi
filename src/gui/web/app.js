@@ -578,7 +578,8 @@ async function syncRunning() {
 }
 
 // pi's braille working spinner (src/ui/spinner.zig BRAILLE_FRAMES): drives
-// every .sess-run in the sidebar AND the header working-indicator glyph.
+// every .sess-run in the sidebar AND the composer status tag's glyph
+// (`── ⠹ 工作中 ──` on the composer's top border).
 const BRAILLE_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 let brailleIdx = 0;
 setInterval(() => {
@@ -586,8 +587,8 @@ setInterval(() => {
   brailleIdx = (brailleIdx + 1) % BRAILLE_FRAMES.length;
   const f = BRAILLE_FRAMES[brailleIdx];
   for (const el of document.querySelectorAll('.sess-run')) el.textContent = f;
-  const wiSpin = document.querySelector('#working-indicator .spin');
-  if (wiSpin && !document.getElementById('working-indicator')?.hidden) wiSpin.textContent = f;
+  const csSpin = document.querySelector('#composer-status:not([hidden]) .spin');
+  if (csSpin) csSpin.textContent = f;
 }, 120);
 
 function syncWorkTimer() {

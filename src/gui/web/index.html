@@ -59,7 +59,6 @@
     <div class="tab-bar" id="tab-bar" hidden></div>
     <div class="chat-head">
       <span class="session-title" id="session-title">新会话</span>
-      <span class="working" id="working-indicator" hidden title="agent 正在处理"><span class="spin" aria-hidden="true">⠋</span>工作中 <span class="t">0s</span></span>
       <span class="spacer"></span>
       <button class="btn ghost icon" id="toggle-right" title="变更审查" aria-label="切换右栏">▤</button>
     </div>
@@ -102,7 +101,11 @@
         </label>
       </div>
       <div class="attachments" id="attachments" hidden></div>
+      <!-- TUI topBorderLine parity: the working/compacting status renders ON
+           the composer's top border (fieldset-legend tag: `── ⠹ 工作中 12s ──`),
+           replacing the old chat-header pill. -->
       <div class="composer" id="composer">
+        <div class="composer-status" id="composer-status" hidden><span class="spin" aria-hidden="true">⠋</span><span class="txt">工作中</span><span class="t">0s</span></div>
         <textarea id="input" rows="1" placeholder="输入消息…  @ 引用文件 · / 调用 skill · Shift+Enter 换行" autocomplete="off" spellcheck="false"></textarea>
         <button class="send" id="send" title="发送" aria-label="发送">➤</button>
       </div>

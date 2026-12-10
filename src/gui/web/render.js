@@ -529,15 +529,30 @@ export class Renderer {
     if (ver) ver.textContent = s.health ? `v${s.health.version}` : '';
     this.el.approval.checked = s.approvalEnabled;
     this.el.send.textContent = s.streaming ? '■' : '➤';
-    // "工作中 x s" next to the session title while a turn runs.
-    const wi = this.doc.getElementById('working-indicator');
-    if (wi) {
-      const on = !!s.streaming;
-      wi.hidden = !on;
+    // TUI-parity status tag ON the composer's top border: `── ⠹ 工作中 12s ──`
+    // while a turn runs, `── ⠹ 压缩上下文中… ──` while a compaction summarizes
+    // (compaction wins: it can run while the turn engine is busy).
+    const cs = this.doc.getElementById('composer-status');
+    if (cs) {
+      const on = !!s.compacting || !!s.streaming;
+      cs.hidden = !on;
+      this.el.composer.classList.toggle('working', on);
       if (on) {
-        const secs = s.workStartedAt ? Math.floor((Date.now() - s.workStartedAt) / 1000) : 0;
-        const el = wi.querySelector('.t');
-        if (el) el.textContent = secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m${secs % 60}s`;
+        const compacting = !!s.compacting;
+        const tEl = cs.querySelector('.t');
+        if (compacting) {
+          cs.querySelector('.txt').textContent = '压缩上下文中…';
+          if (tEl) tEl.hidden = true;
+          cs.title = '正在压缩上下文…';
+        } else {
+          cs.querySelector('.txt').textContent = '工作中';
+          if (tEl) {
+            tEl.hidden = false;
+            const secs = s.workStartedAt ? Math.floor((Date.now() - s.workStartedAt) / 1000) : 0;
+            tEl.textContent = secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m${secs % 60}s`;
+          }
+          cs.title = 'agent 正在处理';
+        }
       }
     }
     this.el.send.className = s.streaming ? 'send stop' : 'send';
