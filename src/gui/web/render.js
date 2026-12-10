@@ -665,12 +665,20 @@ export class Renderer {
       sel.appendChild(o);
     }
     }
-    // `current` is the bare id get_state reports (or a "provider/id" ref
-    // after set_model); match either, preferring the exact ref.
+    // `current` is normally the full "provider/id" ref (get_state.modelRef
+    // / set_model data). Exact match first. The bare-id fallback (older
+    // servers) only applies when it is UNAMBIGUOUS: several providers can
+    // expose the same id, and picking the first suffix match highlighted
+    // the wrong optgroup.
     if (current) {
-      const hit = [...sel.options].find((o) => o.value === current) ||
-        [...sel.options].find((o) => o.value.endsWith('/' + current));
-      if (hit && sel.value !== hit.value) sel.value = hit.value;
+      const opts = [...sel.options];
+      const hit = opts.find((o) => o.value === current);
+      if (hit) {
+        if (sel.value !== hit.value) sel.value = hit.value;
+      } else if (!current.includes('/')) {
+        const suff = opts.filter((o) => o.value.endsWith('/' + current));
+        if (suff.length === 1 && sel.value !== suff[0].value) sel.value = suff[0].value;
+      }
     }
   }
 

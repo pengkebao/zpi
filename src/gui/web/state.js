@@ -558,7 +558,11 @@ function applyResponse(state, ev) {
   switch (command) {
     case 'get_state':
       if (isView) {
-        state.model = data.model || '';
+        // Prefer the full "provider/id" ref (modelRef): several providers
+        // may expose the same id, and a bare id matched the FIRST option
+        // with that suffix — the <select> then highlighted the wrong
+        // optgroup (zai-coding-cn/glm-5.4 selected, GLM/glm-5.4 shown).
+        state.model = data.modelRef || data.model || '';
         state.thinking = data.thinkingLevel || 'off';
         state.approvalEnabled = !!data.approvalEnabled;
         state.zeroModel = !data.model;
@@ -627,7 +631,9 @@ function applyResponse(state, ev) {
       }
       return;
     case 'set_model':
-      state.model = ev.modelId || state.model;
+    case 'cycle_model':
+      // The response carries the FULL ref now (provider + modelId).
+      state.model = data?.provider ? `${data.provider}/${data.modelId}` : (ev.modelId || state.model);
       return;
     case 'get_changes':
       state.changes = data?.changes || [];

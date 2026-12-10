@@ -140,7 +140,7 @@ button, select, textarea, input { font: inherit; color: inherit; }
 /* Running session: pi's braille spinner replaces the delete ×. Animated by
    the shared frame ticker (spinner.js frames), accent-colored, always
    visible (not hover-only) so a live session is obvious at a glance. */
-.sess-run { flex: 0 0 auto; width: 26px; display: flex; align-items: center; justify-content: center; align-self: stretch; color: var(--accent); font-family: var(--mono); font-size: 14px; animation: zpi-run-pulse 1.6s ease-in-out infinite; }
+.sess-run { flex: 0 0 auto; width: 26px; display: flex; align-items: center; justify-content: center; align-self: stretch; color: var(--accent); font-family: var(--mono); font-size: 14px; -webkit-text-stroke: 1px var(--accent); animation: zpi-run-pulse 1.6s ease-in-out infinite; }
 @keyframes zpi-run-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
 @media (prefers-reduced-motion: reduce) { .sess-run { animation: none; } }
 .sess .t { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -364,7 +364,11 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
    opacity breathing is fine on its own (isolated glyph), but next to the
    工作中 text the breathing + frame swap read as blinking, not spinning
    ("看起来是在闪而不是在转动"). TUI parity = pure frame animation. */
-.composer-status .spin { color: var(--accent); font-size: 14px; animation: none; }
+/* Braille dots in the macOS fallback fonts are ~1px specks: adjacent
+   frames differ by ONE dot, which anti-aliasing erases — the spin read as
+   blinking. A 1px text-stroke fattens every dot so each frame is visibly
+   distinct (measured: 10/10 frames told apart at 1x DPR; 4-5 before). */
+.composer-status .spin { color: var(--accent); font-size: 14px; animation: none; -webkit-text-stroke: 1px var(--accent); }
 .composer-status .t { font-variant-numeric: tabular-nums; color: var(--muted); font-weight: 400; }
 /* While the tag is on, the composer's top border renders in accent so the
    line + tag read as one TUI-style status line. */

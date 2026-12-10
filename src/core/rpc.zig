@@ -1480,6 +1480,12 @@ pub const Rpc = struct {
         defer o.deinit();
         try o.appendSlice("{\"model\":");
         try escape(&o, snap.model.id);
+        // Full "provider/id" ref for the web <select>: several providers may
+        // expose the same id, and the bare id alone selected the first match.
+        try o.appendSlice(",\"modelRef\":");
+        try escape(&o, snap.model.provider);
+        try o.append('/');
+        try escape(&o, snap.model.id);
         try o.appendSlice(",\"thinkingLevel\":\"");
         try o.appendSlice(snap.thinking.name());
         try o.appendSlice(if (s.turn_running.load(.acquire)) "\",\"isStreaming\":true,\"isCompacting\":false,\"turnStartedAt\":" else "\",\"isStreaming\":false,\"isCompacting\":false,\"turnStartedAt\":");
@@ -1671,6 +1677,29 @@ pub const Rpc = struct {
             return;
         };
         if (self.session.store) |st| st.recordModelChange(prov, mid);
+        // Respond with the FULL "provider/id" ref: several providers can
+        // expose the same model id (zai-coding-cn/glm-5.4 AND GLM/glm-5.4) —
+        // a bare id made the web <select> highlight the FIRST match, i.e.
+        // the wrong optgroup, after a successful switch. Best-effort (this
+        // function is void): fall back to the plain ok on OOM.
+        blk: {
+            var o = std.array_list.Managed(u8).init(self.alloc);
+            defer o.deinit();
+            o.appendSlice("{\"type\":\"response\"") catch break :blk;
+            if (id) |i| {
+                o.appendSlice(",\"id\":") catch break :blk;
+                escape(&o, i) catch break :blk;
+            }
+            o.appendSlice(",\"command\":") catch break :blk;
+            escape(&o, op) catch break :blk;
+            o.appendSlice(",\"success\":true,\"data\":{\"provider\":") catch break :blk;
+            escape(&o, prov) catch break :blk;
+            o.appendSlice(",\"modelId\":") catch break :blk;
+            escape(&o, mid) catch break :blk;
+            o.appendSlice("}}") catch break :blk;
+            self.emit(o.items);
+            return;
+        }
         self.ok(id, op) catch {};
     }
 
