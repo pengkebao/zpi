@@ -39,9 +39,14 @@ pub const ServerConfig = struct {
     enabled: bool = true,
     description: ?[]const u8 = null,
     /// Tool exposure: "codemode" (pi default), "deferred", "direct", "hidden".
-    /// zpi has no codemode, so codemode/deferred register tools directly; only
-    /// "hidden" suppresses registration.
+    /// zpi has no codemode, so codemode tools (like deferred ones) are not
+    /// declared; `tool_search` (auto-activated) loads them on demand. Only
+    /// "hidden" suppresses registration entirely.
     exposure: ?[]const u8 = null,
+    /// pi `toolExposure`: per-tool exposure overrides. Keys are tool names as
+    /// the server offers them, or patterns with `*`. An exact name wins; among
+    /// patterns the first match wins; otherwise the server's `exposure`.
+    tool_exposure: []const ToolExposure = &[_]ToolExposure{},
     /// "user" or "project" — the file that defined (or overrode) this entry.
     source: []const u8 = "user",
     /// pi 1.8 mcp.json `protocol`: "auto" (default — initialize first, fall
@@ -49,6 +54,40 @@ pub const ServerConfig = struct {
     /// (stateless only, for servers that speak both).
     protocol: ?[]const u8 = null,
 };
+
+/// A `toolExposure` entry: a tool name or `*` pattern, and its exposure.
+pub const ToolExposure = struct {
+    pattern: []const u8,
+    exposure: []const u8,
+};
+
+/// pi `toolPatternRegExp`: `*` matches any characters (including `.` and
+/// `_`); everything else is literal. `get_*` matches `get_me`, `get_all`.
+fn toolPatternMatch(pattern: []const u8, name: []const u8) bool {
+    // Classic iterative wildcard match with a single star backtracking point.
+    var p: usize = 0;
+    var n: usize = 0;
+    var star: ?usize = null;
+    var star_n: usize = 0;
+    while (n < name.len) {
+        if (p < pattern.len and pattern[p] == '*') {
+            star = p;
+            p += 1;
+            star_n = n;
+        } else if (p < pattern.len and pattern[p] == name[n]) {
+            p += 1;
+            n += 1;
+        } else if (star) |s| {
+            p = s + 1;
+            star_n += 1;
+            n = star_n;
+        } else {
+            return false;
+        }
+    }
+    while (p < pattern.len and pattern[p] == '*') p += 1;
+    return p == pattern.len;
+}
 
 /// A tool advertised by a connected server.
 pub const McpTool = struct {
@@ -71,6 +110,7 @@ pub const Server = struct {
     url: ?[]const u8 = null,
     description: ?[]const u8 = null,
     exposure: ?[]const u8 = null,
+    tool_exposure: []const ToolExposure = &[_]ToolExposure{},
     headers: []const EnvVar = &[_]EnvVar{},
     source: []const u8 = "user",
     enabled: bool = true,
@@ -153,12 +193,33 @@ pub const Server = struct {
             self.alloc.free(h.value);
         }
         self.alloc.free(self.headers);
+        for (self.tool_exposure) |te| {
+            self.alloc.free(te.pattern);
+            self.alloc.free(te.exposure);
+        }
+        self.alloc.free(self.tool_exposure);
         if (self.command) |c| self.alloc.free(c);
         if (self.url) |u| self.alloc.free(u);
         if (self.description) |d| self.alloc.free(d);
         std.http.Client.deinit(&self.http_client);
         self.alloc.free(self.source);
         self.alloc.free(self.name);
+    }
+
+    /// Exposure of one of this server's tools (pi `getMcpToolExposure`): its
+    /// exact `toolExposure` entry, else the first `*` pattern that matches the
+    /// raw server-side name, else the server's `exposure` (default "codemode").
+    pub fn toolExposureFor(self: *const Server, raw_name: []const u8) []const u8 {
+        var pattern_hit: ?[]const u8 = null;
+        for (self.tool_exposure) |te| {
+            if (std.mem.indexOfScalar(u8, te.pattern, '*') == null) {
+                if (std.mem.eql(u8, te.pattern, raw_name)) return te.exposure;
+            } else if (pattern_hit == null and toolPatternMatch(te.pattern, raw_name)) {
+                pattern_hit = te.exposure;
+            }
+        }
+        if (pattern_hit) |p| return p;
+        return self.exposure orelse "codemode";
     }
 
     /// Register this server's tools into `registry` (the /mcp manager
@@ -169,11 +230,15 @@ pub const Server = struct {
     /// such servers) loads matches.
     pub fn registerToolsInto(self: *Server, registry: *tools.Registry) usize {
         if (!self.connected) return 0;
-        const exposure = self.exposure orelse "codemode";
-        if (std.mem.eql(u8, exposure, "hidden")) return 0;
-        const active = std.mem.eql(u8, exposure, "direct");
+        if (self.tool_exposure.len == 0) {
+            const exposure = self.exposure orelse "codemode";
+            if (std.mem.eql(u8, exposure, "hidden")) return 0;
+        }
         var count: usize = 0;
         for (self.tools) |t| {
+            const exposure = self.toolExposureFor(t.raw_name);
+            if (std.mem.eql(u8, exposure, "hidden")) continue;
+            const active = std.mem.eql(u8, exposure, "direct");
             registry.register(.{
                 .name = t.full_name,
                 .description = t.description,
@@ -316,6 +381,7 @@ pub const Manager = struct {
                 .url = if (cfg.url) |u| self.alloc.dupe(u8, u) catch null else null,
                 .description = if (cfg.description) |d| self.alloc.dupe(u8, d) catch null else null,
                 .exposure = if (cfg.exposure) |e| self.alloc.dupe(u8, e) catch null else null,
+                .tool_exposure = dupToolExposure(self.alloc, cfg.tool_exposure),
                 .headers = dupEnvVars(self.alloc, cfg.headers),
                 .source = self.alloc.dupe(u8, cfg.source) catch "user",
                 .enabled = cfg.enabled,
@@ -1658,6 +1724,35 @@ pub fn parseEntry(alloc: std.mem.Allocator, name: []const u8, entry: std.json.Va
     if (strVal(o.get("cwd"))) |s| cfg.cwd = alloc.dupe(u8, s) catch return error.OutOfMemory;
     if (strVal(o.get("description"))) |s| cfg.description = alloc.dupe(u8, s) catch return error.OutOfMemory;
     if (strVal(o.get("exposure"))) |s| cfg.exposure = alloc.dupe(u8, s) catch return error.OutOfMemory;
+    // toolExposure: { "<tool-or-pattern>": "<exposure>" } (pi). Keys are kept
+    // in file order so the first matching pattern wins, as in pi.
+    if (o.get("toolExposure")) |tev| {
+        const te = switch (tev) {
+            .object => |m| m,
+            else => null,
+        };
+        if (te) |tm| {
+            var list = std.array_list.Managed(ToolExposure).init(alloc);
+            for (tm.keys()) |k| {
+                const v = tm.get(k) orelse continue;
+                const vs = switch (v) {
+                    .string => |s| s,
+                    else => continue,
+                };
+                const pat = alloc.dupe(u8, k) catch break;
+                const exp = alloc.dupe(u8, vs) catch {
+                    alloc.free(pat);
+                    break;
+                };
+                list.append(.{ .pattern = pat, .exposure = exp }) catch {
+                    alloc.free(pat);
+                    alloc.free(exp);
+                    break;
+                };
+            }
+            cfg.tool_exposure = list.toOwnedSlice() catch &[_]ToolExposure{};
+        }
+    }
     if (strVal(o.get("protocol"))) |s| cfg.protocol = alloc.dupe(u8, s) catch return error.OutOfMemory;
     if (o.get("headers")) |hv| {
         const ho = switch (hv) {
@@ -1951,6 +2046,7 @@ pub fn dupeConfigs(alloc: std.mem.Allocator, cfgs: []const ServerConfig) ![]Serv
         if (c.cwd) |v| out[i].cwd = try alloc.dupe(u8, v);
         if (c.description) |v| out[i].description = try alloc.dupe(u8, v);
         if (c.exposure) |v| out[i].exposure = try alloc.dupe(u8, v);
+        out[i].tool_exposure = dupToolExposure(alloc, c.tool_exposure);
         out[i].source = try alloc.dupe(u8, c.source);
         const args_copy = try alloc.alloc([]const u8, c.args.len);
         for (c.args, 0..) |a, j| args_copy[j] = try alloc.dupe(u8, a);
@@ -1975,6 +2071,7 @@ pub fn freeConfig(alloc: std.mem.Allocator, cfg: ServerConfig) void {
     if (cfg.url) |u| alloc.free(u);
     if (cfg.description) |d| alloc.free(d);
     if (cfg.exposure) |e| alloc.free(e);
+    freeToolExposure(alloc, cfg.tool_exposure);
     for (cfg.headers) |h| {
         alloc.free(h.key);
         alloc.free(h.value);
@@ -1999,4 +2096,27 @@ fn dupEnvVars(alloc: std.mem.Allocator, src: []const EnvVar) []EnvVar {
     }
     // toOwnedSlice transfers the backing array; deinit is then a no-op.
     return out.toOwnedSlice() catch return alloc.alloc(EnvVar, 0) catch return &[_]EnvVar{};
+}
+
+/// Owned copy of a ToolExposure list (see dupEnvVars for the contract).
+fn dupToolExposure(alloc: std.mem.Allocator, src: []const ToolExposure) []ToolExposure {
+    var out = std.array_list.Managed(ToolExposure).init(alloc);
+    defer out.deinit();
+    for (src) |e| {
+        const pattern = alloc.dupe(u8, e.pattern) catch break;
+        const exposure = alloc.dupe(u8, e.exposure) catch {
+            alloc.free(pattern);
+            break;
+        };
+        out.append(.{ .pattern = pattern, .exposure = exposure }) catch break;
+    }
+    return out.toOwnedSlice() catch return alloc.alloc(ToolExposure, 0) catch return &[_]ToolExposure{};
+}
+
+fn freeToolExposure(alloc: std.mem.Allocator, src: []const ToolExposure) void {
+    for (src) |e| {
+        alloc.free(e.pattern);
+        alloc.free(e.exposure);
+    }
+    alloc.free(src);
 }

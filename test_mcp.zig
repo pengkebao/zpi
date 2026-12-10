@@ -136,6 +136,65 @@ test "parseEntry reads exposure + description" {
     try std.testing.expect(cfg2.exposure == null);
 }
 
+test "parseEntry reads toolExposure in file order" {
+    const alloc = std.testing.allocator;
+    var p = std.json.parseFromSlice(std.json.Value, alloc,
+        "{\"command\":\"node\",\"exposure\":\"deferred\",\"toolExposure\":{\"get_me\":\"direct\",\"admin_*\":\"hidden\",\"*_v2\":\"direct\"}}", .{}) catch return error.Parse;
+    defer p.deinit();
+    const cfg = mcp.parseEntry(alloc, "s1", p.value, "user") catch return error.Parse;
+    defer mcp.freeConfig(alloc, cfg);
+    try std.testing.expectEqual(@as(usize, 3), cfg.tool_exposure.len);
+    try std.testing.expectEqualStrings("get_me", cfg.tool_exposure[0].pattern);
+    try std.testing.expectEqualStrings("direct", cfg.tool_exposure[0].exposure);
+    try std.testing.expectEqualStrings("admin_*", cfg.tool_exposure[1].pattern);
+    try std.testing.expectEqualStrings("hidden", cfg.tool_exposure[1].exposure);
+    // Non-string values are skipped.
+    var p2 = std.json.parseFromSlice(std.json.Value, alloc,
+        "{\"command\":\"node\",\"toolExposure\":{\"a\":\"direct\",\"b\":7}}", .{}) catch return error.Parse;
+    defer p2.deinit();
+    const cfg2 = mcp.parseEntry(alloc, "s2", p2.value, "user") catch return error.Parse;
+    defer mcp.freeConfig(alloc, cfg2);
+    try std.testing.expectEqual(@as(usize, 1), cfg2.tool_exposure.len);
+}
+
+test "toolExposureFor: exact beats pattern, first pattern wins, else server exposure" {
+    const alloc = std.testing.allocator;
+    const srv = mcp.Server{
+        .alloc = alloc,
+        .io = std.testing.io,
+        .name = "gh",
+        .kind = .stdio,
+        .exposure = "deferred",
+        .tool_exposure = &[_]mcp.ToolExposure{
+            .{ .pattern = "get_me", .exposure = "direct" },
+            .{ .pattern = "admin_*", .exposure = "hidden" },
+            .{ .pattern = "*_v2", .exposure = "direct" },
+        },
+        .stderr_tail = .init(alloc),
+        .http_client = .{ .allocator = alloc, .io = std.testing.io },
+    };
+    // Exact match.
+    try std.testing.expectEqualStrings("direct", srv.toolExposureFor("get_me"));
+    // First matching pattern (admin_*) wins over the later *_v2.
+    try std.testing.expectEqualStrings("hidden", srv.toolExposureFor("admin_reset_v2"));
+    // Later pattern.
+    try std.testing.expectEqualStrings("direct", srv.toolExposureFor("search_v2"));
+    // Nothing matches → server exposure.
+    try std.testing.expectEqualStrings("deferred", srv.toolExposureFor("create_issue"));
+    // `*` matches any character including `.` and `_`.
+    try std.testing.expectEqualStrings("direct", srv.toolExposureFor("a.b_v2"));
+    // No server exposure, no overrides → pi default "codemode".
+    const srv2 = mcp.Server{
+        .alloc = alloc,
+        .io = std.testing.io,
+        .name = "x",
+        .kind = .stdio,
+        .stderr_tail = .init(alloc),
+        .http_client = .{ .allocator = alloc, .io = std.testing.io },
+    };
+    try std.testing.expectEqualStrings("codemode", srv2.toolExposureFor("anything"));
+}
+
 test "addServer/removeServer round-trip" {
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();

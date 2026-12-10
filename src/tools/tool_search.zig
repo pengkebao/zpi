@@ -22,6 +22,9 @@ const mcp = @import("../core/mcp.zig");
 
 pub const TOOL_SEARCH_TOOL_NAME = "tool_search";
 pub const DEFAULT_TOOL_SEARCH_LIMIT = 8;
+/// A search hit's summary is cut with an ellipsis past this many characters
+/// (pi `HIT_DESCRIPTION_CHARS`).
+pub const HIT_DESCRIPTION_CHARS = 600;
 
 /// Whether a tool with this exposure can be found/loaded by `tool_search`.
 pub fn isSearchable(exposure: []const u8) bool {
@@ -525,10 +528,46 @@ const SEARCH_SCHEMA =
     \\{"type":"object","properties":{"query":{"type":"string","description":"Search query for deferred tools."},"limit":{"type":"number","description":"Maximum number of tools to return. Defaults to 8."}},"required":["query"]}
 ;
 
-fn firstLine(alloc: std.mem.Allocator, description: []const u8) Error![]u8 {
+// First sentence of a description (pi `firstSentence()`): up to the first
+// period followed by whitespace, or the first line. "e.g." does not end it.
+// Cut with an ellipsis past `max` characters so a verbose MCP description
+// cannot flood the tool result.
+fn firstSentence(alloc: std.mem.Allocator, description: []const u8, max: usize) Error![]u8 {
     const trimmed = std.mem.trim(u8, description, " \t\r\n");
-    const nl = std.mem.indexOfScalar(u8, trimmed, '\n') orelse trimmed.len;
-    return alloc.dupe(u8, std.mem.trim(u8, trimmed[0..nl], " \t\r"));
+    if (trimmed.len == 0) return alloc.dupe(u8, "");
+    // Scan for a sentence end (pi `firstSentence()`): a '.' only ends the
+    // sentence when the next char is whitespace (so "e.g. this" continues),
+    // and a newline always does.
+    var end: usize = trimmed.len;
+    var i: usize = 0;
+    while (i < trimmed.len) : (i += 1) {
+        const c = trimmed[i];
+        if (c == '\n') {
+            end = i;
+            break;
+        }
+        if (c == '.') {
+            if (i + 1 >= trimmed.len) {
+                end = i + 1;
+                break;
+            }
+            const next = trimmed[i + 1];
+            if (next == ' ' or next == '\t' or next == '\n' or next == '\r') {
+                end = i + 1;
+                break;
+            }
+        }
+    }
+    var slice = std.mem.trim(u8, trimmed[0..end], " \t\r\n");
+    if (slice.len > max) {
+        // Cut at the last whitespace before the limit, append an ellipsis.
+        var cut = max;
+        while (cut > 0 and slice[cut] != ' ' and slice[cut] != '\t') cut -= 1;
+        if (cut == 0) cut = max;
+        slice = std.mem.trim(u8, slice[0..cut], " \t\r\n");
+        return std.fmt.allocPrint(alloc, "{s}…", .{slice});
+    }
+    return alloc.dupe(u8, slice);
 }
 
 /// Rank the searchable tools that are not active yet and activate the matches,
@@ -559,8 +598,14 @@ pub fn searchAndLoad(registry: *tools.Registry, alloc: std.mem.Allocator, query:
 }
 
 fn executeSearch(_: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionContext) tools.ToolResult {
+    const registry = global_registry orelse return err(ctx.alloc, "error: tool_search not available");
+    return runQuery(registry, args_json, ctx);
+}
+
+/// The tool's behaviour against an explicit registry (what `executeSearch`
+/// does with the global one). Public for tests.
+pub fn runQuery(registry: *tools.Registry, args_json: []const u8, ctx: *tools.ExecutionContext) tools.ToolResult {
     const alloc = ctx.alloc;
-    const registry = global_registry orelse return err(alloc, "error: tool_search not available");
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, args_json, .{}) catch
         return err(alloc, "error: invalid arguments");
     defer parsed.deinit();
@@ -599,7 +644,7 @@ fn executeSearch(_: *const tools.Tool, args_json: []const u8, ctx: *tools.Execut
         var desc: []u8 = &[_]u8{};
         for (registry.tools.items) |*t| {
             if (std.mem.eql(u8, t.name, m.name)) {
-                desc = firstLine(alloc, t.description) catch &[_]u8{};
+                desc = firstSentence(alloc, t.description, HIT_DESCRIPTION_CHARS) catch &[_]u8{};
                 break;
             }
         }
@@ -804,4 +849,33 @@ test "tool_search execute loads tools and reports them" {
     defer testing.allocator.free(@constCast(res3.content));
     try testing.expect(!res3.is_error);
     try testing.expectEqualStrings("No matching tools found.", res3.content);
+}
+
+test "firstSentence: first sentence, abbreviation-safe, capped" {
+    const a = testing.allocator;
+    // Stops at the first period followed by whitespace.
+    const s1 = try firstSentence(a, "Look up the weather for a city. Second sentence here.", 600);
+    defer a.free(s1);
+    try testing.expectEqualStrings("Look up the weather for a city.", s1);
+    // Pi's rule is literally "'.' followed by non-whitespace continues": the
+    // first dot of "e.g." is skipped, the second one ends the sentence.
+    const s2 = try firstSentence(a, "Search files, e.g. by glob. More detail follows.", 600);
+    defer a.free(s2);
+    try testing.expectEqualStrings("Search files, e.g.", s2);
+    // A dot followed by a digit (version numbers, IPs) never ends it.
+    const s2b = try firstSentence(a, "Requires v2.3 or later. Then it works.", 600);
+    defer a.free(s2b);
+    try testing.expectEqualStrings("Requires v2.3 or later.", s2b);
+    // A newline ends it even without a period.
+    const s3 = try firstSentence(a, "Search documentation pages\nwith more detail", 600);
+    defer a.free(s3);
+    try testing.expectEqualStrings("Search documentation pages", s3);
+    // No period at all: the whole text, capped with an ellipsis.
+    const s4 = try firstSentence(a, "aaaa bbbb cccc dddd", 10);
+    defer a.free(s4);
+    try testing.expectEqualStrings("aaaa bbbb…", s4);
+    // Empty.
+    const s5 = try firstSentence(a, "   ", 600);
+    defer a.free(s5);
+    try testing.expectEqualStrings("", s5);
 }
