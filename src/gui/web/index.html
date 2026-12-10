@@ -122,6 +122,41 @@
   </aside>
 </div>
 
+<!-- Stale service-worker guard. This inline script is part of the network-first
+     document, so it is ALWAYS the running binary's version — unlike app.js et
+     al., which a still-controlling OLD worker serves from its cache. Chrome's
+     worker update check is lazy: after a zpi restart/upgrade, several ordinary
+     reloads in a row kept showing the previous build's UI. So: ask the
+     CONTROLLING worker which boot it belongs to; if it is not the server's
+     current boot (GET /api/health "boot", compared with the boot id in the
+     worker's cache name), drop the worker + its caches and reload once. sessionStorage makes the reload a single hop (no loop). -->
+<script>
+(function () {
+  if (!('serviceWorker' in navigator) || !window.isSecureContext) return;
+  if (sessionStorage.getItem('zpi.swGuard') === 'done') return;
+  sessionStorage.setItem('zpi.swGuard', 'done');
+  var ctrl = navigator.serviceWorker.controller;
+  if (!ctrl) return;
+  fetch('/api/health', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (h) {
+    if (!h || !h.boot) return;
+    return caches.keys().then(function (keys) {
+      // Cache names are "zpi-static-<version>-<boot_ms>" in every build since
+      // the cache was introduced, so the boot the CONTROLLING worker belongs
+      // to is readable from its cache — no cooperation from the worker needed
+      // (a pre-guard worker simply never answers a message, which a
+      // message-based check could not tell from a slow one).
+      var mine = keys.map(function (k) { var m = k.match(/-(\d+)$/); return m ? m[1] : null; }).filter(Boolean);
+      var stale = mine.length > 0 && mine.every(function (b) { return String(b) !== String(h.boot); });
+      if (!stale) return;
+      var regs = navigator.serviceWorker.getRegistrations();
+      return Promise.all([regs, keys.map(function (k) { return caches.delete(k); })]).then(function (res) {
+        return Promise.all(res[0].map(function (r) { return r.unregister(); }));
+      }).then(function () { sessionStorage.removeItem('zpi.swGuard'); location.reload(); });
+    });
+  }).catch(function () { sessionStorage.removeItem('zpi.swGuard'); });
+  setTimeout(function () { sessionStorage.removeItem('zpi.swGuard'); }, 4000);
+})();
+</script>
 <script type="module" src="/app.js"></script>
 </body>
 </html>

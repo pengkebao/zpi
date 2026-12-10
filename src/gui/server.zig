@@ -155,6 +155,10 @@ pub const GuiServer = struct {
     approval: ?*approval.Gate = null,
     /// The boot process pid (stamped by main.zig) for tab lock owners.
     boot_pid: i64 = 0,
+    /// Boot instant in ms, computed once and reused for the sw.js VERSION
+    /// stamp (see swStamp) and /api/health "boot" so the frontend can detect
+    /// that the binary behind the page was restarted/upgraded.
+    boot_ms: u64 = 0,
     /// Tag-0 sink: wraps the BOOT rpc's events as {"tag":0,...} like every
     /// other tab (an untagged stream would bypass the frontend's tab filter).
     boot_sink: TagSink = .{ .server = undefined, .tag = 0 },
@@ -406,8 +410,12 @@ pub const GuiServer = struct {
                 return true;
             }
             const areq = parseAuthRequest(req);
-            const body = try std.fmt.allocPrint(self.alloc, "{{\"ok\":true,\"version\":\"{s}\",\"commit\":\"{s}\",\"remote\":{},\"tls\":{}}}", .{
-                build_version, build_commit, self.auth_cfg.remote, auth.requestIsTls(self.auth_cfg, areq),
+            if (self.boot_ms == 0) {
+                const ns = std.Io.Timestamp.now(self.io, .real).nanoseconds;
+                self.boot_ms = @intCast(@divTrunc(ns, std.time.ns_per_ms));
+            }
+            const body = try std.fmt.allocPrint(self.alloc, "{{\"ok\":true,\"version\":\"{s}\",\"commit\":\"{s}\",\"boot\":{d},\"remote\":{},\"tls\":{}}}", .{
+                build_version, build_commit, self.boot_ms, self.auth_cfg.remote, auth.requestIsTls(self.auth_cfg, areq),
             });
             defer self.alloc.free(body);
             try req.respond(body, .{ .extra_headers = &common_headers });
@@ -490,8 +498,16 @@ pub const GuiServer = struct {
         const marker = std.mem.indexOf(u8, body, "const VERSION = '") orelse return error.NoMarker;
         const vstart = marker + "const VERSION = '".len;
         const end = std.mem.indexOfScalarPos(u8, body, vstart, '\'') orelse return error.NoMarker;
-        const ns = std.Io.Timestamp.now(self.io, .real).nanoseconds;
-        var ms: u64 = @intCast(@divTrunc(ns, std.time.ns_per_ms));
+        // The stamp must be STABLE for the lifetime of the process: computed
+        // per request it changed on every fetch, so the browser's worker
+        // update check saw a different script each time (never settling on
+        // one new version to install) and the CACHE name the worker used at
+        // install could differ from the one it computed later.
+        if (self.boot_ms == 0) {
+            const ns = std.Io.Timestamp.now(self.io, .real).nanoseconds;
+            self.boot_ms = @intCast(@divTrunc(ns, std.time.ns_per_ms));
+        }
+        var ms: u64 = self.boot_ms;
         var nbuf: [24]u8 = undefined;
         var nlen: usize = 0;
         if (ms == 0) {

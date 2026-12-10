@@ -5,7 +5,10 @@
 //   1. /api/*   → never intercepted (SSE + RPC must always hit the live server).
 //   2. navigations → network-first, fall back to the cached index.html so the
 //      app shell loads offline.
-//   3. other static → cache-first (populated at install).
+//   3. app modules (JS/CSS) → network-first as well: an OLD worker controls the
+//      first reload after a binary upgrade (the new one installs in the
+//      background), and cache-first served the previous build's modules then.
+//      Icons / manifest stay cache-first (immutable in practice).
 //
 // The cache is versioned. When this file's bytes change (a new build embeds a
 // different SW), the browser installs the new worker and `activate` deletes the
@@ -28,6 +31,11 @@ const PRECACHE = [
   '/icons/512.png',
 ];
 
+// Boot id of the binary that shipped this worker (stamped by the server into
+// VERSION as "<version>-<boot_ms>"). The page compares it with /api/health's
+// "boot" to detect a restarted/upgraded server behind a still-controlling
+// OLD worker (Chrome's own update check is lazy: several reloads in a row
+// kept serving the previous build's JS/CSS).
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE).then((cache) => cache.addAll(PRECACHE)).then(() =>
@@ -36,6 +44,8 @@ self.addEventListener('install', (event) => {
     ),
   );
 });
+
+// The page asks the CONTROLLING worker which boot it belongs to.
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
@@ -70,18 +80,40 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 3. Static assets: cache-first, then network (and cache the miss).
+  // 3. Static assets. JS/CSS (the app modules) are NETWORK-FIRST: a
+  //    binary upgrade ships new bytes, but the OLD worker still controls the
+  //    first reload after the upgrade (the new one installs in the
+  //    background and only takes over on the NEXT navigation) — with
+  //    cache-first that first reload served the previous build's modules.
+  //    Chrome showed this as stale CSS/JS ("spinner looks wrong in Chrome,
+  //    fine in Safari"). Offline → fall back to the cached copy.
+  //    Icons / manifest are immutable in practice: keep them cache-first.
+  const immutable = /^\/icons\//.test(url.pathname) || url.pathname === '/manifest.webmanifest';
+  if (immutable) {
+    event.respondWith(
+      caches.match(req).then(
+        (hit) =>
+          hit ||
+            fetch(req).then((res) => {
+              if (res.ok) {
+                const copy = res.clone();
+                caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
+              }
+              return res;
+            }),
+      ),
+    );
+    return;
+  }
   event.respondWith(
-    caches.match(req).then(
-      (hit) =>
-        hit ||
-        fetch(req).then((res) => {
-          if (res.ok) {
-            const copy = res.clone();
-            caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
-          }
-          return res;
-        }),
-    ),
+    fetch(req)
+      .then((res) => {
+        if (res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
+        }
+        return res;
+      })
+      .catch(() => caches.match(req).then((hit) => hit || Response.error())),
   );
 });
