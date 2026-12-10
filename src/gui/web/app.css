@@ -360,7 +360,11 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
   white-space: nowrap; z-index: 2; pointer-events: none;
 }
 .composer-status[hidden] { display: none; }
-.composer-status .spin { color: var(--accent); font-size: 14px; animation: zpi-run-pulse 1.6s ease-in-out infinite; /* same breathing as the sidebar .sess-run */ }
+/* Braille glyph ticks via JS (120ms) and does NOTHING else: the sidebar's
+   opacity breathing is fine on its own (isolated glyph), but next to the
+   工作中 text the breathing + frame swap read as blinking, not spinning
+   ("看起来是在闪而不是在转动"). TUI parity = pure frame animation. */
+.composer-status .spin { color: var(--accent); font-size: 14px; animation: none; }
 .composer-status .t { font-variant-numeric: tabular-nums; color: var(--muted); font-weight: 400; }
 /* While the tag is on, the composer's top border renders in accent so the
    line + tag read as one TUI-style status line. */
