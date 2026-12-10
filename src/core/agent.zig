@@ -691,7 +691,11 @@ pub const Session = struct {
         }
         if (self.followup_queue.items.len == 0) return &.{};
         const one = self.followup_queue.orderedRemove(0);
-        const out = try self.alloc.alloc([]u8, 1);
+        const out = self.alloc.alloc([]u8, 1) catch {
+            // OOM: put it back so the message is not lost
+            self.followup_queue.insert(self.alloc, 0, one) catch self.alloc.free(one);
+            return error.OutOfMemory;
+        };
         out[0] = one;
         return out;
     }
@@ -1655,27 +1659,56 @@ pub const Session = struct {
                 // transcript and pending-row display stay consistent.
                 self.drainSteeringIntoContext() catch {};
                 const fus = self.drainFollowUpAll() catch &.{};
+                // Ownership: this defer releases every fu AND the outer slice.
+                // The follow-up prompt handed to the next turn is a fresh
+                // COPY (joined), so nothing here is aliased. The old code
+                // did `prompt2 = fus[0]` and still freed fus[0] in the
+                // defer — current_prompt became a dangling pointer and the
+                // next round's free/use crashed with "pointer being freed
+                // was not allocated" (hit in one-at-a-time mode, where
+                // exactly ONE follow-up is taken).
                 defer {
                     for (fus) |fu| self.alloc.free(fu);
                     self.alloc.free(fus);
                 }
                 if (fus.len > 0) {
-                    var prompt2: []u8 = fus[0];
-                    if (fus.len > 1) {
-                        var joined = std.ArrayListUnmanaged(u8).empty;
-                        for (fus, 0..) |fu, i| {
-                            if (i > 0) joined.appendSlice(self.alloc, "\n\n") catch break;
-                            joined.appendSlice(self.alloc, fu) catch break;
-                        }
-                        if (joined.items.len > 0) {
-                            prompt2 = joined.toOwnedSlice(self.alloc) catch prompt2;
-                        } else {
-                            joined.deinit(self.alloc);
-                        }
+                    // Build the follow-up prompt as a fresh COPY (never alias
+                    // a drained fu — the defer frees them all). Multiple
+                    // follow-ups (mode "all") join with "\n\n" (pi). Any OOM
+                    // while joining falls back to a copy of the first one.
+                    var joined = std.ArrayListUnmanaged(u8).empty;
+                    var join_ok = true;
+                    for (fus, 0..) |fu, i| {
+                        if (i > 0) joined.appendSlice(self.alloc, "\n\n") catch {
+                            join_ok = false;
+                            break;
+                        };
+                        joined.appendSlice(self.alloc, fu) catch {
+                            join_ok = false;
+                            break;
+                        };
                     }
-                    self.alloc.free(current_prompt);
-                    current_prompt = prompt2;
-                    follow_up = true;
+                    var prompt2: []u8 = &.{};
+                    if (join_ok and joined.items.len > 0) {
+                        prompt2 = joined.toOwnedSlice(self.alloc) catch &.{};
+                    } else {
+                        joined.deinit(self.alloc);
+                    }
+                    if (prompt2.len == 0 and fus[0].len > 0) prompt2 = self.alloc.dupe(u8, fus[0]) catch &.{};
+                    if (prompt2.len > 0 or fus[0].len == 0) {
+                        self.alloc.free(current_prompt);
+                        current_prompt = prompt2;
+                        follow_up = true;
+                        // Live web clients: the queued follow-up just became a
+                        // REAL turn — upgrade its dim pending row to a user
+                        // block now (the first prompt is appended client-side
+                        // at send time; nothing else announces this one).
+                        const esc = self.jsonEscaped(current_prompt) catch "";
+                        defer if (esc.len > 0) self.alloc.free(esc);
+                        self.jsonEvent("{{\"type\":\"follow_up_started\",\"text\":\"{s}\",\"role\":\"user\"}}", .{esc});
+                    } else {
+                        self.alloc.free(prompt2);
+                    }
                 }
                 break;
             }

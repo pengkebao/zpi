@@ -490,6 +490,19 @@ export function reduce(state, ev) {
       return;
     }
 
+    case 'follow_up_started': {
+      // A queued follow-up just started as a NEW turn. The pending rows
+      // for follow-ups are consumed by the backend (all mode joins them
+      // into one prompt), so drop every follow-up row whose text is part of
+      // the started prompt, then show the user block. Without this the row
+      // vanished (get_state.queued emptied) but the transcript never showed
+      // the message.
+      const txt = ev.text || '';
+      state.queued = state.queued.filter((q) => q.mode !== 'follow_up' || !txt.includes(q.text));
+      appendUser(state, txt, []);
+      return;
+    }
+
     case 'compaction_start':
       // Manual or automatic compaction is summarizing (an LLM round-trip,
       // seconds to tens of seconds): show the busy indicator.
