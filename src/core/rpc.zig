@@ -1042,6 +1042,17 @@ pub const Rpc = struct {
             self.freeJob(&job);
             return;
         }
+        // set_theme bypass too: it only touches the PROCESS-WIDE config
+        // (cfg.theme_name + settings.json) and never the session/context —
+        // queueing it made the theme picker hang for the whole turn in any
+        // tab that was busy (the job loop is serial behind the prompt).
+        // Multiple tabs share one cfg; concurrent set_theme from two tabs
+        // is the only race and it is a benign single-user action.
+        if (std.mem.eql(u8, type_raw, "set_theme")) {
+            self.cmdSetTheme(&job) catch {};
+            self.freeJob(&job);
+            return;
+        }
         if (isReadOnlyCommand(type_raw)) {
             self.read_mutex.lock(self.io) catch {
                 self.fail(job.id, type_raw, "lock unavailable") catch {};
