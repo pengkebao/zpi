@@ -1482,7 +1482,8 @@ pub const Rpc = struct {
         try escape(&o, snap.model.id);
         try o.appendSlice(",\"thinkingLevel\":\"");
         try o.appendSlice(snap.thinking.name());
-        try o.appendSlice(if (s.turn_running.load(.acquire)) "\",\"isStreaming\":true,\"isCompacting\":false,\"steeringMode\":\"" else "\",\"isStreaming\":false,\"isCompacting\":false,\"steeringMode\":\"");
+        try o.appendSlice(if (s.turn_running.load(.acquire)) "\",\"isStreaming\":true,\"isCompacting\":false,\"turnStartedAt\":" else "\",\"isStreaming\":false,\"isCompacting\":false,\"turnStartedAt\":");
+        try o.print("{d},\"steeringMode\":\"", .{s.turn_started_ms.load(.acquire)});
         try o.appendSlice(if (s.steering_mode_all) "all" else "one-at-a-time");
         try o.appendSlice("\",\"followUpMode\":\"");
         try o.appendSlice(if (s.follow_up_mode_all) "all" else "one-at-a-time");

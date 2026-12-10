@@ -68,7 +68,7 @@ async function openTab(opts) {
   // busy state lives on in tabBusy (its engine keeps running). Recompute
   // like switchTab does, so the composer never steers into an idle engine.
   const busyNew = !!state.tabBusy[state.activeTag];
-  if (busyNew && !state.streaming) { state.streaming = true; state.workStartedAt = Date.now(); }
+  if (busyNew && !state.streaming) { state.streaming = true; state.workStartedAt = state.tabStartedAt[state.activeTag] || Date.now(); }
   else if (!busyNew && state.streaming) { state.streaming = false; state.workStartedAt = null; }
   paint();
 }
@@ -92,7 +92,7 @@ async function switchTab(tag) {
   // per-tab busy map (get_state resets state.streaming unconditionally —
   // switching away from a streaming tab used to show stale/spurious busy).
   const busy = !!state.tabBusy[tag];
-  if (busy && !state.streaming) { state.streaming = true; state.workStartedAt = Date.now(); }
+  if (busy && !state.streaming) { state.streaming = true; state.workStartedAt = state.tabStartedAt[tag] || Date.now(); }
   else if (!busy && state.streaming) { state.streaming = false; state.workStartedAt = null; }
   paint();
 }

@@ -296,6 +296,10 @@ pub const Session = struct {
     /// True while this session's turn (prompt round loop) is running; read
     /// cross-thread by RPC get_state for THIS session only.
     turn_running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Wall-clock ms (ss.nowMs) when the current turn started; 0 when idle.
+    /// The web GUI derives the `工作中 Xs` timer from it after a session
+    /// switch / page reload, instead of restarting the timer at zero.
+    turn_started_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
     /// Model/provider swap mutex. The agent thread reads (model, provider)
     /// under this lock at the start of every round; another thread (RPC /
     /// TUI) swaps the pair under it. The lock is NOT held across the LLM
@@ -1333,10 +1337,14 @@ pub const Session = struct {
         if (self.model.id.len == 0) return error.NoModelSelected;
         self.clearAbort();
         self.turn_running.store(true, .release);
-        defer self.turn_running.store(false, .release);
+        self.turn_started_ms.store(ss.nowMs(self.io), .release);
+        defer {
+            self.turn_running.store(false, .release);
+            self.turn_started_ms.store(0, .release);
+        }
         // Events nobody took belong to an earlier turn.
         self.clearTurnEvents();
-        self.jsonEvent("{{\"type\":\"agent_start\"}}", .{});
+        self.jsonEvent("{{\"type\":\"agent_start\",\"startedAt\":{d}}}", .{self.turn_started_ms.load(.acquire)});
         self.jsonEvent("{{\"type\":\"turn_start\",\"index\":{d}}}", .{self.turn_counter});
         self.turn_counter += 1;
         defer {

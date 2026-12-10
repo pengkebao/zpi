@@ -19,6 +19,7 @@ export const initialState = () => ({
   tabs: [{ tag: 0, name: '本页', sessionId: null }], // multi-session tabs; tag 0 = boot session
   activeTag: 0,            // which tab the composer/transcript shows
   tabBusy: {},             // tag -> bool (that tab's turn is running)
+  tabStartedAt: {},        // tag -> server wall-clock ms the tab's turn began (0 = idle); keeps the 工作中 timer across switches/reloads
   usage: null,             // {input,output,cached,cost,contextTokens,contextWindow,autoCompaction}
   _peekPath: null,         // scratch: path for the in-flight peek_messages rpc
   _peekName: null,         // scratch: display name for the preview banner
@@ -177,8 +178,8 @@ export function reduce(state, ev) {
   const evTag = ev.tag != null ? ev.tag : (ev.event ? 0 : null);
   if (evTag != null && ev.event) {
     const inner = ev.event;
-    if (inner.type === 'agent_settled') state.tabBusy[evTag] = false;
-    if (inner.type === 'agent_start') state.tabBusy[evTag] = true;
+    if (inner.type === 'agent_settled') { state.tabBusy[evTag] = false; state.tabStartedAt[evTag] = 0; }
+    if (inner.type === 'agent_start') { state.tabBusy[evTag] = true; state.tabStartedAt[evTag] = inner.startedAt || 0; }
     // A session switch INSIDE a tab updates THAT tab's session id — the
     // event carries the source tag, and mapping it onto tab 0 unconditionally
     // cross-wired the spinner: clicking session B while A ran retargeted
@@ -223,10 +224,11 @@ export function reduce(state, ev) {
         if (tab.sessionId !== r.sessionId) 
         tab.sessionId = r.sessionId || tab.sessionId;
         state.tabBusy[r.tag] = !!r.streaming;
+        state.tabStartedAt[r.tag] = r.streaming ? (r.startedAt || 0) : 0;
       }
       // Drop busy flags for tags the server no longer knows (closed tabs).
       for (const k of Object.keys(state.tabBusy)) {
-        if (!list.some((r) => String(r.tag) === String(k))) delete state.tabBusy[k];
+        if (!list.some((r) => String(r.tag) === String(k))) { delete state.tabBusy[k]; delete state.tabStartedAt[k]; }
       }
       return;
     }
@@ -265,7 +267,10 @@ export function reduce(state, ev) {
 
     case 'agent_start':
       state.streaming = true;
-      state.workStartedAt = Date.now();
+      // Server wall-clock of the turn start (turn_started_ms): the timer
+      // survives a tab switch + come-back, instead of restarting at zero.
+      state.workStartedAt = Number.isFinite(ev.startedAt) && ev.startedAt > 0 ? ev.startedAt : Date.now();
+      state.tabStartedAt[evTag] = state.workStartedAt;
       state.pendingAssistant = null;
       state.flushedTextIds.clear();
       return;
@@ -545,10 +550,11 @@ function applyResponse(state, ev) {
         state.approvalEnabled = !!data.approvalEnabled;
         state.zeroModel = !data.model;
         state.theme = data.theme || null; // null → keep built-in CSS defaults
-        // Page (re)loaded while a turn is mid-flight: the SSE deltas for that
-        // turn will arrive on the fresh stream, so enter streaming state now —
-        // otherwise the composer stays enabled and 工作中 never shows.
-        if (data.isStreaming && !state.streaming) { state.streaming = true; state.workStartedAt = Date.now(); }
+        // Page (re)loaded while a turn is mid-flight (or the tab was
+        // switched away and back): take the SERVER's turn-start wall clock
+        // so the 工作中 timer continues from the real start instead of
+        // restarting at zero.
+        if (data.isStreaming && !state.streaming) { state.streaming = true; state.workStartedAt = data.turnStartedAt > 0 ? data.turnStartedAt : Date.now(); }
         // Usage stats for the footer (pi footer statsLine).
         if (data.usage) state.usage = data.usage;
       }

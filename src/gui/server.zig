@@ -720,6 +720,7 @@ pub const GuiServer = struct {
         out.appendSlice(id_esc) catch return error.OutOfMemory;
         out.appendSlice(",\"command\":\"get_running\",\"success\":true,\"data\":{\"tabs\":[") catch return error.OutOfMemory;
         var first = true;
+        var nbuf: [16]u8 = undefined;
         // Boot engine = tag 0.
         if (self.rpc) |r| {
             if (r.session.store) |st| {
@@ -729,6 +730,9 @@ pub const GuiServer = struct {
                 out.appendSlice(sid) catch return error.OutOfMemory;
                 out.appendSlice(",\"streaming\":") catch return error.OutOfMemory;
                 out.appendSlice(if (r.session.turn_running.load(.acquire)) "true" else "false") catch return error.OutOfMemory;
+                out.appendSlice(",\"startedAt\":") catch return error.OutOfMemory;
+                const t0 = r.session.turn_started_ms.load(.acquire);
+                out.appendSlice(std.fmt.bufPrint(&nbuf, "{d}", .{t0}) catch "0") catch return error.OutOfMemory;
                 out.appendSlice("}") catch return error.OutOfMemory;
                 first = false;
             }
@@ -742,13 +746,15 @@ pub const GuiServer = struct {
             if (!first) out.appendSlice(",") catch return error.OutOfMemory;
             first = false;
             out.appendSlice("{\"tag\":") catch return error.OutOfMemory;
-            var nbuf: [16]u8 = undefined;
             const tn = std.fmt.bufPrint(&nbuf, "{d}", .{slot.tag}) catch "0";
             out.appendSlice(tn) catch return error.OutOfMemory;
             out.appendSlice(",\"sessionId\":") catch return error.OutOfMemory;
             out.appendSlice(sid) catch return error.OutOfMemory;
             out.appendSlice(",\"streaming\":") catch return error.OutOfMemory;
             out.appendSlice(if (slot.rpc.session.turn_running.load(.acquire)) "true" else "false") catch return error.OutOfMemory;
+            out.appendSlice(",\"startedAt\":") catch return error.OutOfMemory;
+            const t0 = slot.rpc.session.turn_started_ms.load(.acquire);
+            out.appendSlice(std.fmt.bufPrint(&nbuf, "{d}", .{t0}) catch "0") catch return error.OutOfMemory;
             out.appendSlice("}") catch return error.OutOfMemory;
         }
         out.appendSlice("]}}") catch return error.OutOfMemory;

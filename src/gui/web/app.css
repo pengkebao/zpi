@@ -355,14 +355,12 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
   white-space: nowrap; z-index: 2; pointer-events: none;
 }
 .composer-status[hidden] { display: none; }
-.composer-status .spin { color: var(--accent); font-size: 12px; }
+.composer-status .spin { color: var(--accent); font-size: 14px; animation: zpi-run-pulse 1.6s ease-in-out infinite; /* same breathing as the sidebar .sess-run */ }
 .composer-status .t { font-variant-numeric: tabular-nums; color: var(--muted); font-weight: 400; }
 /* While the tag is on, the composer's top border renders in accent so the
    line + tag read as one TUI-style status line. */
 .composer.working { border-top-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
-.composer.working .composer-status { animation: zpi-working-pulse 1.6s ease-in-out infinite; }
-@keyframes zpi-working-pulse { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 45%, transparent); } 50% { box-shadow: 0 0 0 5px transparent; } }
-@media (prefers-reduced-motion: reduce) { .composer.working .composer-status { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .composer-status .spin { animation: none; } }
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-bottom: 6px; font-size: 12px; color: var(--muted); }
 .toolbar .spacer { flex: 1 1 0; min-width: 0; }
 .toolbar .select { flex: 0 1 auto; width: auto; max-width: 48vw; text-overflow: ellipsis; }
