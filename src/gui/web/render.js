@@ -764,6 +764,7 @@ export class Renderer {
         } else {
           run.classList.add('zpi-spin', 'f1');
           run.textContent = '';
+          for (let k = 0; k < 6; k++) run.appendChild(d.createElement('i'));
         }
         row.appendChild(run);
       } else {

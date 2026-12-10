@@ -598,34 +598,59 @@ body.resizing iframe, body.resizing textarea { pointer-events: none; }
 @media (prefers-reduced-motion: reduce) { .modal[open] { animation: none; } }
 
 
-/* ---- working spinner: a CSS-drawn dot ring --------------------------------
-   NOT font braille. The braille glyph depends on the fallback font: in
-   macOS fonts the dots are ~1px specks (adjacent frames differ by one dot,
-   anti-aliasing erased the difference → "it blinks"), and a text-stroke to
-   fatten them merged all eight dots into a solid block (⠿) on some
-   setups — identical every frame → "it does not move at all". Eight real
-   circles around a ring, faded by a rotating mask, render identically
-   everywhere. JS swaps the element CLASS per frame (no layout change). */
+/* ---- working spinner: pi's braille pattern, drawn with real dots ----------
+   The TUI spinner is the braille sequence ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏: a 2x3 dot cell
+   in which the lit dots walk around — the point moves along the LEFT column
+   top→bottom, then the RIGHT column top→bottom, then back up the left column,
+   closing the loop. Rendering that with the braille GLYPHS depends on the
+   font: macOS fallbacks draw the dots as ~1px specks (frames look alike →
+   "blinks"), and a text-stroke to fatten them merged the cell into one solid
+   block (⠿) that never changed → "does not move". So the cell is built from
+   six real circles and the frames are CSS classes that set which dots are on
+   (same lit-dot sets as the glyphs). JS swaps the frame class every 120ms.
+   The sidebar's cell is vertically centred in its row (align-self: center). */
 .zpi-spin {
-  --zpi-spin-size: 13px;
-  --zpi-spin-gap: 2.6px;
-  position: relative; display: inline-block; flex: none;
-  width: var(--zpi-spin-size); height: var(--zpi-spin-size);
-  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - var(--zpi-spin-gap)), #000 calc(100% - var(--zpi-spin-gap) + 0.5px));
-  mask: radial-gradient(farthest-side, transparent calc(100% - var(--zpi-spin-gap)), #000 calc(100% - var(--zpi-spin-gap) + 0.5px));
+  --zpi-spin-dot: 2.4px;
+  --zpi-spin-gap: 1.2px;
+  display: inline-grid;
+  grid-template-columns: repeat(2, var(--zpi-spin-dot));
+  grid-template-rows: repeat(3, var(--zpi-spin-dot));
+  gap: var(--zpi-spin-gap);
+  flex: none;
+  width: calc(var(--zpi-spin-dot) * 2 + var(--zpi-spin-gap));
+  height: calc(var(--zpi-spin-dot) * 3 + var(--zpi-spin-gap) * 2);
+  vertical-align: middle;
 }
-.zpi-spin::before {
-  content: ''; position: absolute; inset: 0; border-radius: 50%;
-  background: conic-gradient(var(--accent) 0 12.5%, transparent 25% 100%);
-}
-.zpi-spin.f1  { transform: rotate(0deg); }
-.zpi-spin.f2  { transform: rotate(36deg); }
-.zpi-spin.f3  { transform: rotate(72deg); }
-.zpi-spin.f4  { transform: rotate(108deg); }
-.zpi-spin.f5  { transform: rotate(144deg); }
-.zpi-spin.f6  { transform: rotate(180deg); }
-.zpi-spin.f7  { transform: rotate(216deg); }
-.zpi-spin.f8  { transform: rotate(252deg); }
-.zpi-spin.f9  { transform: rotate(288deg); }
-.zpi-spin.f10 { transform: rotate(324deg); }
-@media (prefers-reduced-motion: reduce) { .zpi-spin { transform: none !important; } }
+.zpi-spin i { display: block; width: var(--zpi-spin-dot); height: var(--zpi-spin-dot); border-radius: 50%; background: var(--spin-color, var(--accent)); opacity: 0; }
+.zpi-spin i:nth-child(1) { grid-area: 1 / 1; }
+.zpi-spin i:nth-child(2) { grid-area: 1 / 2; }
+.zpi-spin i:nth-child(3) { grid-area: 2 / 1; }
+.zpi-spin i:nth-child(4) { grid-area: 2 / 2; }
+.zpi-spin i:nth-child(5) { grid-area: 3 / 1; }
+.zpi-spin i:nth-child(6) { grid-area: 3 / 2; }
+/* Lit-dot sets, exactly the glyphs' dots (from the braille code points;
+   dot numbers 1-3 = left column top→bottom, 4-6 = right column top→bottom;
+   DOM child order in the 2-column grid: 1=r0c0 2=r0c1 3=r1c0 4=r1c1 5=r2c0 6=r2c1). */
+/* f1  ⠋ → children [1, 2, 3] */
+.zpi-spin.f1 i:nth-child(1), .zpi-spin.f1 i:nth-child(2), .zpi-spin.f1 i:nth-child(3) { opacity: 1; }
+/* f2  ⠙ → children [1, 2, 4] */
+.zpi-spin.f2 i:nth-child(1), .zpi-spin.f2 i:nth-child(2), .zpi-spin.f2 i:nth-child(4) { opacity: 1; }
+/* f3  ⠹ → children [1, 2, 4, 6] */
+.zpi-spin.f3 i:nth-child(1), .zpi-spin.f3 i:nth-child(2), .zpi-spin.f3 i:nth-child(4), .zpi-spin.f3 i:nth-child(6) { opacity: 1; }
+/* f4  ⠸ → children [2, 4, 6] */
+.zpi-spin.f4 i:nth-child(2), .zpi-spin.f4 i:nth-child(4), .zpi-spin.f4 i:nth-child(6) { opacity: 1; }
+/* f5  ⠼ → children [2, 4, 5, 6] */
+.zpi-spin.f5 i:nth-child(2), .zpi-spin.f5 i:nth-child(4), .zpi-spin.f5 i:nth-child(5), .zpi-spin.f5 i:nth-child(6) { opacity: 1; }
+/* f6  ⠴ → children [4, 5, 6] */
+.zpi-spin.f6 i:nth-child(4), .zpi-spin.f6 i:nth-child(5), .zpi-spin.f6 i:nth-child(6) { opacity: 1; }
+/* f7  ⠦ → children [3, 5, 6] */
+.zpi-spin.f7 i:nth-child(3), .zpi-spin.f7 i:nth-child(5), .zpi-spin.f7 i:nth-child(6) { opacity: 1; }
+/* f8  ⠧ → children [1, 3, 5, 6] */
+.zpi-spin.f8 i:nth-child(1), .zpi-spin.f8 i:nth-child(3), .zpi-spin.f8 i:nth-child(5), .zpi-spin.f8 i:nth-child(6) { opacity: 1; }
+/* f9  ⠇ → children [1, 3, 5] */
+.zpi-spin.f9 i:nth-child(1), .zpi-spin.f9 i:nth-child(3), .zpi-spin.f9 i:nth-child(5) { opacity: 1; }
+/* f10 ⠏ → children [1, 2, 3, 5] */
+.zpi-spin.f10 i:nth-child(1), .zpi-spin.f10 i:nth-child(2), .zpi-spin.f10 i:nth-child(3), .zpi-spin.f10 i:nth-child(5) { opacity: 1; }
+/* Larger dots for the sidebar cell (more room there). */
+.sess-run.zpi-spin { --zpi-spin-dot: 3px; --zpi-spin-gap: 1.5px; align-self: center; }
+@media (prefers-reduced-motion: reduce) { .zpi-spin i { opacity: 0.85; } }
