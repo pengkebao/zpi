@@ -548,7 +548,21 @@ export function reduce(state, ev) {
       state.syncViewBusy();
       return;
 
+    case 'compaction_error':
+      // The summarization round failed (HTTP 429 quota, transport, ...).
+      // The backend emits this BEFORE compaction_end and carries the
+      // provider's concrete error (pi formatProviderError shape, e.g.
+      // "429: {\"error\":{...限额将在…重置…}}") — shown as a red error block
+      // like a failed turn, not a quiet system line.
+      appendError(state, ev.message || '压缩失败', null);
+      return;
+
     case 'compaction_end':
+      // Also the failure path: the backend always emits compaction_end
+      // (defer), so the spinner stops whether the summary succeeded or
+      // failed. Guarded write: a 429 could arrive before any compaction_start
+      // was observed (SSE drop), and assigning false unconditionally is
+      // harmless — the flag is only read via syncViewBusy.
       state.tabCompacting[state.activeTag] = false;
       state.syncViewBusy();
       return;
@@ -591,8 +605,19 @@ function applyResponse(state, ev) {
       return;
     }
     // prompt failures are handled by send() (red error block + 重试);
-    // other failures become a quiet system line.
-    if (command !== 'prompt') appendSystem(state, `${command}: ${ev.error || 'failed'}`);
+    // other failures become a quiet system line. A failed compact is NOT
+    // quiet: the compaction_error event already painted the concrete
+    // failure (HTTP status + server body) as a red block; only failures
+    // WITHOUT that event (OOM inside the compaction bookkeeping, ...) fall
+    // through here — the backend prefixes provider failures with
+    // "压缩失败：", so show the bare-fallback ones.
+    if (command !== 'prompt') {
+      if (command === 'compact') {
+        if (!/压缩失败：/.test(ev.error || '')) appendError(state, ev.error || '压缩失败', null);
+      } else {
+        appendSystem(state, `${command}: ${ev.error || 'failed'}`);
+      }
+    }
     return;
   }
   switch (command) {

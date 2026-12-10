@@ -811,11 +811,15 @@ function pickPalette() {
 document.getElementById('compact').addEventListener('click', async () => {
   if (state.compacting) return; // already running (button is disabled too)
   // The response arrives when the summary is done (LLM round-trip). The
-  // compaction_start/end events toggle state.compacting; the reducer writes
-  // the outcome line on the `compact` response.
+  // compaction_start/end events toggle state.compacting; a failure paints
+  // itself via the compaction_error event (red block, concrete HTTP error)
+  // and compaction_end stops the spinner — no state juggling here.
   const r1 = await rpc('compact');
-  if (!r1.success && r1.error !== 'locked') {
-    appendSystem(state, `压缩上下文：${r1.error || '失败'}`);
+  if (!r1.success && r1.error === 'network') {
+    // Only the transport-level failure (fetch itself) needs local cleanup:
+    // the backend always answers RPC failures on the SSE stream and the
+    // reducer stops the spinner on compaction_end.
+    appendError(state, '压缩请求失败（网络错误）', null);
     state.compacting = false;
     paint();
   }

@@ -215,6 +215,12 @@ pub const Session = struct {
     /// Last round failure text (print mode reports it on stderr + exit 1,
     /// pi print-mode errorMessage semantics).
     last_error_message: ?[]u8 = null,
+    /// Failure detail of the last compaction (provider lastErrorText: HTTP
+    /// status + server body, e.g. a 429 quota message with its reset time).
+    /// Emitted as `compaction_error` on the JSON event stream before the
+    /// `compaction_end` defer fires, so web/TUI clients show WHY the
+    /// compaction failed instead of a bare "compaction failed".
+    compaction_error_message: ?[]u8 = null,
     /// --mode json: when set, structured session events are written here
     /// as one JSON object per line (pi json-event protocol shape).
     json_sink: ?JsonSink = null,
@@ -390,6 +396,7 @@ pub const Session = struct {
         self.followup_queue.deinit(self.alloc);
         if (self.cwd_owned) self.alloc.free(self.exec_ctx.cwd);
         if (self.last_error_message) |m| self.alloc.free(m);
+        if (self.compaction_error_message) |m| self.alloc.free(m);
         // Every provider the session was given is released here, exactly once.
         if (self.pending_model_swap) |swap| {
             self.alloc.free(swap.provider_name);
@@ -1245,6 +1252,29 @@ pub const Session = struct {
             self.model.max_tokens,
         ) catch |e| {
             if (e == error.Aborted) return null;
+            // Surface the concrete failure (HTTP status + server body, e.g.
+            // a 429 quota message with its reset time) to event-stream
+            // clients — TUI and web used to reduce this to a bare
+            // "compaction failed" while the real reason only appeared on
+            // the process's stderr. Emitted BEFORE the compaction_end
+            // defer so clients see start → error → end in order; the
+            // frontend clears its compacting spinner on compaction_end.
+            if (self.compaction_error_message) |old| self.alloc.free(old);
+            self.compaction_error_message = null;
+            if (self.provider.lastErrorText().len > 0) {
+                self.compaction_error_message = self.alloc.dupe(u8, self.provider.lastErrorText()) catch null;
+            }
+            if (self.compaction_error_message) |cem| {
+                var fbuf: [512]u8 = undefined;
+                const detail = sse.formatDetail(cem, &fbuf, 300);
+                if (detail.len > 0) {
+                    const esc = self.jsonEscaped(detail) catch null;
+                    if (esc) |e2| {
+                        defer self.alloc.free(e2);
+                        self.jsonEvent("{{\"type\":\"compaction_error\",\"message\":\"{s}\"}}", .{e2});
+                    }
+                }
+            }
             return e;
         };
         defer self.alloc.free(summary.text);

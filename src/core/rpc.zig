@@ -33,6 +33,7 @@ const msg = @import("message.zig");
 const ss = @import("session_store.zig");
 const config = @import("config.zig");
 const aiprovider = @import("../ai/provider.zig");
+const sse = @import("../ai/sse.zig");
 const shell = @import("../tools/shell.zig");
 const sl = @import("session_lock.zig");
 const compact = @import("compaction.zig");
@@ -1808,7 +1809,23 @@ pub const Rpc = struct {
     fn cmdCompact(self: *Rpc, job: *const Job) !void {
         const custom = job.text; // customInstructions
         const info = self.session.runCompaction(custom) catch {
-            self.fail(job.id, "compact", "compaction failed") catch {};
+            // pi/TUI show the provider's concrete error (HTTP status + body,
+            // e.g. a 429 quota message with its reset time); a bare
+            // "compaction failed" sent the user to the process's stderr to
+            // find out why. runCompactionReasoned already stashed the same
+            // text in compaction_error_message.
+            var eb: [512]u8 = undefined;
+            const detail = sse.formatDetail(
+                if (self.session.compaction_error_message) |m| m else self.session.provider.lastErrorText(),
+                &eb,
+                300,
+            );
+            var mb: [576]u8 = undefined;
+            const emsg = if (detail.len > 0)
+                std.fmt.bufPrint(&mb, "压缩失败：{s}", .{detail}) catch "压缩失败"
+            else
+                "压缩失败";
+            self.fail(job.id, "compact", emsg) catch {};
             return;
         };
         var o = std.array_list.Managed(u8).init(self.alloc);

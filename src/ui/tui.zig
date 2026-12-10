@@ -23,6 +23,7 @@ const events = @import("../core/events.zig");
 const image = @import("image.zig");
 const fuzzy = @import("fuzzy.zig");
 const compact = @import("../core/compaction.zig");
+const sse = @import("../ai/sse.zig");
 const skills = @import("../core/skills.zig");
 const sp = @import("../core/system_prompt.zig");
 const mcp = @import("../core/mcp.zig");
@@ -10821,7 +10822,22 @@ pub const TUI = struct {
                 agent.clearAbort();
                 self.note("compaction cancelled", .{});
             } else {
-                self.note("compaction failed: {s}", .{@errorName(e)});
+                // pi formatProviderError parity: show the provider's
+                // concrete failure (HTTP status + server body, e.g. a 429
+                // quota message with its reset time) instead of the bare
+                // Zig error name — "compaction failed: HttpError" sent the
+                // user digging through stderr for the real reason. The
+                // same text is on the JSON stream as compaction_error.
+                const raw: []const u8 = if (self.session.compaction_error_message) |m|
+                    m
+                else
+                    self.session.provider.lastErrorText();
+                var db: [512]u8 = undefined;
+                const detail = sse.formatDetail(raw, &db, 300);
+                if (detail.len > 0)
+                    self.note("compaction failed: {s}", .{detail})
+                else
+                    self.note("compaction failed: {s}", .{@errorName(e)});
             }
         } else if (agent.isAbortedGlobal()) {
             agent.clearAbort();
