@@ -65,7 +65,6 @@ button, select, textarea, input { font: inherit; color: inherit; }
   padding: 7px 16px; font-family: var(--mono); font-size: 12.5px;
 }
 
-.lock-banner.preview { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
 .lock-banner .btn { white-space: nowrap; }
 /* US-005: in-page fallback for an approval wait when system notifications
    are unavailable/denied. Theme-aware (uses the warning token) so it reads
@@ -274,18 +273,6 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
 .usage-bar[hidden] { display: none; }
 .usage-bar.warn { color: var(--warning, #cd9a22); }
 .usage-bar.danger { color: var(--error, #ea7f81); }
-
-/* Multi-session tabs: pill row above the chat head; dot pulses while that
-   tab's background turn is streaming. */
-.tab-bar { display: flex; gap: 6px; padding: 6px 12px 0; overflow-x: auto; }
-.tab-bar[hidden] { display: none; }
-.tab-bar .tab { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 999px; background: transparent; color: var(--muted); font: 500 12px/1.4 var(--mono); cursor: pointer; white-space: nowrap; }
-.tab-bar .tab.active { background: var(--bg-raise); color: var(--text); border-color: var(--border); }
-.tab-bar .tab .dot { width: 7px; height: 7px; border-radius: 999px; background: var(--line); }
-.tab-bar .tab .dot.busy { background: var(--success); animation: zpi-tab-pulse 1.2s ease-in-out infinite; }
-@keyframes zpi-tab-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
-.tab-bar .tab .tx { color: var(--dim); padding: 0 2px; }
-.tab-bar .tab .tx:hover { color: var(--error); }
 
 /* GFM tables: bordered cells, zebra rows, horizontal scroll for wide ones. */
 .msg.assistant .body .tbl-wrap { overflow-x: auto; margin: 8px 0; border: 1px solid var(--line); border-radius: 6px; }

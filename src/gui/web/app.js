@@ -84,7 +84,6 @@ async function switchTab(tag) {
   if (tag === state.activeTag) return;
   state.activeTag = tag;
   state.messages = [];
-  state.preview = null;
   const r2 = await rpc('get_messages');
   if (r2.success) reduce(state, r2);
   const r3 = await rpc('get_state');
@@ -424,29 +423,6 @@ async function settleIfStreaming() {
   }
 }
 
-// READ-ONLY preview of another session. The live turn (if any) keeps
-// running in the REAL session; this only swaps the transcript view. Closing
-// the preview restores the live transcript.
-async function peekSession(x) {
-  state._peekPath = x.path;
-  state._peekName = x.name || (x.id || '').slice(0, 8);
-  const r = await rpc('peek_messages', { name: x.path });
-  if (r.success) reduce(state, r);
-  state._peekPath = null;
-  state._peekName = null;
-  if (r.success) paint();
-}
-
-function closePreview() {
-  if (!state.preview) return;
-  reduce(state, { type: 'peek_close' });
-  // state.messages was NEVER swapped (the live transcript kept receiving
-  // SSE deltas while previewing), so no refetch is needed — just land the
-  // user back at the newest message.
-  state.jumpToLatest = true;
-  paint();
-}
-
 // Sidebar-first UX (tab pills are gone): every session is just a click.
 //  - Session already has an engine (a tab): switch the VIEW to it. If its
 //    turn is live, the transcript streams live and Enter steers — exactly
@@ -460,7 +436,7 @@ function findTabBySession(id) {
 }
 
 async function selectSession(x, quiet) {
-  if (state.session && x.id === state.session.id && state.activeTag === 0) { closePreview(); return; }
+  if (state.session && x.id === state.session.id && state.activeTag === 0) { paint(); return; }
   // 1) The session already has an engine → just view it.
   const tab = findTabBySession(x.id);
   if (tab) {
@@ -646,7 +622,6 @@ function paint() {
       r.applyTheme(state.theme);
     }
     r.transcript();
-    r.tabs();
     r.usage();
     r.chrome();
     r.models(state.models, state.model);
@@ -1074,17 +1049,6 @@ async function takeover() {
 }
 r.onTakeover = takeover;
 document.getElementById('lock-takeover').addEventListener('click', takeover);
-// Preview banner: back to the live session (no backend round-trip needed —
-// closing the preview swaps the transcript back and refetches messages).
-document.getElementById('preview-close').addEventListener('click', () => closePreview());
-// Preview → background tab (multi-task): the previewed session becomes a
-// real tab with its own turn engine; prompts there run in parallel with
-// THIS session.
-document.getElementById('preview-background').addEventListener('click', () => {
-  const path = document.getElementById('preview-background').dataset.path;
-  closePreview();
-  if (path) openTab({ path });
-});
 // Review-pane revert (issue #15): restore the file from git (or delete a
 // new one). The backend re-broadcasts changes_reverted; the pane re-fetches.
 r.onRevert = (path) => { rpc('revert_file', { name: path }); };

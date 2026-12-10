@@ -56,7 +56,6 @@
 
   <!-- ── middle: transcript + composer ─────────────────────────── -->
   <main class="chat">
-    <div class="tab-bar" id="tab-bar" hidden></div>
     <div class="chat-head">
       <span class="session-title" id="session-title">新会话</span>
       <span class="spacer"></span>
@@ -71,13 +70,6 @@
       <span class="lock-text" id="lock-text"></span>
       <span class="spacer"></span>
       <button class="btn primary" id="lock-takeover" hidden>接管</button>
-    </div>
-
-    <div class="lock-banner preview" id="preview-banner" hidden>
-      <span class="lock-text" id="preview-text"></span>
-      <span class="spacer"></span>
-      <button class="btn" id="preview-background" title="在独立标签页打开此会话，可与当前会话并行运行">并行运行 ↗</button>
-      <button class="btn primary" id="preview-close">返回当前会话</button>
     </div>
 
     <!-- US-005: in-page fallback when system notifications are off/denied -->

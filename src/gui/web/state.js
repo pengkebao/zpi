@@ -15,7 +15,6 @@ export const initialState = () => ({
   streaming: false,
   pendingAssistant: null,  // slot opened by message_start, consumed at message_end
   flushedTextIds: new Set(), // assistant slots whose text was flushed before a tool call (message_end replays must not duplicate them)
-  preview: null,           // {path, name, streaming, messages} when PREVIEWING another session (read-only; live turn unaffected)
   tabs: [{ tag: 0, name: '本页', sessionId: null }], // multi-session tabs; tag 0 = boot session
   activeTag: 0,            // which tab the composer/transcript shows
   tabBusy: {},             // tag -> bool (that tab's turn is running)
@@ -29,8 +28,6 @@ export const initialState = () => ({
   },
   tabStartedAt: {},        // tag -> server wall-clock ms the tab's turn began (0 = idle); keeps the 工作中 timer across switches/reloads
   usage: null,             // {input,output,cached,cost,contextTokens,contextWindow,autoCompaction}
-  _peekPath: null,         // scratch: path for the in-flight peek_messages rpc
-  _peekName: null,         // scratch: display name for the preview banner
   session: null,           // {id, path, name}
   sessions: [],            // [{id, path, timestamp, messageCount, name?, firstMessage?}]
   messages: [],            // rendered transcript: {kind:'user'|'assistant'|'tool'|'system'|'error'|'thinking', ...}
@@ -264,7 +261,6 @@ export function reduce(state, ev) {
       state.activeTag = ev.tag;
       state.messages = [];
       state.session = ev.session || null;
-      state.preview = null;
       return;
     }
 
@@ -279,7 +275,6 @@ export function reduce(state, ev) {
         const last = state.tabs[state.tabs.length - 1];
         state.activeTag = last ? last.tag : 0;
         state.messages = [];
-        state.preview = null;
         state.syncViewBusy();
         state.needsResync = true; // reload the now-active tab's transcript
       }
@@ -308,11 +303,6 @@ export function reduce(state, ev) {
       }
       state.pendingAssistant = null;
       state.flushedTextIds.clear();
-      return;
-
-    case 'peek_close':
-      // Close the read-only session preview (back to the live transcript).
-      state.preview = null;
       return;
 
     case 'turn_start':
@@ -485,9 +475,6 @@ export function reduce(state, ev) {
     case 'agent_settled': {
       state.syncViewBusy();
       if (!state.streaming) state.workStartedAt = null;
-      // A previewed session finished a background round (settled fires for
-      // the CURRENT session only, but the preview banner needs no refresh —
-      // the preview is static). Nothing to do here for previews.
       // Mark the CURRENT assistant slot as aborted before endAssistant
       // finalizes (and the trailing-empty drop below may remove it).
       if (ev.aborted) {
@@ -775,22 +762,6 @@ function applyResponse(state, ev) {
       state.jumpToLatest = true;
       return;
 
-    case 'peek_messages':
-      // READ-ONLY preview of another session. state.messages (the LIVE
-      // transcript) stays untouched: SSE deltas keep mutating it while the
-      // user reads the preview. The preview renders its own static
-      // snapshot (render.transcript picks preview.messages when set) —
-      // sharing one array here made the live turn's text bleed into the
-      // previewed session's view.
-      const pm = fromHistory(data?.messages || []);
-      if (data?.compactions > 0) pm.unshift({ id: nid(), kind: 'system', text: `会话已压缩 ${data.compactions} 次` });
-      state.preview = { path: state._peekPath || null, name: state._peekName || null, streaming: !!data.active, messages: pm };
-      state.jumpToLatest = true;
-      return;
-
-    case 'peek_close':
-      state.preview = null;
-      return;
     default:
       return;
   }

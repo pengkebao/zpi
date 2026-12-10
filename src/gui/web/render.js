@@ -41,10 +41,6 @@ export class Renderer {
       lockBanner: doc.getElementById('lock-banner'),
       lockText: doc.getElementById('lock-text'),
       lockTakeover: doc.getElementById('lock-takeover'),
-      previewBanner: doc.getElementById('preview-banner'),
-      previewText: doc.getElementById('preview-text'),
-      previewClose: doc.getElementById('preview-close'),
-      tabBar: doc.getElementById('tab-bar'),
       usageBar: doc.getElementById('usage-bar'),
       sideLeft: doc.getElementById('side-left'),
       sideRight: doc.getElementById('side-right'),
@@ -113,10 +109,7 @@ export class Renderer {
 
   transcript() {
     const { transcript, welcome } = this.el;
-    // Preview mode renders the peeked session's snapshot; the live
-    // transcript keeps receiving SSE deltas in state.messages and is shown
-    // again when the preview closes.
-    const items = this.state.preview ? this.state.preview.messages : this.state.messages;
+    const items = this.state.messages;
     welcome.hidden = items.length > 0 && !this.state.zeroModel;
 
     // Remove nodes for items that vanished (new session / switch).
@@ -544,20 +537,9 @@ export class Renderer {
     bar.classList.toggle('danger', pct != null && pct > 90);
   }
 
-  tabs() {
-    // Tab strip is GONE from the UX: sessions are switched in the sidebar,
-    // a running session keeps its (hidden) engine and shows the spinner on
-    // its sidebar row. The tab machinery itself stays (state.tabs,
-    // switchTab, per-tag SSE routing) — we just never show the pills.
-    const bar = this.el.tabBar;
-    if (!bar) return;
-    bar.hidden = true;
-  }
-
   chrome() {
     const s = this.state;
     this.el.conn.textContent = s.connected ? '已连接' : '连接中…';
-    this.tabs(); // tab strip re-renders on its own key (cheap no-op otherwise)
     this.el.conn.dataset.state = s.connected ? 'ok' : 'connecting';
     this.el.sessionTitle.textContent = s.session?.name || (s.messages.find((m) => m.kind === 'user')?.text || '').slice(0, 30) || '新会话';
     // Show the real project path (not the encoded --dir-- name).
@@ -624,25 +606,13 @@ export class Renderer {
     }
     // Preview mode: viewing another session while the live one keeps
     // running. Read-only composer + a banner with a close button.
-    const pv = s.preview;
     const locked = !!s.lock;
-    this.el.composer.classList.toggle('disabled', locked || s.zeroModel || !!pv);
-    this.el.input.disabled = locked || s.zeroModel || !!pv;
-    this.el.input.placeholder = pv ? '正在预览其它会话（只读）' : locked ? '此会话正在其它窗口中使用' : (s.zeroModel ? '还没有配置模型' : (s.streaming ? '流式中：Enter 插队(steer) · Alt+Enter 排队(follow-up) · Shift+Enter 换行' : '输入消息…  @ 引用文件 · / 调用 skill · Shift+Enter 换行'));
+    this.el.composer.classList.toggle('disabled', locked || s.zeroModel);
+    this.el.input.disabled = locked || s.zeroModel;
+    this.el.input.placeholder = locked ? '此会话正在其它窗口中使用' : (s.zeroModel ? '还没有配置模型' : (s.streaming ? '流式中：Enter 插队(steer) · Alt+Enter 排队(follow-up) · Shift+Enter 换行' : '输入消息…  @ 引用文件 · / 调用 skill · Shift+Enter 换行'));
     // The follow-up queue button only makes sense while a turn is running.
     const qfu = this.doc.getElementById('queue-fu');
-    if (qfu) qfu.hidden = !s.streaming || !!pv || locked;
-    if (this.el.previewBanner) {
-      if (pv) {
-        const name = pv.name || (pv.path ? (pv.path.split('/').pop() || '').replace(/\.jsonl$/, '').slice(0, 42) : '');
-        this.el.previewText.textContent = `正在预览 ${name}${pv.streaming ? '（进行中）' : ''} — 当前会话未受影响`;
-        const bg = this.doc.getElementById('preview-background');
-        if (bg) bg.dataset.path = pv.path || '';
-        this.el.previewBanner.hidden = false;
-      } else {
-        this.el.previewBanner.hidden = true;
-      }
-    }
+    if (qfu) qfu.hidden = !s.streaming || locked;
     // Session lock banner (spec §5.3): read-only + a takeover button.
     if (locked) {
       const h = s.lock.holder;
@@ -974,11 +944,6 @@ function prettyArgs(argsJson) {
 function tesc(s) { const d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
 
 function argsOf(a) { try { return JSON.parse(a || '{}'); } catch { return {}; } }
-function homeShort(p) {
-  if (!p) return '';
-  const h = window.__HOME || ''; // injected by index/template? fallback below
-  return p;
-}
 function trunc(s, n) { s = String(s == null ? '' : s); return s.length > n ? s.slice(0, n - 1) + '…' : s; }
 function linesOf(s) { return String(s == null ? '' : s).replace(/\s+$/, '').split('\n'); }
 
