@@ -82,7 +82,6 @@
 
     <!-- US-005: in-page fallback when system notifications are off/denied -->
     <div class="approval-banner" id="approval-banner" hidden></div>
-    <div class="queued-banner" id="queued-banner" hidden></div>
 
     <div class="transcript" id="transcript" aria-live="polite">
       <div class="welcome" id="welcome">
@@ -105,6 +104,10 @@
         </label>
       </div>
       <div class="attachments" id="attachments" hidden></div>
+      <!-- pi updatePendingMessagesDisplay: queued steering/follow-up rows sit
+           DIRECTLY above the composer box (TUI parity), not up at the chat
+           header where the eye isn't looking while typing. -->
+      <div class="queued-banner" id="queued-banner" hidden></div>
       <!-- TUI topBorderLine parity: the working/compacting status renders ON
            the composer's top border (fieldset-legend tag: `── ⠹ 工作中 12s ──`),
            replacing the old chat-header pill. -->

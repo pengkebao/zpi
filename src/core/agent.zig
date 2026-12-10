@@ -546,6 +546,24 @@ pub const Session = struct {
         return joined.toOwnedSlice(self.alloc) catch null;
     }
 
+    /// Remove ONE queued message by its position in the peek order
+    /// (steering first, then follow-up — the order queuedPeek returns and
+    /// the web's pending rows render). Returns the removed text (owned by
+    /// the caller) so the client can put it back into the composer; null
+    /// when the index is out of range (queue changed under the click).
+    pub fn removeQueuedAt(self: *Session, index: usize) ?[]u8 {
+        self.queue_mutex.lock(self.io) catch return null;
+        defer self.queue_mutex.unlock(self.io);
+        if (index < self.steering_queue.items.len) {
+            return self.steering_queue.orderedRemove(index);
+        }
+        const fi = index - self.steering_queue.items.len;
+        if (fi < self.followup_queue.items.len) {
+            return self.followup_queue.orderedRemove(fi);
+        }
+        return null;
+    }
+
     /// Queue `text` to steer the running turn (watcher thread; copies).
     pub fn queueSteering(self: *Session, text: []const u8) void {
         const copy = self.alloc.dupe(u8, text) catch return;

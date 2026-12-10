@@ -418,7 +418,7 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
 .send.stop { background: var(--warning); }
 /* Queued steering / follow-up rows (pi updatePendingMessagesDisplay):
    dim pending lines above the composer, tag-colored, ✕ restores all. */
-.queued-banner { padding: 4px 24px 0; max-width: 100%; }
+.queued-banner { padding: 2px 0 2px; max-width: 100%; }
 .queued-row {
   display: flex; align-items: center; gap: 8px; margin: 0 auto 2px;
   max-width: var(--content-w); font-family: var(--mono); font-size: 12px; color: var(--dim);

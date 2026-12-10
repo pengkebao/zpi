@@ -610,8 +610,25 @@ async function unqueueAll() {
   if (r.success && r.data && r.data.text) {
     input.value = input.value ? input.value + '\n\n' + r.data.text : r.data.text;
     autosize();
+    input.focus();
   }
   state.queued = [];
+  paint();
+}
+
+// One pending row's ✕: take THAT message back into the composer (it is
+// queued server-side, so removal must go through the backend) and leave the
+// rest of the queue untouched. The response carries the removed text plus
+// the remaining queue, so the rows re-render without a get_state round-trip.
+async function unqueueOne(i) {
+  const r = await rpc('unqueue_one', { index: i });
+  if (!r.success) return;
+  if (r.data && r.data.text) {
+    input.value = input.value ? input.value + '\n\n' + r.data.text : r.data.text;
+    autosize();
+    input.focus();
+  }
+  state.queued = (r.data && r.data.queued) || [];
   paint();
 }
 
@@ -635,7 +652,7 @@ function paint() {
     r.models(state.models, state.model);
     r.thinkingLevels(state.thinkingLevels, state.thinking);
     r.sessions();
-    r.queued(unqueueAll);
+    r.queued(unqueueOne);
     r.changes();
     r.attachments();
     // A tool may have touched a file: if the review pane is open, re-fetch.

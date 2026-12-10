@@ -113,6 +113,7 @@ pub const Rpc = struct {
         mode: ?[]const u8 = null, // steering/follow-up mode
         level: ?[]const u8 = null, // thinking level
         enabled: ?bool = null, // set_auto_compaction
+        index: ?usize = null, // unqueue_one: which queued row
         exclude: bool = false, // bash excludeFromContext
         images: ?[]const msg.ImageBlock = null, // prompt image attachments
         cwd: ?[]const u8 = null, // new_session: which project to start in
@@ -969,6 +970,10 @@ pub const Rpc = struct {
             .bool => |b| b,
             else => false,
         };
+        if (obj.get("index")) |ix| job.index = switch (ix) {
+            .integer => |n| (if (n >= 0) @as(?usize, @intCast(n)) else null),
+            else => null,
+        };
         if (obj.get("excludeFromContext")) |x| job.exclude = switch (x) {
             .bool => |b| b,
             else => false,
@@ -1000,7 +1005,7 @@ pub const Rpc = struct {
         // getters only hold it for their brief read of context/state).
         // unqueue must answer while a turn runs (a queued job would run
         // AFTER the turn ends — useless for "give my message back now").
-        if (std.mem.eql(u8, type_raw, "unqueue")) {
+        if (std.mem.eql(u8, type_raw, "unqueue") or std.mem.eql(u8, type_raw, "unqueue_one")) {
             self.execJobType(&job, cmdEnum(job.type));
             self.freeJob(&job);
             return;
@@ -1057,7 +1062,7 @@ pub const Rpc = struct {
 
     /// Command name → enum (Zig has no string switch).
     pub fn cmdEnum(t: []const u8) enum {
-        prompt, steer, follow_up, abort, clear_queue, unqueue, new_session, get_state,
+        prompt, steer, follow_up, abort, clear_queue, unqueue, unqueue_one, new_session, get_state,
         set_model, cycle_model, get_available_models, set_thinking_level,
         cycle_thinking_level, get_available_thinking_levels, set_steering_mode,
         set_follow_up_mode, compact, set_auto_compaction, bash,
@@ -1073,6 +1078,7 @@ pub const Rpc = struct {
         else if (std.mem.eql(u8, t, "abort")) .abort
         else if (std.mem.eql(u8, t, "clear_queue")) .clear_queue
         else if (std.mem.eql(u8, t, "unqueue")) .unqueue
+        else if (std.mem.eql(u8, t, "unqueue_one")) .unqueue_one
         else if (std.mem.eql(u8, t, "new_session")) .new_session
         else if (std.mem.eql(u8, t, "get_state")) .get_state
         else if (std.mem.eql(u8, t, "set_model")) .set_model
@@ -1150,6 +1156,47 @@ pub const Rpc = struct {
                 }
                 o2.append('}') catch {};
                 self.okData(job.id, "unqueue", o2.items) catch {};
+            },
+            .unqueue_one => {
+                // The web pending row's ✕: remove ONE queued message (by its
+                // position in the peek order) and hand the text back so the
+                // client can put it into the composer for editing. The full
+                // remaining queue rides along so the rows re-render without
+                // a get_state round-trip.
+                const idx = job.index orelse {
+                    self.fail(job.id, "unqueue_one", "missing \"index\"") catch {};
+                    return;
+                };
+                const removed = self.session.removeQueuedAt(idx);
+                var o3 = std.array_list.Managed(u8).init(self.alloc);
+                defer o3.deinit();
+                o3.appendSlice("{\"text\":") catch {};
+                if (removed) |t| {
+                    defer self.alloc.free(t);
+                    escape(&o3, t) catch {};
+                } else {
+                    // Out of range: the queue changed under the click (a
+                    // turn consumed it, another client removed first).
+                    o3.appendSlice("\"\"") catch {};
+                }
+                o3.appendSlice(",\"queued\":[") catch {};
+                {
+                    const q = self.session.queuedPeek();
+                    defer {
+                        for (q) |qm| self.alloc.free(qm.text);
+                        self.alloc.free(q);
+                    }
+                    for (q, 0..) |qm, i| {
+                        if (i > 0) o3.append(',') catch {};
+                        o3.appendSlice("{\"mode\":\"") catch {};
+                        o3.appendSlice(if (qm.mode == .steer) "steer" else "follow_up") catch {};
+                        o3.appendSlice("\",\"text\":") catch {};
+                        escape(&o3, qm.text) catch {};
+                        o3.append('}') catch {};
+                    }
+                }
+                o3.appendSlice("]}") catch {};
+                self.okData(job.id, "unqueue_one", o3.items) catch {};
             },
             .new_session => {
                 self.cmdNewSession(job) catch {};

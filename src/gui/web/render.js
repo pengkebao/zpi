@@ -424,8 +424,10 @@ export class Renderer {
   }
 
   // pi updatePendingMessagesDisplay: dim "Steering: / Follow-up:" rows
-  // above the editor, each with a ✕ that restores ALL queued messages to
-  // the composer (pi alt+up semantics, via the unqueue RPC).
+  // above the composer. Each row's ✕ restores THAT message into the
+  // composer for editing (pi alt+up restored everything at once — with the
+  // rows per-line, per-row removal is what the click means; the whole-queue
+  // unqueue RPC stays for compat).
   queued(onUnqueue) {
     const el = this.el.queuedBanner;
     if (!el) return;
@@ -433,7 +435,7 @@ export class Renderer {
     if (!q.length) { el.hidden = true; el.textContent = ''; return; }
     el.hidden = false;
     el.textContent = '';
-    for (const item of q) {
+    q.forEach((item, i) => {
       const row = this.doc.createElement('div');
       row.className = 'queued-row';
       const tag = this.doc.createElement('span');
@@ -444,12 +446,12 @@ export class Renderer {
       txt.textContent = item.text;
       const x = this.doc.createElement('button');
       x.className = 'q-x';
-      x.title = '全部退回输入框（= TUI alt+up）';
+      x.title = '退回输入框继续编辑';
       x.textContent = '✕';
-      x.addEventListener('click', () => onUnqueue && onUnqueue());
+      x.addEventListener('click', () => onUnqueue && onUnqueue(i));
       row.append(tag, txt, x);
       el.appendChild(row);
-    }
+    });
   }
 
   // Keep the transcript pinned to the bottom while late layout settles
