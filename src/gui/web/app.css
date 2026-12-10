@@ -660,10 +660,13 @@ body.resizing iframe, body.resizing textarea { pointer-events: none; }
 .zpi-spin.f9 i:nth-child(1), .zpi-spin.f9 i:nth-child(3), .zpi-spin.f9 i:nth-child(5) { opacity: 1; }
 /* f10 ⠏ → children [1, 2, 3, 5] */
 .zpi-spin.f10 i:nth-child(1), .zpi-spin.f10 i:nth-child(2), .zpi-spin.f10 i:nth-child(3), .zpi-spin.f10 i:nth-child(5) { opacity: 1; }
-/* Larger dots for the sidebar cell, spread to the ✂ glyph's ink width
-   (~10px) so the running animation reads the same size as the compacting
-   scissors in the same 26px slot. */
-.sess-run.zpi-spin { --zpi-spin-dot: 3px; --zpi-spin-gap: 4px; align-self: center; }
+/* Sidebar variant: the running spinner and the compacting ✂ are the SAME
+   element (.sess-run.zpi-spin), so .zpi-spin's own width calc would shrink
+   the 26px cell to the ring's 10px and park it flush against the row's
+   right border. Keep the ✂ cell's 26px footprint and center the grid
+   tracks inside it — then both glyphs share one geometry. */
+.sess-run.zpi-spin { --zpi-spin-dot: 3px; --zpi-spin-gap: 4px; align-self: center;
+  width: 26px; justify-content: center; align-content: center; }
 @media (prefers-reduced-motion: reduce) { .zpi-spin i { opacity: 0.85; } }
 
 /* ---- tool-result images (read of an image file) --------------------------
