@@ -15,6 +15,7 @@ export class Renderer {
     this.nodes = new Map();      // item.id -> element
     this.renderedText = new Map(); // item.id -> last text rendered
     this.expanded = new Set();   // tool callIds the user opened (stable across reloads)
+    this.thinkUser = new Map();  // thinking item.id -> user-toggled open state (wins over model-driven close)
     // Stream-follow state: true while the user is effectively at the bottom.
     // Decided BEFORE content mutates each paint (the old <160px check ran
     // AFTER insertion, so one tall block — a code fence, a table — pushed
@@ -116,6 +117,7 @@ export class Renderer {
         node.remove();
         this.nodes.delete(id);
         this.renderedText.delete(id);
+        this.thinkUser.delete(id);
       }
     }
 
@@ -179,10 +181,16 @@ export class Renderer {
         const el = d.createElement('details');
         el.className = 'thinking';
         el.innerHTML = '<summary><span class="t-label">思考</span><span class="t-peek"></span></summary><div class="body"></div>';
-        // Keep dataset.open in sync with USER toggles so paint() only applies
-        // model-driven state changes (streaming open → thinking_end close) and
-        // never fights a manual open/close.
-        el.addEventListener('toggle', () => { el.dataset.open = String(el.open); });
+        // User toggles WIN over model-driven open/close: remember the manual
+        // state per block so paint() never slams the <details> shut right
+        // after the user opened it. A PROGRAMMATIC node.open assignment also
+        // fires `toggle` (queued) — our own writes already updated
+        // dataset.open, so only a MISMATCH is a real user toggle.
+        el.addEventListener('toggle', () => {
+          if (el.dataset.open === String(el.open)) return; // our own write
+          this.thinkUser.set(item.id, el.open);
+          el.dataset.open = String(el.open);
+        });
         return el;
       }
       case 'tool': {
@@ -295,10 +303,20 @@ export class Renderer {
           if (peek) peek.textContent = (item.text || '').split('\n').find((l) => l.trim()) || '';
           this.renderedText.set(item.id, item.text);
         }
-        // Sync the open state when it CHANGES: endThinking flips it without a
-        // text change (a text-guarded update would leave it open forever), but
-        // user toggles of the <details> must survive subsequent paints.
-        const want = item.open && item.text.length < 4000;
+        // STREAMING thinking must grow the transcript, not an inner 320px
+        // scroller: a capped inner box (a) stopped the page from following —
+        // new lines appeared inside its own viewport while the screen "停在
+        // 那里" — and (b) swallowed every wheel-up (content grows faster than
+        // the user can exhaust the inner scroll), so the page could not be
+        // scrolled at all. The .streaming class lifts the cap; finished
+        // blocks keep it.
+        node.classList.toggle('streaming', !!item.open);
+        // Sync the open state when it CHANGES, but a USER toggle wins:
+        // endThinking flips item.open without a text change (a text-guarded
+        // update would leave it open forever), and without the override map
+        // every paint re-closed the details the user just opened.
+        const override = this.thinkUser.get(item.id);
+        const want = override !== undefined ? override : (item.open && item.text.length < 4000);
         if (node.dataset.open !== String(want)) {
           node.open = want;
           node.dataset.open = String(want);

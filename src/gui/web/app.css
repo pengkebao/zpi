@@ -339,6 +339,11 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 3p
 .thinking summary .t-label { color: var(--dim); }
 .thinking summary .t-peek { color: var(--dim); opacity: 0.75; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
 .thinking .body { padding: 4px 10px 4px 20px; white-space: pre-wrap; border-left: 2px solid var(--line); max-height: 320px; overflow: auto; }
+/* While streaming, NO inner cap: the transcript itself must grow (the page
+   follows the stream) and wheel-up must bubble to the page instead of being
+   swallowed by an inner scroller the growing content never lets reach the
+   top of. Finished blocks go back to the capped, scrollable box. */
+.thinking.streaming .body { max-height: none; overflow: visible; }
 
 /* ---- composer ---- */
 .composer-wrap { position: relative; padding: 8px 24px 14px; width: 100%; }
