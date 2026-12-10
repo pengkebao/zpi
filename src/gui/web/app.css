@@ -665,8 +665,11 @@ body.resizing iframe, body.resizing textarea { pointer-events: none; }
    the 26px cell to the ring's 10px and park it flush against the row's
    right border. Keep the ✂ cell's 26px footprint and center the grid
    tracks inside it — then both glyphs share one geometry. */
-.sess-run.zpi-spin { --zpi-spin-dot: 3px; --zpi-spin-gap: 4px; align-self: center;
-  width: 26px; justify-content: center; align-content: center; }
+.sess-run.zpi-spin { --zpi-spin-dot: 3px; --zpi-spin-gap: 1.5px; align-self: center;
+  width: 26px; justify-content: center; align-content: center;
+  /* row-gap as before (12px tall), column-gap spread so the ring reads
+     the ✂ glyph's ~10px ink width */
+  gap: var(--zpi-spin-gap) 4px; }
 @media (prefers-reduced-motion: reduce) { .zpi-spin i { opacity: 0.85; } }
 
 /* ---- tool-result images (read of an image file) --------------------------
