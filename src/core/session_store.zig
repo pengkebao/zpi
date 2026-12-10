@@ -976,6 +976,12 @@ pub const Store = struct {
     /// compact JSON ("role":"user") — tool messages never satisfy it.
     fn hasConversation(self: *Store) bool {
         for (self.entries.items) |e| {
+            // Model/thinking changes count too: a user who opens the GUI,
+            // switches model and reloads must find the choice recorded —
+            // with only "message" kinds here the file was never created,
+            // so the reload fell back to the boot default ("页面刷新又恢复
+            // 默认值了").
+            if (e.kind == .model_change or e.kind == .thinking_level_change) return true;
             if (e.kind != .message) continue;
             if (std.mem.indexOf(u8, e.line, "\"role\":\"user\"") != null or
                 std.mem.indexOf(u8, e.line, "\"role\":\"assistant\"") != null) return true;

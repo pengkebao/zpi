@@ -1482,10 +1482,14 @@ pub const Rpc = struct {
         try escape(&o, snap.model.id);
         // Full "provider/id" ref for the web <select>: several providers may
         // expose the same id, and the bare id alone selected the first match.
-        try o.appendSlice(",\"modelRef\":");
-        try escape(&o, snap.model.provider);
-        try o.append('/');
-        try escape(&o, snap.model.id);
+        // (One string, not provider"/"id — a bare slash between two JSON
+        // strings is invalid JSON and the whole get_state died on the client.)
+        const ref = std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ snap.model.provider, snap.model.id }) catch null;
+        if (ref) |r| {
+            defer self.alloc.free(r);
+            try o.appendSlice(",\"modelRef\":");
+            try escape(&o, r);
+        }
         try o.appendSlice(",\"thinkingLevel\":\"");
         try o.appendSlice(snap.thinking.name());
         try o.appendSlice(if (s.turn_running.load(.acquire)) "\",\"isStreaming\":true,\"isCompacting\":false,\"turnStartedAt\":" else "\",\"isStreaming\":false,\"isCompacting\":false,\"turnStartedAt\":");
