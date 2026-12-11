@@ -53,7 +53,12 @@ pub fn estimateTokens(m: *const msg.Message) u64 {
             .thinking => |t| chars += estimateTextTokens(t),
             .tool_call => |tc| chars += estimateTextTokens(tc.name) + estimateTextTokens(tc.arguments),
             .tool_result => |tr| chars += estimateTextTokens(tr.content),
-            .image => chars += ESTIMATED_IMAGE_CHARS,
+            // 4800 CHARS ≈ 1200 tokens — the chars/4 conversion happens here
+            // because `chars` is token-native since the CJK estimator
+            // (estimateTextTokens returns tokens, the final /4 is gone).
+            // Missing this conversion charged 4800 TOKENS per image — 4x —
+            // tripping auto-compaction early in image-heavy sessions.
+            .image => chars += ESTIMATED_IMAGE_CHARS / 4,
         }
     }
     return chars;
