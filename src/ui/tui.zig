@@ -21,6 +21,8 @@ const ptmod = @import("../core/prompt_template.zig");
 const trust = @import("../core/trust.zig");
 const events = @import("../core/events.zig");
 const image = @import("image.zig");
+const jpeg = @import("../tools/image_jpeg.zig");
+const png_enc = @import("../tools/image_png.zig");
 const fuzzy = @import("fuzzy.zig");
 const compact = @import("../core/compaction.zig");
 const sse = @import("../ai/sse.zig");
@@ -9236,6 +9238,19 @@ pub const TUI = struct {
                 const max_h = image.defaultMaxHeight(cap);
                 if (e.image_line != null and e.image_line_width == cap) return; // unchanged
                 const size = image.cellSize(d, cap, max_h, true);
+                // The kitty graphics protocol only defines f=0 (RGBA) and
+                // f=1 (PNG); the JPEG-payload shortcut (f=100) zpi used to
+                // emit is a non-standard extension Ghostty rejects SILENTLY
+                // (q=2 swallows the error reply), so every read-of-JPEG
+                // rendered as blank rows. Re-encode JPEG payloads to PNG
+                // (f=1, universally supported) before transmission.
+                var wire_owned: ?[]u8 = null;
+                defer if (wire_owned) |w| self.session.alloc.free(w);
+                const wire_b64: []const u8 = if (std.mem.eql(u8, m, "image/jpeg"))
+                    (self.jpegToPngB64(data) catch data)
+                else
+                    data;
+                if (wire_b64.ptr != data.ptr) wire_owned = @constCast(wire_b64);
                 // Allocate the id once and keep it: re-issuing the same id
                 // moves the placement in place, a new id would leak the old.
                 const id = e.image_id orelse blk: {
@@ -9243,7 +9258,7 @@ pub const TUI = struct {
                     e.image_id = nid;
                     break :blk nid;
                 };
-                const seq = image.encodeKitty(self.session.alloc, data, id, size.columns, size.rows) catch return;
+                const seq = image.encodeKitty(self.session.alloc, wire_b64, id, size.columns, size.rows) catch return;
                 // Fresh bytes must be re-transmitted (pi transmissionGeneration
                 // bump): drop the uploaded mark so the paint loop sends the
                 // full a=T again instead of a=p re-anchor.
@@ -9279,6 +9294,29 @@ pub const TUI = struct {
     fn nextKittyImageId(self: *TUI) u32 {
         self.kitty_image_next_id += 1;
         return self.kitty_image_next_id;
+    }
+
+    /// Decode a base64 JPEG and re-encode it as base64 PNG (kitty wire
+    /// format: the graphics protocol only defines f=0 RGBA / f=1 PNG, and
+    /// Ghostty silently drops the non-standard f=100 JPEG payload — see
+    /// refreshImageEntry). Returns the original slice on any failure so the
+    /// caller falls back to the (possibly unsupported) input bytes. The
+    /// result is heap-allocated; the caller owns it when it differs from
+    /// the input.
+    fn jpegToPngB64(self: *TUI, b64_jpeg: []const u8) ![]u8 {
+        const alloc = self.session.alloc;
+        const n = try std.base64.standard.Decoder.calcSizeForSlice(b64_jpeg);
+        const raw = try alloc.alloc(u8, n);
+        defer alloc.free(raw);
+        try std.base64.standard.Decoder.decode(raw, b64_jpeg);
+        var img = jpeg.decode(alloc, raw) catch return error.NotJpeg;
+        defer img.deinit(alloc);
+        const png_bytes = try png_enc.encode(alloc, img);
+        defer alloc.free(png_bytes);
+        const enc = std.base64.standard.Encoder;
+        const out = try alloc.alloc(u8, enc.calcSize(png_bytes.len));
+        _ = enc.encode(out, png_bytes);
+        return out;
     }
 
     /// The transcript's first block: startup header (pi: headerContainer is
@@ -9593,8 +9631,17 @@ pub const TUI = struct {
                             };
                         },
                         .tool => {
+                            // A read-of-image result carries its picture as a
+                            // sibling .image block (persisted by the writer);
+                            // restore it so the picture survives resume.
                             for (m.blocks.items) |b| switch (b) {
-                                .tool_result => |tr| self.replayToolResult(tr),
+                                .tool_result => |tr| {
+                                    self.replayToolResult(tr);
+                                    for (m.blocks.items) |ib| switch (ib) {
+                                        .image => |img| self.replayToolImage(tr.tool_call_id, img),
+                                        else => {},
+                                    };
+                                },
                                 else => {},
                             };
                         },
@@ -10369,6 +10416,18 @@ pub const TUI = struct {
             return;
         };
         self.renderToolBlockAt(self.tool_calls.items.len - 1);
+    }
+
+    /// Resume replay: restore the inline image of a read-of-image result.
+    /// buildImageForEntry dup's the bytes, so the message keeps ownership;
+    /// the block is re-rendered with the image rows appended.
+    fn replayToolImage(self: *TUI, tool_call_id: []const u8, img: cmsg.ImageBlock) void {
+        for (self.tool_calls.items, 0..) |*e, i| {
+            if (!std.mem.eql(u8, e.id, tool_call_id)) continue;
+            self.buildImageForEntry(e, img.data, img.mime);
+            self.renderToolBlockAt(i);
+            return;
+        }
     }
 
     fn replayToolResult(self: *TUI, tr: cmsg.ToolResult) void {
