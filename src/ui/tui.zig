@@ -1028,6 +1028,11 @@ pub const TUI = struct {
     /// per loop iteration, before waiting for input.
     tick_ctx: ?*anyopaque = null,
     tick_fn: ?*const fn (ctx: *anyopaque, t: *TUI) void = null,
+    /// True while the MCP handshake thread is still running: the input loop
+    /// polls instead of blocking so the completion tick (tool registration
+    /// + problem report) runs as soon as it finishes, not on the next key.
+    /// Cleared by the tick hook once registration happened.
+    mcp_connect_pending: bool = false,
 
     const TrustPrompt = struct {
         cwd: []u8,
@@ -11777,7 +11782,7 @@ pub const TUI = struct {
             // context.invalidate()). Without this the loop blocked on the
             // next keypress and the timer froze until some unrelated
             // redraw happened to repaint the row.
-            self.key_reader.poll = self.sv.hide_at_ms != null or self.flash_msg != null or self.wheel_frame_pending or self.drag_frame_pending or self.compacting or self.anyPendingShellTool();
+            self.key_reader.poll = self.sv.hide_at_ms != null or self.flash_msg != null or self.wheel_frame_pending or self.drag_frame_pending or self.compacting or self.anyPendingShellTool() or self.mcp_connect_pending or self.force_full_repaint;
             const key = self.key_reader.nextKey() catch break;
             // Compaction finished on its worker thread: render the result and
             // flush the queue (main thread only, like a normal turn end).
@@ -11836,7 +11841,7 @@ pub const TUI = struct {
                 // pipe byte-silently-but-constantly).
                 const tool_timer_ticked = self.tickToolTimerLocked(now_ms);
                 const need = drag_ticked or self.wheel_frame_pending or scrollbar_ticked or tool_timer_ticked or
-                    (had_flash and self.flash_msg == null);
+                    (had_flash and self.flash_msg == null) or self.force_full_repaint;
                 self.wheel_frame_pending = false;
                 if (need) self.redrawLocked();
                 self.render_mutex.unlock(self.io);

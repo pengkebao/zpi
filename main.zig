@@ -450,7 +450,11 @@ const McpConnect = struct {
         if (self.thread) |th| th.join();
         self.thread = null;
         self.registerOnce();
-        t.note("MCP: {d} server(s) connected", .{self.mgr.servers.items.len});
+        t.mcp_connect_pending = false;
+        reportProblems(self.mgr, self.registry, t);
+        // A problem note landed in the scrollback from a tick (no keypress):
+        // make the loop's idle redraw pick it up now instead of on next key.
+        t.force_full_repaint = true;
     }
 
     /// Blocking variant: print mode and shutdown wait for the thread, then
@@ -468,6 +472,40 @@ const McpConnect = struct {
 fn mcpTickHook(ctx_ptr: *anyopaque, t: *tui.TUI) void {
     const mc: *McpConnect = @ptrCast(@alignCast(ctx_ptr));
     mc.tick(t);
+}
+
+/// pi `reportProblems`: a successful handshake is silent; only servers that
+/// need the user are announced, with a pointer to /mcp — a server that
+/// failed to connect, or tools that are registered but unreachable because
+/// `tool_search` (their only access path) is not active.
+fn reportProblems(mgr: *mcp.Manager, registry: *tools.Registry, t: *tui.TUI) void {
+    for (mgr.servers.items) |srv| {
+        if (srv.connected or !srv.enabled) continue;
+        if (srv.error_msg) |e| {
+            t.note("MCP server \"{s}\" failed: {s} — /mcp to fix", .{ srv.name, e });
+        }
+    }
+    // Tools whose only access path is tool_search, while tool_search itself
+    // is missing (--exclude-tools, an mcp__ allowlist without it) or inactive:
+    // they can never be loaded.
+    const search = registry.find("tool_search");
+    const search_active = if (search) |s| s.active else false;
+    if (!search_active) {
+        var names_buf = std.array_list.Managed(u8).init(t.alloc);
+        defer names_buf.deinit();
+        for (registry.tools.items) |*tl| {
+            if (tl.active or !tool_search.isSearchable(tl.exposure)) continue;
+            if (names_buf.items.len > 0) names_buf.appendSlice(", ") catch break;
+            names_buf.appendSlice(tl.name) catch break;
+            if (names_buf.items.len > 200) {
+                names_buf.appendSlice("…") catch {};
+                break;
+            }
+        }
+        if (names_buf.items.len > 0) {
+            t.note("MCP tools unreachable (tool_search is not active): {s}", .{names_buf.items});
+        }
+    }
 }
 
 /// State the trust reload hook needs: everything main used to wire MCP up,
@@ -538,7 +576,7 @@ fn trustReloadCb(ctx_ptr: *anyopaque, t: *tui.TUI, trusted: bool) void {
         _ = mgr.registerTools(ctx.registry);
         _ = mcp.registerResourceTools(mgr, ctx.registry);
         ctx.mcp_mgr.* = mgr;
-        t.note("MCP: {d} server(s) after trust reload", .{mgr.servers.items.len});
+        reportProblems(mgr, ctx.registry, t);
     }
     // Replay the tool-selection filters over the fresh MCP tools.
     if (ctx.exclude_list) |ex| {
@@ -2292,6 +2330,9 @@ pub fn main(init: std.process.Init) !void {
         if (mcp_connect) |*mc| {
             t.tick_ctx = @ptrCast(mc);
             t.tick_fn = &mcpTickHook;
+            // Poll until the handshake thread finishes so the completion tick
+            // (and any problem report) is not delayed until the next keypress.
+            t.mcp_connect_pending = mc.thread != null;
         }
         // Project trust ask (H4): pi TrustSelectorComponent runs before any
         // other interaction; choosing Trust hot-loads project resources via
