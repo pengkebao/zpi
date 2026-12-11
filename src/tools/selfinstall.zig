@@ -1,25 +1,21 @@
-//! `zpi --install` — self-install / self-update.
+//! `zpi --install` / `zpi --update [version]` — self-install & self-update.
 //!
-//! The official installers (`install.sh` / `install.ps1`) drive curl from the
-//! outside; this path lets someone who downloaded the binary by hand
-//! (browser, scp, AirDrop…) finish the install without touching a script:
+//! --install (offline, the manual-download path):
+//!   Someone downloads a zpi binary by hand (browser, scp, AirDrop), drops it
+//!   anywhere, chmod +x, then runs it ONCE with --install: the binary copies
+//!   ITSELF to the user's bin directory (read own exe → write sibling →
+//!   rename). No network, no scripts. Re-running after a version bump there
+//!   updates in place; same version → "already installed".
 //!
-//!   zpi --install          download the latest release, verify, install
-//!   zpi --install 0.2.0    pin an exact version
+//! --update [version] (online):
+//!   Fetch the latest release (or the pinned version) and install it. Mirrors
+//!   install.sh: SHA256 checked against the SAME source's SHA256SUMS, atomic
+//!   replace, macOS un-quarantine + ad-hoc re-sign. Sources in order:
+//!   https://zpi.yumakeji.cn/dl/<version>/ (fast in CN), GitHub Releases
+//!   (global fallback). Network failure → clear error, exit 1.
 //!
-//! Behavior mirrors install.sh:
-//!   * destination `~/.local/bin/zpi` (POSIX) / `%LOCALAPPDATA%\zpi\zpi.exe`
-//!     (Windows), overridable with `ZPI_INSTALL_DIR`;
-//!   * SHA256 checked against the SHA256SUMS of the SAME source, so a stale
-//!     mirror can never pair a checksum with someone else's binary;
-//!   * atomic replace (write sibling, rename over);
-//!   * macOS: quarantine dropped + ad-hoc re-sign (arm64 Gatekeeper refuses
-//!     unsigned executables);
-//!   * idempotent: same version already installed → say so, exit 0; other
-//!     version → update in place.
-//!
-//! Sources, in order: https://zpi.yumakeji.cn/dl/<version>/ (fast in CN),
-//! then GitHub Releases (global fallback).
+//! Destination for both: `~/.local/bin/zpi` (POSIX) / `%LOCALAPPDATA%\zpi
+//! \zpi.exe` (Windows), overridable with `ZPI_INSTALL_DIR`.
 //!
 //! Runs before any config load; needs no config, model, or session.
 
@@ -37,11 +33,11 @@ const max_sums_bytes: usize = 4 << 10;
 
 /// 0.17.1's std.http.Client has no timeout support (ConnectTcpOptions.timeout
 /// is a TODO in std — never wired to the socket), so a hung/unreachable
-/// GitHub would stall `--install` forever. This watchdog mirrors install.sh's
+/// server would stall `--update` forever. This watchdog mirrors install.sh's
 /// `curl --connect-timeout 10 --retry 2` roughly: a whole-run budget, then
 /// die loudly. 90s is generous for the primary site and enough for one slow
 /// GitHub attempt.
-const install_deadline_ns: u64 = 90 * std.time.ns_per_s;
+const update_deadline_ns: u64 = 90 * std.time.ns_per_s;
 
 fn startWatchdog(io: std.Io) void {
     const t = std.Thread.spawn(.{}, watchdog, .{io}) catch return; // best effort
@@ -49,31 +45,105 @@ fn startWatchdog(io: std.Io) void {
 }
 
 fn watchdog(io: std.Io) void {
-    io.sleep(.fromNanoseconds(install_deadline_ns), .awake) catch {};
+    io.sleep(.fromNanoseconds(update_deadline_ns), .awake) catch {};
     std.debug.print(
-        "zpi install: timed out after {d}s — aborting (network too slow or unreachable)\n",
-        .{install_deadline_ns / std.time.ns_per_s},
+        "zpi update: timed out after {d}s — aborting (network too slow or unreachable)\n",
+        .{update_deadline_ns / std.time.ns_per_s},
     );
     std.process.exit(1);
 }
 
+/// `zpi --install` — install THIS binary to the user's bin directory.
+/// Zero network: the bytes come from the running executable itself. This is
+/// the manual-download path: browser / scp / AirDrop a zpi binary anywhere,
+/// chmod +x, run it once with --install, done.
+pub fn runInstall(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    environ: std.process.Environ,
+    self_version: []const u8,
+) u8 {
+    var target = InstallTarget.detect(alloc, environ) orelse {
+        say("cannot determine the install location (set HOME / LOCALAPPDATA, or ZPI_INSTALL_DIR)");
+        return 1;
+    };
+    defer target.deinit(alloc);
+    sayf("installing this binary (v{s}) → {s}", .{ self_version, target.dest_path });
 
-/// Entry point for `zpi --install [version]`. Returns the process exit code.
-pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, version_arg: ?[]const u8) u8 {
+    const self_path = std.process.executablePathAlloc(io, alloc) catch null;
+    defer if (self_path) |p| alloc.free(p);
+    if (self_path == null or self_path.?.len == 0) {
+        say("cannot locate the running executable — use '--update' to fetch a release instead");
+        return 1;
+    }
+
+    // Running FROM the destination already (e.g. ~/.local/bin/zpi --install)?
+    // Compare REAL paths: executablePathAlloc resolves symlinks (/tmp →
+    // /private/tmp on macOS), so a string compare would never match.
+    {
+        var dest_real_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dest_dir_path = dirName(target.dest_path);
+        const dest_base = target.dest_path[dest_dir_path.len..];
+        const stripped_base = if (dest_base.len > 0) dest_base[1..] else "zpi";
+        var dr = std.Io.Dir.openDirAbsolute(io, dest_dir_path, .{}) catch null;
+        if (dr) |*d| {
+            defer d.close(io);
+            if (d.realPathFile(io, stripped_base, &dest_real_buf)) |n| {
+                if (std.mem.eql(u8, dest_real_buf[0..n], self_path.?)) {
+                    sayf("v{s} is already installed at {s} — nothing to do", .{ self_version, target.dest_path });
+                    say("run 'zpi' to start");
+                    return 0;
+                }
+            } else |_| {}
+        }
+    }
+
+    const binary = readSelfBytes(io, alloc, self_path.?) orelse {
+        say("cannot read the running executable — use '--update' to fetch a release instead");
+        return 1;
+    };
+    defer alloc.free(binary);
+
+    // Idempotence: a same-version zpi already lives at the destination?
+    if (installedVersionAt(io, alloc, target.dest_path)) |existing| {
+        defer alloc.free(existing);
+        if (std.mem.eql(u8, existing, self_version)) {
+            sayf("v{s} is already installed at {s} — nothing to do", .{ self_version, target.dest_path });
+            say("run 'zpi' to start");
+            return 0;
+        }
+        sayf("updating {s} → {s}", .{ existing, self_version });
+    }
+
+    return finishInstall(io, alloc, environ, binary, self_version, target);
+}
+
+/// `zpi --update [version]` — fetch a release over the network (latest by
+/// default, or the pinned version) and install it. Never falls back to the
+/// running binary: if the network fails, say so and exit 1.
+pub fn runUpdate(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    environ: std.process.Environ,
+    self_version: []const u8,
+    version_arg: ?[]const u8,
+) u8 {
     startWatchdog(io);
-    say("resolving version…");
+
     var version_buf: [64]u8 = undefined;
-    const version = resolveVersion(io, version_arg, &version_buf) catch |e| switch (e) {
-        error.NoNetwork => {
-            say("cannot reach zpi.yumakeji.cn or GitHub — check your network");
-            return 1;
-        },
-        error.BadVersion => {
+    const version: []const u8 = if (version_arg) |arg|
+        parseVersionArg(arg, &version_buf) catch {
             say("version must look like 0.2.0 (digits, dots, dashes)");
             return 1;
-        },
+        }
+    else blk: {
+        say("checking the latest release…");
+        break :blk fetchLatestVersion(io, &version_buf) catch {
+            say("cannot reach zpi.yumakeji.cn or GitHub to look up the latest release — check your network");
+            return 1;
+        };
     };
-    sayf("version {s}", .{version});
+    sayf("updating to v{s} (this binary is v{s})", .{ version, self_version });
 
     var target = InstallTarget.detect(alloc, environ) orelse {
         say("cannot determine the install location (set HOME / LOCALAPPDATA, or ZPI_INSTALL_DIR)");
@@ -82,7 +152,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, v
     defer target.deinit(alloc);
     sayf("destination {s}", .{target.dest_path});
 
-    // Already installed?
+    // Idempotence: the destination already has this exact version?
     if (installedVersionAt(io, alloc, target.dest_path)) |existing| {
         defer alloc.free(existing);
         if (std.mem.eql(u8, existing, version)) {
@@ -93,21 +163,74 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, v
         sayf("updating {s} → {s}", .{ existing, version });
     }
 
+    const binary = tryDownload(alloc, io, version) orelse return 1;
+    defer alloc.free(binary);
+
+    return finishInstall(io, alloc, environ, binary, version, target);
+}
+
+/// Shared tail of both entry points: atomic replace + platform finishing +
+/// the success report. `binary` is freed by the caller.
+fn finishInstall(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    environ: std.process.Environ,
+    binary: []const u8,
+    version: []const u8,
+    target: InstallTarget,
+) u8 {
+    const t = target;
+    installBinary(io, alloc, binary, t.dest_path) catch |e| {
+        switch (e) {
+            error.DestBusy => sayf(
+                "cannot replace {s} — close running zpi sessions and retry",
+                .{t.dest_path},
+            ),
+            error.DestPermission => sayf(
+                "cannot create {s} — check permissions",
+                .{dirName(t.dest_path)},
+            ),
+            else => sayf("cannot write {s} — check permissions", .{t.dest_path}),
+        }
+        return 1;
+    };
+
+    sayf("{s} installed → {s}", .{ version, t.dest_path });
+    printPathHint(alloc, environ, t.install_dir);
+    say("run 'zpi' to start. First time: /login to add a provider (API key), then just talk.");
+    return 0;
+}
+
+/// Bytes of the running executable, for offline self-install. null when the
+/// file is gone (Linux “(deleted)”) or suspiciously small.
+fn readSelfBytes(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ?[]u8 {
+    const data = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(max_binary_bytes + 1)) catch return null;
+    if (data.len < 1024) {
+        alloc.free(data);
+        return null;
+    }
+    return data;
+}
+
+/// Download `version` from the first source that serves a checksum-matching
+/// binary. All failure modes print their own message.
+fn tryDownload(alloc: std.mem.Allocator, io: std.Io, version: []const u8) ?[]u8 {
     var client = std.http.Client{ .allocator = alloc, .io = io };
     defer std.http.Client.deinit(&client);
 
-    const asset_name = assetName(alloc) catch return 1;
+    const asset_name = assetName(alloc) catch {
+        say("this platform has no release asset (x64 / arm64 only)");
+        return null;
+    };
     defer alloc.free(asset_name);
 
     const sources = [_]struct { label: []const u8, base: []const u8 }{
         .{ .label = "zpi.yumakeji.cn", .base = primary_base },
         .{ .label = "github.com", .base = github_base },
     };
-
-    var downloaded: ?[]u8 = null;
     for (sources) |src| {
-        sayf("downloading from {s}…", .{src.label});
-        downloaded = trySource(alloc, &client, src.base, version, asset_name) catch |e| switch (e) {
+        sayf("downloading v{s} from {s}…", .{ version, src.label });
+        const got = trySource(alloc, &client, src.base, version, asset_name) catch |e| switch (e) {
             error.NotFound => {
                 say("   not on this source, trying the next…");
                 continue;
@@ -125,33 +248,10 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, v
                 continue;
             },
         };
-        if (downloaded != null) break;
+        return got;
     }
-    const binary = downloaded orelse {
-        say("download failed from zpi.yumakeji.cn and GitHub — nothing was installed");
-        return 1;
-    };
-    defer alloc.free(binary);
-
-    installBinary(io, alloc, binary, target.dest_path) catch |e| {
-        switch (e) {
-            error.DestBusy => sayf(
-                "cannot replace {s} — close running zpi sessions and retry",
-                .{target.dest_path},
-            ),
-            error.DestPermission => sayf(
-                "cannot create {s} — check permissions",
-                .{dirName(target.dest_path)},
-            ),
-            else => sayf("cannot write {s} — check permissions", .{target.dest_path}),
-        }
-        return 1;
-    };
-
-    sayf("{s} installed → {s}", .{ version, target.dest_path });
-    printPathHint(alloc, environ, target.install_dir);
-    say("run 'zpi' to start. First time: /login to add a provider (API key), then just talk.");
-    return 0;
+    say("download failed from zpi.yumakeji.cn and GitHub — nothing was installed");
+    return null;
 }
 
 /// Fetch SHA256SUMS, parse it, fetch the binary, verify. Returns the verified
@@ -303,22 +403,25 @@ fn installBinary(
 
 /// "latest" → GET <primary>latest/version.txt ("0.2.0 1430818 …") and take
 /// the first token; an explicit "0.2.0"/"v0.2.0" is validated and used as-is.
-fn resolveVersion(io: std.Io, version_arg: ?[]const u8, buf: *[64]u8) ![]const u8 {
-    const arg = version_arg orelse {
-        const url = primary_base ++ "latest/version.txt";
-        var client = std.http.Client{ .allocator = std.heap.page_allocator, .io = io };
-        defer std.http.Client.deinit(&client);
-        const body = fetchLimited(std.heap.page_allocator, &client, url, 256, true) catch return error.NoNetwork;
-        defer std.heap.page_allocator.free(body);
-        const line = firstToken(body) orelse return error.BadVersion;
-        if (!looksLikeVersion(line)) return error.BadVersion;
-        @memcpy(buf[0..line.len], line);
-        return buf[0..line.len];
-    };
+/// "0.2.0" / "v0.2.0" → validated version string in `buf`.
+fn parseVersionArg(arg: []const u8, buf: *[64]u8) ![]const u8 {
     const v = if (arg.len > 1 and (arg[0] == 'v' or arg[0] == 'V')) arg[1..] else arg;
     if (!looksLikeVersion(v)) return error.BadVersion;
     @memcpy(buf[0..v.len], v);
     return buf[0..v.len];
+}
+
+/// GET <primary>latest/version.txt ("0.2.0 1430818 …") → first token.
+fn fetchLatestVersion(io: std.Io, buf: *[64]u8) ![]const u8 {
+    const url = primary_base ++ "latest/version.txt";
+    var client = std.http.Client{ .allocator = std.heap.page_allocator, .io = io };
+    defer std.http.Client.deinit(&client);
+    const body = fetchLimited(std.heap.page_allocator, &client, url, 256, true) catch return error.NoNetwork;
+    defer std.heap.page_allocator.free(body);
+    const line = firstToken(body) orelse return error.BadVersion;
+    if (!looksLikeVersion(line)) return error.BadVersion;
+    @memcpy(buf[0..line.len], line);
+    return buf[0..line.len];
 }
 
 fn looksLikeVersion(v: []const u8) bool {
@@ -347,10 +450,13 @@ fn installedVersionAt(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ?[
     const line = firstTokenLine(printed) orelse return null;
     var it = std.mem.tokenizeAny(u8, line, " \t");
     _ = it.next() orelse return null; // "zpi"
-    const v = it.next() orelse return null; // "v0.2.0"
+    const v = it.next() orelse return null; // "v0.2.0" / "v0.2.1-dev"
     if (v.len < 2 or v[0] != 'v') return null;
+    // Same charset as looksLikeVersion (semver-ish); output is NOT used as a
+    // command, only compared against build_info.version, so letters in
+    // prerelease suffixes ("0.2.1-dev") must pass.
     for (v[1..]) |c| switch (c) {
-        '0'...'9', '.', '-', '+' => {},
+        '0'...'9', '.', '-', '+', 'a'...'z', 'A'...'Z' => {},
         else => return null,
     };
     return alloc.dupe(u8, v[1..]) catch null;

@@ -964,8 +964,10 @@ fn printUsage() void {
         \\  --cwd <dir>             working directory
         \\
         \\Other
-        \\  --install [version]     download+verify+install the latest (or given)
-        \\                          release to ~/.local/bin, then exit
+        \\  --install               install THIS binary to ~/.local/bin, then exit
+        \\                          (offline; for manually-downloaded builds)
+        \\  --update [version]      fetch the latest (or given) release over the
+        \\                          network and install it, then exit
         \\  mcp list|add|remove|login|logout   manage MCP servers
         \\  --quiet                 suppress match notes
         \\  --verbose               transport / retry diagnostics on stderr
@@ -991,20 +993,30 @@ pub fn main(init: std.process.Init) !void {
 
     installSignalHandlers();
 
-    // `zpi --install [version]` — self-install / self-update (runs before any
-    // config load; needs no model, session, or config).
+    // `zpi --install` / `zpi --update [version]` — self-install & self-update
+    // (--install is purely local; --update hits the network). Both run before
+    // any config load; they need no model, session, or config.
     {
         var probe_it = try init.minimal.args.iterateAllocator(alloc);
         defer probe_it.deinit();
         _ = probe_it.next(); // program name
         if (probe_it.next()) |second_arg| {
-            if (std.mem.eql(u8, second_arg, "--install")) {
-                var install_it = try init.minimal.args.iterateAllocator(alloc);
-                defer install_it.deinit();
-                _ = install_it.next();
-                _ = install_it.next();
-                const ver_arg: ?[]const u8 = install_it.next();
-                const code = selfinstall.run(alloc, io, init.minimal.environ, ver_arg);
+            const is_install = std.mem.eql(u8, second_arg, "--install");
+            const is_update = std.mem.eql(u8, second_arg, "--update");
+            if (is_install or is_update) {
+                var mode_it = try init.minimal.args.iterateAllocator(alloc);
+                defer mode_it.deinit();
+                _ = mode_it.next();
+                _ = mode_it.next();
+                const next_arg: ?[]const u8 = mode_it.next();
+                if (is_install and next_arg != null) {
+                    std.debug.print("error: --install takes no arguments (it installs this binary) — did you mean --update {s}?\n", .{next_arg.?});
+                    std.process.exit(1);
+                }
+                const code = if (is_install)
+                    selfinstall.runInstall(alloc, io, init.minimal.environ, build_info.version)
+                else
+                    selfinstall.runUpdate(alloc, io, init.minimal.environ, build_info.version, next_arg);
                 std.process.exit(code);
             }
         }
