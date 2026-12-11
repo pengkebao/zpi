@@ -115,7 +115,9 @@ fn MUTED() []const u8 {
 fn FG_MUTED() []const u8 {
     return theme.fgStr(.muted);
 }
-pub const VERSION = "0.1.0";
+/// Overwritten from build_info at startup (main); defaults here so tests
+/// compile without the build_info module on the import graph.
+pub var version_str: []const u8 = "dev";
 fn CUSTOM_MSG_BG() []const u8 {
     return theme.bgStr(.customMessageBg);
 }
@@ -9373,7 +9375,7 @@ pub const TUI = struct {
         }
         // Logo lines (top carries the version, bottom the first hint line —
         // pi withLogo(): hints start on the logo's second row).
-        const version_line = std.fmt.allocPrint(self.alloc, "{s} v{s}\x1b[0m", .{ FG_MUTED(), VERSION }) catch return null;
+        const version_line = std.fmt.allocPrint(self.alloc, "{s} v{s}\x1b[0m", .{ FG_MUTED(), version_str }) catch return null;
         defer self.alloc.free(version_line);
         if (wordmark) {
             const wm = std.fmt.allocPrint(self.alloc, "{s}z\x1b[0m{s}pi\x1b[0m {s}", .{ LOGO_CORAL, LOGO_YELLOW, version_line }) catch return null;
@@ -11302,14 +11304,14 @@ pub const TUI = struct {
         // /bug — report to the zpi repository.
         if (std.mem.eql(u8, word, "/bug")) {
             const detail = if (arg.len > 0) arg else "(no description)";
-            self.addMessageFmt("bug tracker: https://git.yumakeji.cn/pengkebao/zpi/issues\nplease include: zpi v0.1.0 ({s}), the command you ran, and this description:\n  {s}", .{ @tagName(builtin.os.tag), detail });
+            self.addMessageFmt("bug tracker: https://git.yumakeji.cn/pengkebao/zpi/issues\nplease include: zpi v{s} ({s}), the command you ran, and this description:\n  {s}", .{ version_str, @tagName(builtin.os.tag), detail });
             self.redraw();
             return false;
         }
 
         // /changelog — zpi keeps no packaged changelog file yet; point at git.
         if (std.mem.eql(u8, word, "/changelog")) {
-            self.addMessage("zpi v0.1.0\nchangelog: https://git.yumakeji.cn/pengkebao/zpi/-/commits/main");
+            self.addMessageFmt("zpi v{s}\nchangelog: https://git.yumakeji.cn/pengkebao/zpi/-/commits/main", .{version_str});
             self.redraw();
             return false;
         }

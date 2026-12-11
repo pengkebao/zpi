@@ -12,6 +12,7 @@ const ai = @import("src/ai/openai.zig");
 const aiprovider = @import("src/ai/provider.zig");
 const stream_guard = @import("src/ai/stream_guard.zig");
 const tools = @import("src/tools/registry.zig");
+const selfinstall = @import("src/tools/selfinstall.zig");
 const trust = @import("src/core/trust.zig");
 const events = @import("src/core/events.zig");
 const hooks = @import("src/core/hooks.zig");
@@ -669,6 +670,9 @@ fn runGui(
     home_dir: ?[]const u8,
     project_trusted: bool,
 ) void {
+    // Version identity for the TUI header / /bug / /changelog (see also
+    // gui_server.build_version below).
+    tui.version_str = @import("build_info").version;
     gui_server.build_version = @import("build_info").version;
     gui_server.build_commit = @import("build_info").commit;
     // Structured events go to the hub (both the agent's jsonEvent stream and
@@ -960,6 +964,8 @@ fn printUsage() void {
         \\  --cwd <dir>             working directory
         \\
         \\Other
+        \\  --install [version]     download+verify+install the latest (or given)
+        \\                          release to ~/.local/bin, then exit
         \\  mcp list|add|remove|login|logout   manage MCP servers
         \\  --quiet                 suppress match notes
         \\  --verbose               transport / retry diagnostics on stderr
@@ -980,7 +986,29 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const alloc = init.gpa;
 
+    // TUI header / /bug / /changelog show the same version as --version.
+    tui.version_str = build_info.version;
+
     installSignalHandlers();
+
+    // `zpi --install [version]` — self-install / self-update (runs before any
+    // config load; needs no model, session, or config).
+    {
+        var probe_it = try init.minimal.args.iterateAllocator(alloc);
+        defer probe_it.deinit();
+        _ = probe_it.next(); // program name
+        if (probe_it.next()) |second_arg| {
+            if (std.mem.eql(u8, second_arg, "--install")) {
+                var install_it = try init.minimal.args.iterateAllocator(alloc);
+                defer install_it.deinit();
+                _ = install_it.next();
+                _ = install_it.next();
+                const ver_arg: ?[]const u8 = install_it.next();
+                const code = selfinstall.run(alloc, io, init.minimal.environ, ver_arg);
+                std.process.exit(code);
+            }
+        }
+    }
 
     // ZPI_DEBUG=1 → phase-by-phase startup timing on stderr (diagnoses slow
     // starts: config, MCP connect, TUI init, first frame).
