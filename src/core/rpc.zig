@@ -28,6 +28,7 @@
 //! itself (events) — no interleaving.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const agent = @import("agent.zig");
 const msg = @import("message.zig");
 const ss = @import("session_store.zig");
@@ -334,12 +335,16 @@ pub const Rpc = struct {
         };
         // 3. realpath(3) when the file exists (resolves symlinks so /tmp/x
         //    and /private/tmp/x dedup to one entry). Non-existent → lexical.
-        var real_buf: [std.c.PATH_MAX]u8 = undefined;
-        const zpath = self.alloc.dupeSentinel(u8, lex, 0) catch return null;
-        defer self.alloc.free(zpath);
-        if (std.c.realpath(zpath.ptr, &real_buf)) |rp| {
-            const len = std.mem.len(rp);
-            return self.alloc.dupe(u8, rp[0..len]) catch null;
+        //    POSIX only: std.c requires libc, which the Windows cross build
+        //    does not link (Windows lexical paths are already canonical).
+        if (builtin.os.tag != .windows) {
+            var real_buf: [std.c.PATH_MAX]u8 = undefined;
+            const zpath = self.alloc.dupeSentinel(u8, lex, 0) catch return null;
+            defer self.alloc.free(zpath);
+            if (std.c.realpath(zpath.ptr, &real_buf)) |rp| {
+                const len = std.mem.len(rp);
+                return self.alloc.dupe(u8, rp[0..len]) catch null;
+            }
         }
         return self.alloc.dupe(u8, lex) catch null;
     }

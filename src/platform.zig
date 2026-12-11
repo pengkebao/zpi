@@ -98,10 +98,15 @@ pub fn pidAlive(target_pid: i64) bool {
 }
 
 const PidAliveImpl = if (is_windows) struct {
+    /// std 0.17's kernel32 bindings dropped OpenProcess; declare it here
+    /// (PROCESS_QUERY_LIMITED_INFORMATION = 0x1000, the minimal access
+    /// right that still answers liveness).
+    extern "kernel32" fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) ?*anyopaque;
     pub fn alive(target_pid: i64) bool {
-        const h = std.os.windows.kernel32.OpenProcess(0x100000, 0, @intCast(@as(u64, @intCast(target_pid)))); // PROCESS_QUERY_LIMITED_INFORMATION
-        if (h == null or h.? == 0) return false;
-        std.os.windows.kernel32.CloseHandle(h.?);
+        if (target_pid > std.math.maxInt(u32)) return false;
+        const h = OpenProcess(0x1000, 0, @intCast(target_pid));
+        if (h == null) return false;
+        std.os.windows.CloseHandle(@ptrCast(h.?));
         return true;
     }
 } else struct {
