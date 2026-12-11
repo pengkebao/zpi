@@ -87,6 +87,7 @@ async function closeTab(tag) {
 
 async function switchTab(tag) {
   if (tag === state.activeTag) return;
+  saveComposerDraft();
   state.activeTag = tag;
   state.messages = [];
   // The review pane is per-session: the new view's change set differs
@@ -104,6 +105,7 @@ async function switchTab(tag) {
   // used to leak B's compaction into A's view).
   state.syncViewBusy();
   state.workStartedAt = state.streaming ? (state.tabStartedAt[tag] || Date.now()) : null;
+  restoreComposerDraft();
   paint();
   refreshChanges();
 }
@@ -416,6 +418,7 @@ async function send(text, queueMode) {
     return { data: m ? m[2] : '', mime: m ? m[1] : 'image/png' };
   }).filter((a) => a.data);
   state.attachments = [];
+  composerDrafts.delete(composerKey()); // sent: the draft is consumed
   paint();
   const r = await rpc('prompt', { message: text, images });
   // The agent's own errors surface here as an RPC failure (pi emits no
@@ -460,6 +463,7 @@ function findTabBySession(id) {
 
 async function selectSession(x, quiet) {
   if (state.session && x.id === state.session.id && state.activeTag === 0) { paint(); return; }
+  saveComposerDraft();
   // 1) The session already has an engine → just view it.
   const tab = findTabBySession(x.id);
   if (tab) {
@@ -475,6 +479,7 @@ async function selectSession(x, quiet) {
   if (state.streaming || state.compacting) {
     await openTab({ path: x.path });
     if (!quiet) appendSystem(state, `已进入会话 ${x.name || x.id.slice(0, 8)}${state.streaming ? '（运行中）' : ''}`);
+    restoreComposerDraft();
     paint();
     return;
   }
@@ -488,6 +493,7 @@ async function selectSession(x, quiet) {
   if (bootBusy) {
     await openTab({ path: x.path });
     if (!quiet) appendSystem(state, `已进入会话 ${x.name || x.id.slice(0, 8)}${state.streaming ? '（运行中）' : ''}`);
+    restoreComposerDraft();
     paint();
     return;
   }
@@ -499,7 +505,7 @@ async function selectSession(x, quiet) {
     reduce(state, { type: 'tab_closed', tag: oldTag });
   }
   const r1 = await rpc('switch_session', { name: x.path }); // pi rpc: `name` carries the path
-  if (!r1.success) { paint(); return; }
+  if (!r1.success) { restoreComposerDraft(); paint(); return; }
   localStorage.setItem('zpi.session', x.id);
   // Review pane is per-session (same hazard as switchTab).
   state.changes = [];
@@ -512,6 +518,7 @@ async function selectSession(x, quiet) {
   // when the backend session event raced ahead of these RPCs.
   if (state.tabs[0]) state.tabs[0].sessionId = x.id;
   if (!quiet) appendSystem(state, `已切换到会话 ${x.name || x.id.slice(0, 8)}`);
+  restoreComposerDraft();
   paint();
   refreshChanges();
 }
@@ -527,10 +534,12 @@ async function newSession(cwd) {
   // the boot engine and would corrupt that turn the same way.
   if (state.streaming || state.compacting || state.tabBusy[0]) {
     await openTab({ ...(cwd ? { cwd } : {}), new_session: true });
+    restoreComposerDraft();
     return;
   }
   const r1 = await rpc('new_session', cwd ? { cwd } : {});
   if (r1.success) localStorage.removeItem('zpi.session');
+  restoreComposerDraft(); // view now belongs to the fresh (empty-draft) session
   // A fresh session has no changes; drop the previous session's pane data.
   state.changes = [];
   state.changesStale = false;
@@ -682,6 +691,33 @@ function refreshChanges() {
 }
 
 // ---- input ---------------------------------------------------------------
+
+// Per-session composer drafts: what is typed/pasted while viewing session X
+// stays with session X. switchTab/selectSession swap the composer content
+// (text + image attachments) out and the target session's draft in — the
+// global input/state.attachments used to leak a session A draft into session
+// B. send()/newChatHere() drop the current session's draft. Keyed by session
+// id; the boot view before any session is known uses the tag key "tag:N"
+// (a new session created later gets its own id key).
+const composerDrafts = new Map(); // id -> { text, attachments }
+function composerKey() {
+  return state.session?.id || (state.activeTag != null ? 'tag:' + state.activeTag : 'tag:0');
+}
+function saveComposerDraft() {
+  composerDrafts.set(composerKey(), { text: input.value, attachments: state.attachments });
+}
+function restoreComposerDraft() {
+  const d = composerDrafts.get(composerKey()) || { text: '', attachments: [] };
+  input.value = d.text;
+  state.attachments = d.attachments;
+  autosize();
+}
+function dropComposerDraft() {
+  composerDrafts.delete(composerKey());
+  input.value = '';
+  state.attachments = [];
+  autosize();
+}
 
 const input = document.getElementById('input');
 const sendBtn = document.getElementById('send');
@@ -863,7 +899,9 @@ function newChatHere() {
   const proj = (state.projects || []).find((p) => p.sessions?.some((x) => x.id === state.session?.id));
   const cwd = proj?.cwd || state.session?.cwd;
   // A draft typed for the old conversation must not survive into the new one.
+  composerDrafts.delete(composerKey());
   input.value = '';
+  state.attachments = [];
   autosize();
   hidePalette();
   newSession(cwd || undefined);
