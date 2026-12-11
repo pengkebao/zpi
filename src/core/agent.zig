@@ -1696,10 +1696,14 @@ pub const Session = struct {
                     var nudge = msg.Message.init(self.alloc);
                     defer nudge.deinit();
                     nudge.role = .user;
-                    const nudge_text = self.alloc.dupe(u8, "Continue. Your previous response contained only reasoning — now perform the work (call the tools / write the files).") catch "Continue.";
+                    // Ownership: the block owns this dupe; the deferred
+                    // nudge.deinit() frees it exactly once (appendAndRecord
+                    // deep-copies into the context). An explicit free here
+                    // made deinit release the SAME pointer — "pointer being
+                    // freed was not allocated" abort on this exact path.
+                    const nudge_text = try self.alloc.dupe(u8, "Continue. Your previous response contained only reasoning — now perform the work (call the tools / write the files).");
                     try nudge.blocks.append(.{ .text = nudge_text });
                     try self.appendAndRecord(&nudge);
-                    self.alloc.free(nudge_text);
                     continue;
                 }
                 // Turn complete. Queued follow-up messages start new turns
