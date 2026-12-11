@@ -711,9 +711,14 @@ function applyResponse(state, ev) {
       state.model = data?.provider ? `${data.provider}/${data.modelId}` : (ev.modelId || state.model);
       return;
     case 'get_changes':
-      state.changes = data?.changes || [];
-      state.changesGit = !!data?.git;
-      state.changesStale = false;
+      // Per-view data: a background tab's response must not rewrite the
+      // ACTIVE view's pane (cross-session clobber — switching tabs never
+      // re-fetches the hidden tab's change set).
+      if (isView) {
+        state.changes = data?.changes || [];
+        state.changesGit = !!data?.git;
+        state.changesStale = false;
+      }
       return;
     case 'set_thinking_level':
       state.thinking = data?.level || ev.level || state.thinking;

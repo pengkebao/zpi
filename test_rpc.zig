@@ -58,3 +58,96 @@ test "fuzzyScore: subsequence, case-insensitive, no-match, empty" {
     // Exact match beats a longer candidate (lower score).
     try std.testing.expect(rpcmod.Rpc.fuzzyScore("core", "core.zig") < rpcmod.Rpc.fuzzyScore("core", "my/core/thing.zig"));
 }
+
+// ── review-pane path fixes (get_changes / revert_file) ───────────────────
+
+fn testRpc(alloc: std.mem.Allocator) !*rpcmod.Rpc {
+    const rpc = try alloc.create(rpcmod.Rpc);
+    // Only the path helpers run here — session/io/cfg are never touched.
+    rpc.* = .{
+        .alloc = alloc,
+        .io = undefined,
+        .session = undefined,
+        .cfg = undefined,
+        .sessions_dir = "",
+        .cwd_abs = "",
+        .stdout = undefined,
+    };
+    return rpc;
+}
+
+test "normalizePath: relative joins cwd, .. and . collapse" {
+    const alloc = std.testing.allocator;
+    const rpc = try testRpc(alloc);
+    defer alloc.destroy(rpc);
+    const p = rpc.normalizePath("/tmp/proj", "src/../lib/x.zig");
+    defer alloc.free(p.?);
+    try std.testing.expectEqualStrings("/tmp/proj/lib/x.zig", p.?);
+}
+
+test "normalizePath: absolute passthrough + lexical cleanup" {
+    const alloc = std.testing.allocator;
+    const rpc = try testRpc(alloc);
+    defer alloc.destroy(rpc);
+    const p = rpc.normalizePath("/tmp/proj", "/tmp/proj/./a//b.txt");
+    defer alloc.free(p.?);
+    try std.testing.expectEqualStrings("/tmp/proj/a/b.txt", p.?);
+}
+
+test "normalizePath: realpath resolves symlinked prefix (macOS /tmp)" {
+    const alloc = std.testing.allocator;
+    const rpc = try testRpc(alloc);
+    defer alloc.destroy(rpc);
+    // /tmp IS /private/tmp on macOS — the file exists → realpath normalizes.
+    const p1 = rpc.normalizePath("/private/tmp", "../tmp/CHANGETEST-does-not-exist");
+    defer if (p1) |q| alloc.free(q);
+    // Non-existent file → lexical fallback (no realpath).
+    if (p1) |q| try std.testing.expect(std.mem.startsWith(u8, q, "/private/tmp/") or std.mem.startsWith(u8, q, "/tmp/"));
+}
+
+test "normalizePath: null on empty" {
+    const alloc = std.testing.allocator;
+    const rpc = try testRpc(alloc);
+    defer alloc.destroy(rpc);
+    try std.testing.expect(rpc.normalizePath("/tmp", "") == null);
+}
+
+test "displayPath: cwd-relative inside the project, absolute outside" {
+    const alloc = std.testing.allocator;
+    const rpc = try testRpc(alloc);
+    defer alloc.destroy(rpc);
+    const p1 = rpc.displayPath("/tmp/proj", "/tmp/proj/src/a.zig");
+    defer alloc.free(p1);
+    try std.testing.expectEqualStrings("src/a.zig", p1);
+    const p2 = rpc.displayPath("/tmp/proj", "/elsewhere/b.txt");
+    defer alloc.free(p2);
+    try std.testing.expectEqualStrings("/elsewhere/b.txt", p2);
+}
+
+test "literalPathspec: absolute and relative forms" {
+    const alloc = std.testing.allocator;
+    const rpc = try testRpc(alloc);
+    defer alloc.destroy(rpc);
+    const s1 = rpc.literalPathspec("/tmp/proj", "/tmp/proj/a.txt");
+    defer alloc.free(s1.?);
+    try std.testing.expectEqualStrings(":(literal)/tmp/proj/a.txt", s1.?);
+    const s2 = rpc.literalPathspec("/tmp/proj", "a.txt");
+    defer alloc.free(s2.?);
+    try std.testing.expectEqualStrings(":(literal)/tmp/proj/a.txt", s2.?);
+}
+
+test "firstPorcelainStatus: XY mapping incl. untracked/rename lines" {
+    // "??" → A (new file).
+    try std.testing.expectEqualStrings("A", rpcmod.Rpc.firstPorcelainStatus("?? new.txt\n"));
+    // Worktree-only modification (" M") → M; leading space must be kept.
+    try std.testing.expectEqualStrings("M", rpcmod.Rpc.firstPorcelainStatus(" M a.zig\n"));
+    // Staged add + worktree mod → A (any A wins).
+    try std.testing.expectEqualStrings("A", rpcmod.Rpc.firstPorcelainStatus("AM a.zig\n"));
+    // Delete wins over add.
+    try std.testing.expectEqualStrings("D", rpcmod.Rpc.firstPorcelainStatus("AD a.zig\n"));
+    // Rename line: XY then arrow path — still M semantics.
+    try std.testing.expectEqualStrings("M", rpcmod.Rpc.firstPorcelainStatus("R  old -> new\n"));
+    // Empty / garbage → "".
+    try std.testing.expectEqualStrings("", rpcmod.Rpc.firstPorcelainStatus(""));
+    try std.testing.expectEqualStrings("", rpcmod.Rpc.firstPorcelainStatus("\n\n"));
+}

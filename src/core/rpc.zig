@@ -254,6 +254,12 @@ pub const Rpc = struct {
         var argv = std.array_list.Managed([]const u8).init(self.alloc);
         defer argv.deinit();
         argv.append("git") catch return .{ .out = null, .code = null };
+        // Raw (unescaped) paths in every output we parse or display: git's
+        // default core.quotepath=true C-quotes non-ASCII ("\346\226\207...")
+        // in status lines AND diff headers — the pane showed 面中文文件名 as
+        // octal escapes. A per-invocation -c beats relying on user config.
+        argv.append("-c") catch return .{ .out = null, .code = null };
+        argv.append("core.quotepath=off") catch return .{ .out = null, .code = null };
         for (args) |a| argv.append(a) catch return .{ .out = null, .code = null };
         var child = std.process.spawn(self.io, .{
             .argv = argv.items,
@@ -285,6 +291,80 @@ pub const Rpc = struct {
         if (out) |o| self.alloc.free(o);
     }
 
+    /// Resolve a write/edit tool-call path against the session cwd and
+    /// normalize it to a stable, comparable form: relative paths join the
+    /// cwd, `..`/`.` collapse lexically, and an existing file's symlink
+    /// chain is resolved via realpath(3) (macOS /tmp → /private/tmp). The
+    /// model is free to pass absolute or relative paths — the review pane
+    /// must treat both spellings of the same file as ONE entry (matching
+    /// against `git status --porcelain` output, which is cwd-relative,
+    /// silently dropped absolute-path files before).
+    pub fn normalizePath(self: *Rpc, cwd: []const u8, p: []const u8) ?[]u8 {
+        if (p.len == 0) return null;
+        // 1. Make absolute (lexical).
+        var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const abs: []const u8 = if (std.fs.path.isAbsolute(p)) p else blk: {
+            const joined = std.fmt.bufPrint(&abs_buf, "{s}/{s}", .{ cwd, p }) catch return null;
+            break :blk joined;
+        };
+        // 2. Lexical cleanup of `.`/`..` components (trust.canonicalize-style,
+        //    hand-rolled: std.fs.path.resolve trips the SafeAllocator).
+        var parts: [128][]const u8 = undefined;
+        var n: usize = 0;
+        var it = std.mem.tokenizeScalar(u8, abs, '/');
+        while (it.next()) |comp| {
+            if (std.mem.eql(u8, comp, ".")) continue;
+            if (std.mem.eql(u8, comp, "..")) {
+                if (n > 0) n -= 1;
+                continue;
+            }
+            if (n >= parts.len) return null;
+            parts[n] = comp;
+            n += 1;
+        }
+        var lex_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const lex: []const u8 = blk: {
+            var w = std.Io.Writer.fixed(&lex_buf);
+            w.writeByte('/') catch return null;
+            for (parts[0..n], 0..) |comp, i| {
+                w.writeAll(comp) catch return null;
+                if (i + 1 < n) w.writeByte('/') catch return null;
+            }
+            break :blk lex_buf[0..w.end];
+        };
+        // 3. realpath(3) when the file exists (resolves symlinks so /tmp/x
+        //    and /private/tmp/x dedup to one entry). Non-existent → lexical.
+        var real_buf: [std.c.PATH_MAX]u8 = undefined;
+        const zpath = self.alloc.dupeSentinel(u8, lex, 0) catch return null;
+        defer self.alloc.free(zpath);
+        if (std.c.realpath(zpath.ptr, &real_buf)) |rp| {
+            const len = std.mem.len(rp);
+            return self.alloc.dupe(u8, rp[0..len]) catch null;
+        }
+        return self.alloc.dupe(u8, lex) catch null;
+    }
+
+    /// Display form of a normalized absolute path: relative to the session
+    /// cwd when inside it (the git porcelain convention), absolute otherwise.
+    pub fn displayPath(self: *Rpc, cwd: []const u8, p: []const u8) []u8 {
+        if (p.len >= cwd.len and std.mem.startsWith(u8, p, cwd) and p.len > cwd.len and p[cwd.len] == '/') {
+            return self.alloc.dupe(u8, p[cwd.len + 1 ..]) catch @constCast(p);
+        }
+        return self.alloc.dupe(u8, p) catch @constCast(p);
+    }
+
+    /// `:(literal)` pathspec for a path: git matches the EXACT path itself
+    /// (no glob expansion — `file[1].txt` and `a/b?c` must not become
+    /// patterns — and no C-quoted unescaping needed on OUR side; git still
+    /// quotes its OUTPUT for non-ASCII, which is why status runs with
+    /// `-c core.quotepath=off`). Accepts absolute or cwd-relative input.
+    pub fn literalPathspec(self: *Rpc, cwd: []const u8, p: []const u8) ?[]u8 {
+        if (std.fs.path.isAbsolute(p)) {
+            return std.fmt.allocPrint(self.alloc, ":(literal){s}", .{p}) catch null;
+        }
+        return std.fmt.allocPrint(self.alloc, ":(literal){s}/{s}", .{ cwd, p }) catch null;
+    }
+
     /// The files this session's write/edit tools touched, in order, each with
     /// its current git status (M/A/D) and unified diff (spec §11). Non-git
     /// dirs still list the touched paths but with no diff/status and `git:false`.
@@ -299,9 +379,9 @@ pub const Rpc = struct {
 
         // 2. Collect touched paths in order (dedup). Walk the context for
         //    write/edit tool calls; a path may be relative (resolved against
-        //    the session cwd) or absolute. The list is tiny, so a linear scan
-        //    is the dedup.
-        // Owned dupes: freed after the JSON is built.
+        //    the session cwd) or absolute — both normalize to one comparable
+        //    form so `file-a.txt` and `/abs/cwd/file-a.txt` are ONE entry.
+        //    Owned dupes: freed after the JSON is built.
         var order = std.array_list.Managed([]u8).init(self.alloc);
         defer {
             for (order.items) |p| self.alloc.free(p);
@@ -312,12 +392,17 @@ pub const Rpc = struct {
                 if (b != .tool_call) continue;
                 const tc = b.tool_call;
                 if (!std.mem.eql(u8, tc.name, "write") and !std.mem.eql(u8, tc.name, "edit")) continue;
-                const p = self.toolCallPath(tc.arguments) orelse continue;
+                const raw = self.toolCallPath(tc.arguments) orelse continue;
+                defer self.alloc.free(raw);
+                const p = self.normalizePath(cwd, raw) orelse continue;
                 var seen = false;
                 for (order.items) |q| {
                     if (std.mem.eql(u8, q, p)) seen = true;
                 }
-                if (seen) continue;
+                if (seen) {
+                    self.alloc.free(p);
+                    continue;
+                }
                 order.append(p) catch continue;
             }
         }
@@ -326,21 +411,32 @@ pub const Rpc = struct {
         try o.appendSlice(if (is_git) "true" else "false");
         try o.appendSlice(",\"changes\":[");
         var emitted = false;
-        for (order.items) |p| {
+        for (order.items) |norm| {
+            // Display path: relative to the session cwd when inside it, else
+            // absolute (a write outside the project still shows up). In git
+            // mode the display path is ALSO the revert path the frontend
+            // sends back — both are cwd-relative, matching porcelain output.
+            const disp = self.displayPath(cwd, norm);
+            defer if (disp.ptr != norm.ptr) self.alloc.free(disp);
             // Non-git: list every touched path (no status/diff/revert). Git:
             // only the ones still dirty — a reverted (now-clean) file drops
-            // out of the list.
+            // out of the list. The `:(literal)` pathspec makes git match the
+            // exact file itself (absolute or relative, no glob expansion, no
+            // quoting pitfalls); the returned line IS the file, so only its
+            // XY status needs parsing.
             var status_char: []const u8 = "";
             if (is_git) {
-                const st = self.runGit(cwd, &.{ "status", "--porcelain", "--", p });
-                status_char = if (st.out) |s| porcelainStatus(s, p) else "";
+                const spec = self.literalPathspec(cwd, norm) orelse continue;
+                defer self.alloc.free(spec);
+                const st = self.runGit(cwd, &.{ "status", "--porcelain", "--", spec });
+                status_char = if (st.out) |s| firstPorcelainStatus(s) else "";
                 self.freeGitOut(st.out);
                 if (status_char.len == 0) continue; // clean → not a current change
             }
             if (emitted) try o.append(',');
             emitted = true;
             try o.appendSlice("{\"path\":");
-            try escape(&o, p);
+            try escape(&o, disp);
             try o.appendSlice(",\"status\":");
             try escape(&o, status_char);
             if (!is_git) {
@@ -350,14 +446,16 @@ pub const Rpc = struct {
             try o.appendSlice(",\"diff\":");
             // Tracked changes: `git diff HEAD` (staged + unstaged). Untracked
             // files have no HEAD version, so diff them against /dev/null with
-            // --no-index (whole body shows as +).
+            // --no-index (whole body shows as +). The cwd-relative display
+            // path keeps diff headers readable (a/file-a.txt, not the whole
+            // /private/tmp/... spelling an absolute path would produce).
             if (std.mem.eql(u8, status_char, "A")) {
-                const df = self.runGit(cwd, &.{ "diff", "--no-index", "/dev/null", p });
-                if (df.out) |d| try escape(&o, d);
+                const df = self.runGit(cwd, &.{ "diff", "--no-index", "/dev/null", disp });
+                if (df.out) |d| try escape(&o, d) else try escape(&o, "");
                 self.freeGitOut(df.out);
             } else {
-                const df = self.runGit(cwd, &.{ "diff", "HEAD", "--", p });
-                if (df.out) |d| try escape(&o, d);
+                const df = self.runGit(cwd, &.{ "diff", "HEAD", "--", disp });
+                if (df.out) |d| try escape(&o, d) else try escape(&o, "");
                 self.freeGitOut(df.out);
             }
             try o.appendSlice("}");
@@ -408,21 +506,21 @@ pub const Rpc = struct {
         return null;
     }
 
-    /// Map a `git status --porcelain` line for a path to a single M/A/D char.
-    /// Porcelain format is fixed: `XY PATH` (X=index, Y=worktree, then a space).
-    /// The leading status chars must NOT be trimmed — " M path" is a
-    /// worktree-only modification whose index status is a space.
-    fn porcelainStatus(porcelain: []const u8, p: []const u8) []const u8 {
+    /// Map the FIRST line of `git status --porcelain` output to a single
+    /// M/A/D char. Callers pass a `:(literal)` pathspec, so any returned
+    /// line IS the requested file — no path comparison needed (the old
+    /// string-equality against the porcelain path silently dropped files
+    /// whose spelling differed: absolute vs relative, C-quoted non-ASCII
+    /// under the default core.quotepath=true, `..` segments). Renamed
+    /// entries `R  old -> new` resolve to the NEW path's line, which the
+    /// literal pathspec selects.
+    pub fn firstPorcelainStatus(porcelain: []const u8) []const u8 {
         var it = std.mem.splitScalar(u8, porcelain, '\n');
         while (it.next()) |line_raw| {
             const line = std.mem.trimEnd(u8, line_raw, " \t\r");
-            if (line.len < 3) continue; // need "XY " at minimum
+            if (line.len < 2) continue; // need XY at minimum
             const x = line[0];
             const y = line[1];
-            if (line.len > 3) {
-                const path_part = std.mem.trimEnd(u8, line[3..], " \t");
-                if (!std.mem.eql(u8, path_part, p)) continue;
-            }
             // XY: X=index, Y=worktree. "??" is untracked → A (new file).
             if (x == '?' and y == '?') return "A";
             if (y == 'D' or x == 'D') return "D";
@@ -448,18 +546,33 @@ pub const Rpc = struct {
             self.fail(job.id, "revert_file", "not a git repository") catch {};
             return;
         }
-        const st = self.runGit(cwd, &.{ "status", "--porcelain", "--", p });
-        const untracked = if (st.out) |o| isUntracked(o, p) else false;
+        // `p` is the pane's display path (cwd-relative or absolute). Normalize
+        // it the same way get_changes did, then let a `:(literal)` pathspec
+        // pick the exact file — string-comparing the porcelain path dropped
+        // absolute/quoted spellings here too.
+        const norm = self.normalizePath(cwd, p) orelse {
+            self.fail(job.id, "revert_file", "bad path") catch {};
+            return;
+        };
+        defer self.alloc.free(norm);
+        const spec = self.literalPathspec(cwd, norm) orelse {
+            self.fail(job.id, "revert_file", "bad path") catch {};
+            return;
+        };
+        defer self.alloc.free(spec);
+        const st = self.runGit(cwd, &.{ "status", "--porcelain", "--", spec });
+        // Untracked = the literal pathspec matched and its XY is "??".
+        const untracked = if (st.out) |o| std.mem.startsWith(u8, o, "??") else false;
         self.freeGitOut(st.out);
         var code: i32 = 0;
         if (untracked) {
             // New file: remove it from the working tree.
-            const rm = self.runGit(cwd, &.{ "clean", "-f", "--", p });
+            const rm = self.runGit(cwd, &.{ "clean", "-f", "--", spec });
             code = rm.code orelse 1;
             self.freeGitOut(rm.out);
         } else {
             // Tracked (M or D): restore the committed version.
-            const co = self.runGit(cwd, &.{ "checkout", "HEAD", "--", p });
+            const co = self.runGit(cwd, &.{ "checkout", "HEAD", "--", spec });
             code = co.code orelse 1;
             self.freeGitOut(co.out);
         }
@@ -469,19 +582,6 @@ pub const Rpc = struct {
         }
         self.emitChangesReverted();
         self.ok(job.id, "revert_file") catch {};
-    }
-
-    fn isUntracked(porcelain: []const u8, p: []const u8) bool {
-        var it = std.mem.splitScalar(u8, porcelain, '\n');
-        while (it.next()) |line_raw| {
-            const line = std.mem.trimEnd(u8, line_raw, " \t\r");
-            if (line.len < 3) continue;
-            const path_part = std.mem.trimEnd(u8, line[3..], " \t");
-            if (std.mem.eql(u8, path_part, p)) {
-                return line[0] == '?' and line[1] == '?';
-            }
-        }
-        return false;
     }
 
     /// Fuzzy subsequence match: every char of `q` appears in `s` in order

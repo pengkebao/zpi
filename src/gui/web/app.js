@@ -59,6 +59,10 @@ async function openTab(opts) {
   const cwd = r.data.cwd || opts.cwd || '';
   const name = cwd ? cwd.split('/').filter(Boolean).pop() : (opts.path ? (opts.path.split('/').pop() || '').replace(/\.jsonl$/, '').slice(0, 20) : '新会话');
   reduce(state, { type: 'tab_opened', tag: r.data.tag, name, session: { id: r.data.sessionId, path: r.data.sessionFile || null, cwd } });
+  // The view just moved to a NEW session: the review pane must not keep the
+  // previous session's change set (same hazard as switchTab).
+  state.changes = [];
+  state.changesStale = false;
   // Load the tab's transcript (tagged get_messages on the new tab).
   const r2 = await rpc('get_messages');
   if (r2.success) reduce(state, r2);
@@ -72,6 +76,7 @@ async function openTab(opts) {
   state.syncViewBusy();
   state.workStartedAt = state.streaming ? (state.tabStartedAt[state.activeTag] || Date.now()) : null;
   paint();
+  refreshChanges();
 }
 
 async function closeTab(tag) {
@@ -84,6 +89,11 @@ async function switchTab(tag) {
   if (tag === state.activeTag) return;
   state.activeTag = tag;
   state.messages = [];
+  // The review pane is per-session: the new view's change set differs
+  // (stale data here would let 撤销 hit files in the WRONG session's
+  // project). Clear optimistically, re-fetch when the pane is open.
+  state.changes = [];
+  state.changesStale = false;
   const r2 = await rpc('get_messages');
   if (r2.success) reduce(state, r2);
   const r3 = await rpc('get_state');
@@ -95,6 +105,7 @@ async function switchTab(tag) {
   state.syncViewBusy();
   state.workStartedAt = state.streaming ? (state.tabStartedAt[tag] || Date.now()) : null;
   paint();
+  refreshChanges();
 }
 
 function resolvePending(ev) {
@@ -490,6 +501,9 @@ async function selectSession(x, quiet) {
   const r1 = await rpc('switch_session', { name: x.path }); // pi rpc: `name` carries the path
   if (!r1.success) { paint(); return; }
   localStorage.setItem('zpi.session', x.id);
+  // Review pane is per-session (same hazard as switchTab).
+  state.changes = [];
+  state.changesStale = false;
   const r2 = await rpc('get_messages');
   if (r2.success) reduce(state, r2);
   const r3 = await rpc('get_state');
@@ -499,6 +513,7 @@ async function selectSession(x, quiet) {
   if (state.tabs[0]) state.tabs[0].sessionId = x.id;
   if (!quiet) appendSystem(state, `已切换到会话 ${x.name || x.id.slice(0, 8)}`);
   paint();
+  refreshChanges();
 }
 
 async function newSession(cwd) {
@@ -516,6 +531,9 @@ async function newSession(cwd) {
   }
   const r1 = await rpc('new_session', cwd ? { cwd } : {});
   if (r1.success) localStorage.removeItem('zpi.session');
+  // A fresh session has no changes; drop the previous session's pane data.
+  state.changes = [];
+  state.changesStale = false;
   // get_state refreshes state.session (id/path) so the header cwd + sidebar
   // highlight reflect the freshly-created session; list_projects shows it.
   const [r0, r2, r3] = await Promise.all([rpc('get_state'), rpc('list_sessions'), rpc('list_projects')]);
@@ -653,7 +671,9 @@ r.onRemoveAttachment = (i) => {
 
 // Re-fetch the change set from the backend. Only worth it while the review
 // pane is actually open (git calls per tool otherwise). The response is
-// applied by the SSE reducer (state.js), which clears changesStale.
+// applied by the SSE reducer (state.js) under the isView gate there, so a
+// reply always describes the CURRENTLY active session as of its own reply
+// time; the last reply wins.
 function refreshChanges() {
   if (!state.session) return;
   const right = document.getElementById('side-right');
