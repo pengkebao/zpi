@@ -60,10 +60,20 @@ flags_for() {
 
 DIST=$ROOT/dist
 OUT=$DIST/$VERSION
-rm -rf "$OUT"; mkdir -p "$OUT"
+if [ "$MODE" = "--publish-only" ]; then
+  # Publish mode must not touch the tree at all — the guard below verifies
+  # what a previous build produced. (Without this, --publish-only re-ran the
+  # whole build with VERSION defaulting to 0.1.0 and clobbered that dist.)
+  :;
+else
+  rm -rf "$OUT"; mkdir -p "$OUT"
+fi
 
 echo "==> zpi $VERSION  ($COMMIT, $DATE)"
 fail=0
+if [ "$MODE" = "--publish-only" ]; then
+  : # no build loop — publish-only verifies + uploads the existing tree
+else
 for entry in "${TARGETS[@]}"; do
   set -- $entry
   triple=$1; platform=$2
@@ -90,14 +100,16 @@ rm -rf "$DIST/.build"
 if command -v codesign >/dev/null; then
   for f in "$OUT"/zpi-macos-*; do codesign -f -s - "$f" >/dev/null 2>&1 || true; done
 fi
+fi
 
-(cd "$OUT" && shasum -a 256 zpi-* > SHA256SUMS)
-printf '%s %s %s\n' "$VERSION" "$COMMIT" "$DATE" > "$OUT/version.txt"
-ln -sfn "$VERSION" "$DIST/latest"            # relative symlink → works after rsync
-cat "$OUT/SHA256SUMS"
-
-echo
-echo "==> dist/latest → $VERSION"
+if [ "$MODE" != "--publish-only" ]; then
+  (cd "$OUT" && shasum -a 256 zpi-* > SHA256SUMS)
+  printf '%s %s %s\n' "$VERSION" "$COMMIT" "$DATE" > "$OUT/version.txt"
+  ln -sfn "$VERSION" "$DIST/latest"            # relative symlink → works after rsync
+  cat "$OUT/SHA256SUMS"
+  echo
+  echo "==> dist/latest → $VERSION"
+fi
 publish_github() {
   [ -n "${GITHUB_TOKEN:-}" ] || { echo "!! GITHUB_TOKEN not set" >&2; exit 1; }
   REPO=${GITHUB_REPO:-pengkebao/zpi}
@@ -140,7 +152,14 @@ $notes")" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
 echo "==> done: $OUT"
 
 if [ "$MODE" = "--publish-only" ]; then
-  [ -f "$OUT/SHA256SUMS" ] || { echo "!! dist/$VERSION missing — build first" >&2; exit 1; }
+  # The publish path must NOT rebuild: it publishes whatever a previous
+  # release.sh run produced. Verify the tree matches ZPI_VERSION instead of
+  # silently re-building a DIFFERENT (default 0.1.0) tree and overwriting
+  # dist/latest (this exact accident happened: --publish-only without
+  # ZPI_VERSION clobbered the 0.1.0 dist with a 0.2.0-code build).
+  [ -f "$OUT/SHA256SUMS" ] || { echo "!! dist/$VERSION missing — run: ZPI_VERSION=$VERSION bash tools/release.sh first" >&2; exit 1; }
+  built_ver=$(cut -d' ' -f1 "$OUT/version.txt" 2>/dev/null || true)
+  [ "$built_ver" = "$VERSION" ] || { echo "!! dist/$VERSION/version.txt says '$built_ver' — rebuilt tree mismatch; aborting publish" >&2; exit 1; }
   publish_github
   exit 0
 fi
