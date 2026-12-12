@@ -62,6 +62,19 @@ fn executeCodemode(_: *const tools.Tool, args_json: []const u8, ctx: *tools.Exec
         if (t > 0) timeout_ms = @min(@as(usize, @intFromFloat(t)), MAX_TIMEOUT_MS);
     }
 
+    // Load the store accumulated on this branch so load() sees prior writes and
+    // store() mutates that snapshot. "{}" when there is no session store.
+    var initial_store: []const u8 = "{}";
+    var initial_store_owned = false;
+    if (ctx.store_load) |load| {
+        const s = load(ctx.store_load_ctx, alloc);
+        if (s) |loaded| {
+            initial_store = alloc.dupe(u8, loaded) catch "{}";
+            initial_store_owned = true;
+            alloc.free(@constCast(loaded));
+        }
+    }
+
     // Build per-run state: every active tool (including codemode).
     var idxs = std.ArrayListUnmanaged(usize).empty;
     var names = std.ArrayListUnmanaged([]const u8).empty;
@@ -116,14 +129,30 @@ fn executeCodemode(_: *const tools.Tool, args_json: []const u8, ctx: *tools.Exec
         return .{ .content = alloc.dupe(u8, "error: sandbox setup failed") catch "", .is_error = true };
     }
 
-    const result = sandbox.run(code, timeout_ms) catch |err| {
+    const result = sandbox.run(code, timeout_ms, initial_store) catch |err| {
         sandbox.deinit();
         alloc.destroy(state);
+        if (initial_store_owned) alloc.free(initial_store);
         return .{ .content = alloc.dupe(u8, @errorName(err)) catch "", .is_error = true };
     };
     defer sandbox.freeResult(&result);
     defer sandbox.deinit();
     defer alloc.destroy(state);
+    defer if (initial_store_owned) alloc.free(initial_store);
+
+    // Persist the store delta (final vs initial) as a codemode-store entry,
+    // so later scripts' load() sees these writes on this branch.
+    if (result.ok and ctx.store_save != null) {
+        var delta = std.ArrayListUnmanaged([]const u8).empty;
+        const set_json = storeDelta(alloc, initial_store, result.store, &delta) catch null;
+        if (set_json) |s| {
+            const save = ctx.store_save.?;
+            save(ctx.store_save_ctx, alloc, s, delta.items);
+            alloc.free(s);
+        }
+        for (delta.items) |k| alloc.free(k);
+        delta.deinit(alloc);
+    }
 
     // Compose the output: text()/console lines, then the returned value.
     var out = std.array_list.Managed(u8).init(alloc);
@@ -196,7 +225,124 @@ fn nestedPostCall(user: ?*anyopaque, name: []const u8, args_json: []const u8, re
     post(state.ctx.post_call_ctx, name, args_json, result, is_error, duration_ms);
 }
 
+/// Compute the store delta between `initial` and `final` (both JSON object
+/// strings). Returns an owned compact JSON object string of the keys that were
+/// written (new or changed), or null when nothing changed. `deleted` is filled
+/// with the owned key names that existed initially but are absent now.
+fn storeDelta(alloc: std.mem.Allocator, initial: []const u8, final: []const u8, deleted: *std.ArrayListUnmanaged([]const u8)) !?[]u8 {
+    const init_p = std.json.parseFromSlice(std.json.Value, alloc, initial, .{}) catch return null;
+    defer init_p.deinit();
+    const fin_p = std.json.parseFromSlice(std.json.Value, alloc, final, .{}) catch return null;
+    defer fin_p.deinit();
+    const init_obj = switch (init_p.value) {
+        .object => |o| o,
+        else => return null,
+    };
+    const fin_obj = switch (fin_p.value) {
+        .object => |o| o,
+        else => return null,
+    };
+
+    var set_buf = std.array_list.Managed(u8).init(alloc);
+    defer set_buf.deinit();
+    var has_set = false;
+    var it = fin_obj.iterator();
+    while (it.next()) |e| {
+        const key = e.key_ptr.*;
+        const val_str = std.json.Stringify.valueAlloc(alloc, e.value_ptr.*, .{}) catch continue;
+        var changed = false;
+        if (init_obj.get(key)) |present| {
+            const init_val_str = std.json.Stringify.valueAlloc(alloc, present, .{}) catch {
+                alloc.free(val_str);
+                return null;
+            };
+            changed = !std.mem.eql(u8, init_val_str, val_str);
+            alloc.free(init_val_str);
+        } else {
+            changed = true;
+        }
+        if (changed) {
+            if (has_set) set_buf.append(',') catch { alloc.free(val_str); return null; };
+            appendJsonKey(&set_buf, key) catch { alloc.free(val_str); return null; };
+            set_buf.append(':') catch { alloc.free(val_str); return null; };
+            set_buf.appendSlice(val_str) catch { alloc.free(val_str); return null; };
+            has_set = true;
+        }
+        alloc.free(val_str);
+    }
+    if (!has_set) return null;
+    set_buf.insert(0, '{') catch return null;
+    set_buf.append('}') catch return null;
+
+    var init_it = init_obj.iterator();
+    while (init_it.next()) |e| {
+        const key = e.key_ptr.*;
+        if (fin_obj.get(key) == null) {
+            const k = alloc.dupe(u8, key) catch continue;
+            deleted.append(alloc, k) catch {};
+        }
+    }
+    return try set_buf.toOwnedSlice();
+}
+
+/// Append `key` as a JSON string (with surrounding quotes and escapes).
+fn appendJsonKey(out: *std.array_list.Managed(u8), key: []const u8) !void {
+    out.append('"') catch return;
+    for (key) |b| {
+        switch (b) {
+            '"' => { try out.appendSlice("\\\""); },
+            '\\' => { try out.appendSlice("\\\\"); },
+            '\n' => { try out.appendSlice("\\n"); },
+            '\r' => { try out.appendSlice("\\r"); },
+            '\t' => { try out.appendSlice("\\t"); },
+            else => {
+                if (b < 0x20) {
+                    const hex = "0123456789abcdef";
+                    try out.appendSlice("\\u00");
+                    try out.append(hex[(b >> 4) & 0xF]);
+                    try out.append(hex[b & 0xF]);
+                } else {
+                    try out.append(b);
+                }
+            },
+        }
+    }
+    out.append('"') catch return;
+}
+
 // ── tests ───────────────────────────────────────────────────────────
+
+test "storeDelta: new + changed keys, deletion" {
+    const alloc = testing.allocator;
+    var deleted = std.ArrayListUnmanaged([]const u8).empty;
+    const set = try storeDelta(alloc, "{\"a\":1,\"b\":2,\"gone\":9}", "{\"a\":1,\"b\":3,\"c\":\"x\"}", &deleted);
+    defer {
+        for (deleted.items) |k| alloc.free(k);
+        deleted.deinit(alloc);
+    }
+    defer if (set) |s| alloc.free(s);
+    try testing.expectEqualStrings("{\"b\":3,\"c\":\"x\"}", set.?);
+    try testing.expectEqual(@as(usize, 1), deleted.items.len);
+    try testing.expectEqualStrings("gone", deleted.items[0]);
+}
+
+test "storeDelta: no change returns null" {
+    const alloc = testing.allocator;
+    var deleted = std.ArrayListUnmanaged([]const u8).empty;
+    const set = try storeDelta(alloc, "{\"a\":1}", "{\"a\":1}", &deleted);
+    defer deleted.deinit(alloc);
+    try testing.expect(set == null);
+    try testing.expectEqual(@as(usize, 0), deleted.items.len);
+}
+
+test "storeDelta: all new from empty" {
+    const alloc = testing.allocator;
+    var deleted = std.ArrayListUnmanaged([]const u8).empty;
+    const set = try storeDelta(alloc, "{}", "{\"k\":42}", &deleted);
+    defer deleted.deinit(alloc);
+    defer if (set) |s| alloc.free(s);
+    try testing.expectEqualStrings("{\"k\":42}", set.?);
+}
 
 /// A trivial registry tool for the integration test.
 fn echoExec(_: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionContext) tools.ToolResult {

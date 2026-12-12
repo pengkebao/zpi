@@ -99,6 +99,17 @@ pub const ExecutionContext = struct {
     /// Observe-only post-call hook for nested tool calls (`post_tool_call`).
     post_call: ?*const fn (user: ?*anyopaque, name: []const u8, args_json: []const u8, result: []const u8, is_error: bool, duration_ms: u64) void = null,
     post_call_ctx: ?*anyopaque = null,
+    /// Load the codemode store along the current branch, as a JSON object
+    /// string (owned by `alloc`; caller frees). Null when the caller has no
+    /// session store (the sandbox then starts from an empty store).
+    store_load: ?*const fn (user: ?*anyopaque, alloc: std.mem.Allocator) ?[]const u8 = null,
+    store_load_ctx: ?*anyopaque = null,
+    /// Persist a codemode script's store writes (the delta from the loaded
+    /// store) as a `codemode-store` session entry. `set_json` is a JSON object
+    /// string of the keys written; `deleted` is the list of keys removed.
+    /// Null when the caller has no session store.
+    store_save: ?*const fn (user: ?*anyopaque, alloc: std.mem.Allocator, set_json: []const u8, deleted: []const []const u8) void = null,
+    store_save_ctx: ?*anyopaque = null,
 };
 
 pub const Registry = struct {

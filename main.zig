@@ -2066,6 +2066,9 @@ pub fn main(init: std.process.Init) !void {
     agent.verbose = verbose_flag;
     var session = try agent.Session.init(alloc, io, model_ptr, &registry, provider, system_prompt);
     defer session.deinit();
+    // Wire the codemode store closures (read session.store at call time, so
+    // they track adoptStore() swaps and the no-store case alike).
+    session.wireCodemodeStore();
     // K1/K2 stdout event sink (JsonSink); released after every mode block.
     var stdout_sink: ?agent.JsonSink = null;
     alloc.free(system_prompt);

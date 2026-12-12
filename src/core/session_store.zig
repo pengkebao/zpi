@@ -1255,6 +1255,125 @@ pub const Store = struct {
         self.appendLine(id, self.leaf_id, .custom, line.items) catch {};
     }
 
+    /// Persist one codemode script's `store()` writes as a `codemode-store`
+    /// custom entry (pi codemode-store: `{ set: {...}, delete: [...] }`).
+    /// No-op when both are empty.
+    pub fn recordCodemodeStore(self: *Store, set_json: []const u8, deleted: []const []const u8) void {
+        if (set_json.len <= 2 and std.mem.eql(u8, set_json, "{}")) {
+            if (deleted.len == 0) return;
+        }
+        const id = genEntryId(self.alloc, self.io);
+        defer self.alloc.free(id);
+        var ts_buf: [40]u8 = undefined;
+        const iso = formatIso(nowMs(self.io), &ts_buf);
+        var line = std.array_list.Managed(u8).init(self.alloc);
+        defer line.deinit();
+        appendFmt(&line, self.alloc, "{{\"type\":\"custom\",\"id\":\"{s}\",\"parentId\":", .{id}) catch return;
+        if (self.leaf_id) |l| {
+            writeJsonStr(&line, l) catch return;
+        } else {
+            line.appendSlice("null") catch return;
+        }
+        line.appendSlice(",\"timestamp\":") catch return;
+        writeJsonStr(&line, iso) catch return;
+        line.appendSlice(",\"customType\":\"codemode-store\",\"data\":{\"set\":") catch return;
+        line.appendSlice(set_json) catch return;
+        line.appendSlice(",\"delete\":[" ) catch return;
+        for (deleted, 0..) |d, i| {
+            if (i > 0) line.appendSlice(",") catch return;
+            writeJsonStr(&line, d) catch return;
+        }
+        line.appendSlice("]}}\n") catch return;
+        self.appendLine(id, self.leaf_id, .custom, line.items) catch {};
+    }
+
+    /// The codemode store along the leaf path (pi readCodemodeStore): the
+    /// `codemode-store` entries applied from the root, later entries
+    /// overriding earlier ones. Returns an owned compact JSON object string
+    /// (caller frees with the same allocator), `"{}"` when empty.
+    pub fn readCodemodeStore(self: *Store, alloc: std.mem.Allocator) []const u8 {
+        const path = self.leafPath(alloc) catch return alloc.dupe(u8, "{}") catch "{}";
+        defer path.deinit();
+
+        // key -> serialized JSON value. Order not required for correctness.
+        var map = std.StringHashMap([]u8).init(alloc);
+        defer {
+            var mi = map.iterator();
+            while (mi.next()) |entry| alloc.free(entry.value_ptr.*);
+            map.deinit();
+        }
+
+        for (path.items) |e| {
+            if (e.kind != .custom) continue;
+            var parsed = std.json.parseFromSlice(std.json.Value, alloc, e.line, .{}) catch continue;
+            defer parsed.deinit();
+            const root_v = switch (parsed.value) {
+                .object => |o| o,
+                else => continue,
+            };
+            const is_store = switch (root_v.get("customType") orelse continue) {
+                .string => |cs| std.mem.eql(u8, cs, "codemode-store"),
+                else => false,
+            };
+            if (!is_store) continue;
+            const data = root_v.get("data") orelse continue;
+            const data_obj = switch (data) {
+                .object => |o| o,
+                else => continue,
+            };
+            // deletes first, then sets (pi readCodemodeStore order).
+            switch (data_obj.get("delete") orelse continue) {
+                .array => |arr| {
+                    for (arr.items) |item| {
+                        switch (item) {
+                            .string => |key| _ = map.remove(key),
+                            else => {},
+                        }
+                    }
+                },
+                else => {},
+            }
+            switch (data_obj.get("set") orelse continue) {
+                .object => |so| {
+                    var it = so.iterator();
+                    while (it.next()) |entry| {
+                        // Serialize the value to a compact JSON string.
+                        var val_buf = std.array_list.Managed(u8).init(alloc);
+                        writeJsonValue(&val_buf, entry.value_ptr.*) catch {
+                            val_buf.deinit();
+                            continue;
+                        };
+                        const owned = val_buf.toOwnedSlice() catch {
+                            val_buf.deinit();
+                            continue;
+                        };
+                        map.put(entry.key_ptr.*, owned) catch {
+                            alloc.free(owned);
+                            continue;
+                        };
+                    }
+                },
+                else => {},
+            }
+        }
+
+        // Emit the object.
+        var out = std.array_list.Managed(u8).init(alloc);
+        defer out.deinit();
+        out.append('{') catch return alloc.dupe(u8, "{}") catch "{}";
+        var it = map.iterator();
+        var first = true;
+        while (it.next()) |entry| {
+            if (!first) out.append(',') catch return alloc.dupe(u8, "{}") catch "{}";
+            first = false;
+            writeJsonStr(&out, entry.key_ptr.*) catch return alloc.dupe(u8, "{}") catch "{}";
+            out.append(':') catch return alloc.dupe(u8, "{}") catch "{}";
+            out.appendSlice(entry.value_ptr.*) catch return alloc.dupe(u8, "{}") catch "{}";
+        }
+        out.append('}') catch return alloc.dupe(u8, "{}") catch "{}";
+        return out.toOwnedSlice() catch alloc.dupe(u8, "{}") catch "{}";
+    }
+
     pub fn recordThinkingLevel(self: *Store, level: []const u8) void {
         const id = genEntryId(self.alloc, self.io);
         defer self.alloc.free(id);

@@ -340,15 +340,19 @@ pub const Sandbox = struct {
     /// (top-level `await` and `return` work).
     /// Run the script body. `timeout_ms` is a wall-clock deadline (0 = none);
     /// when it elapses the VM is interrupted and the run is reported as
-    /// timed_out.
-    pub fn run(self: *Sandbox, code: []const u8, timeout_ms: u64) Error!Result {
+    /// timed_out. `initial_store` is a JSON object string seeding the store
+    /// (so `load()` sees prior writes and `store()` mutates that snapshot);
+    /// pass "{}" for an empty store.
+    pub fn run(self: *Sandbox, code: []const u8, timeout_ms: u64, initial_store: []const u8) Error!Result {
         const ctx = self.ctx.?;
         const rt = self.rt.?;
         const alloc = self.alloc;
         const start = zpi_cm_clock_ms();
 
         zpi_cm_out_reset(self.out_buf.ptr, self.out_buf.len);
-        zpi_cm_store_reset(self.store_buf.ptr, self.store_buf.len, "{}");
+        const init_buf = initStoreCstr(alloc, initial_store);
+        const init_cstr = init_buf orelse "{}".ptr;
+        zpi_cm_store_reset(self.store_buf.ptr, self.store_buf.len, init_cstr);
         zpi_cm_set_abort(0);
         if (timeout_ms > 0) zpi_cm_deadline_ms(start + timeout_ms);
         defer zpi_cm_deadline_ms(0);
@@ -404,6 +408,7 @@ pub const Sandbox = struct {
         const out_len = zpi_cm_out_length();
         const out = try alloc.dupe(u8, self.out_buf[0..out_len]);
         const store = try alloc.dupe(u8, cstr(zpi_cm_store_get()));
+        if (init_buf) |b| alloc.free(@constCast(b)[0 .. initial_store.len + 1]);
         // exit() is a clean stop, not an error.
         if (exited) ok = true;
         if (ok) {
@@ -467,6 +472,16 @@ fn cstr(p: [*:0]const u8) []const u8 {
     var len: usize = 0;
     while (p[len] != 0) len += 1;
     return p[0..len];
+}
+
+/// NUL-terminate `s` for the C store-reset call. Returns null (the C side
+/// treats that as an empty store) or a heap copy (caller frees).
+fn initStoreCstr(alloc: std.mem.Allocator, s: []const u8) ?[*:0]const u8 {
+    if (s.len == 0) return null;
+    const buf = alloc.alloc(u8, s.len + 1) catch return null;
+    @memcpy(buf, s);
+    buf[s.len] = 0;
+    return @as([*:0]const u8, @ptrCast(buf.ptr));
 }
 
 /// Reinterpret a const fn pointer as the ?*anyopaque the C creator expects.
@@ -555,7 +570,7 @@ fn makeSandbox(alloc: std.mem.Allocator) !Sandbox {
 test "codemode: tool call returns text" {
     var s = try makeSandbox(testing.allocator);
     defer s.deinit();
-    const r = try s.run("const x = await tools.echo({ msg: \"hello\" }); return x;", 0);
+    const r = try s.run("const x = await tools.echo({ msg: \"hello\" }); return x;", 0, "{}");
     defer s.freeResult(&r);
     try testing.expect(r.ok);
     try testing.expectEqualStrings("\"hello\"", r.ret.?);
@@ -564,7 +579,7 @@ test "codemode: tool call returns text" {
 test "codemode: text() output" {
     var s = try makeSandbox(testing.allocator);
     defer s.deinit();
-    const r = try s.run("text(\"line1\\n\"); text(\"line2\");", 0);
+    const r = try s.run("text(\"line1\\n\"); text(\"line2\");", 0, "{}");
     defer s.freeResult(&r);
     try testing.expect(r.ok);
     try testing.expect(std.mem.indexOf(u8, r.output, "line1") != null);
@@ -574,7 +589,7 @@ test "codemode: text() output" {
 test "codemode: console.log" {
     var s = try makeSandbox(testing.allocator);
     defer s.deinit();
-    const r = try s.run("console.log(\"a\", 1);", 0);
+    const r = try s.run("console.log(\"a\", 1);", 0, "{}");
     defer s.freeResult(&r);
     try testing.expect(r.ok);
     try testing.expect(std.mem.indexOf(u8, r.output, "a 1") != null);
@@ -583,16 +598,34 @@ test "codemode: console.log" {
 test "codemode: store/load round-trip" {
     var s = try makeSandbox(testing.allocator);
     defer s.deinit();
-    const r = try s.run("store(\"k\", 42); const v = load(\"k\"); return v;", 0);
+    const r = try s.run("store(\"k\", 42); const v = load(\"k\"); return v;", 0, "{}");
     defer s.freeResult(&r);
     try testing.expect(r.ok);
     try testing.expectEqualStrings("42", r.ret.?);
 }
 
+test "codemode: initial store seeds load()" {
+    var s = try makeSandbox(testing.allocator);
+    defer s.deinit();
+    // Seed the store from a prior run; load() must see it and store() must
+    // mutate that snapshot (final store reflects both).
+    const r = try s.run(
+        \\const prior = load("k");
+        \\store("k", prior + 1);
+        \\store("new", "v");
+        \\return load("k");
+        , 0, "{\"k\":41}");
+    defer s.freeResult(&r);
+    try testing.expect(r.ok);
+    try testing.expectEqualStrings("42", r.ret.?);
+    try testing.expect(std.mem.indexOf(u8, r.store, "\"k\":42") != null);
+    try testing.expect(std.mem.indexOf(u8, r.store, "\"new\":\"v\"") != null);
+}
+
 test "codemode: script error" {
     var s = try makeSandbox(testing.allocator);
     defer s.deinit();
-    const r = try s.run("throw new Error(\"boom\");", 0);
+    const r = try s.run("throw new Error(\"boom\");", 0, "{}");
     defer s.freeResult(&r);
     try testing.expect(!r.ok);
     try testing.expect(std.mem.indexOf(u8, r.err.?, "boom") != null);
@@ -601,7 +634,7 @@ test "codemode: script error" {
 test "codemode: unknown tool rejects" {
     var s = try makeSandbox(testing.allocator);
     defer s.deinit();
-    const r = try s.run("await tools.nope({});", 0);
+    const r = try s.run("await tools.nope({});", 0, "{}");
     defer s.freeResult(&r);
     try testing.expect(!r.ok);
 }
@@ -609,7 +642,7 @@ test "codemode: unknown tool rejects" {
 test "codemode: exit() is clean" {
     var s = try makeSandbox(testing.allocator);
     defer s.deinit();
-    const r = try s.run("text(\"before\"); exit(); text(\"after\");", 0);
+    const r = try s.run("text(\"before\"); exit(); text(\"after\");", 0, "{}");
     defer s.freeResult(&r);
     try testing.expect(r.ok);
     try testing.expect(std.mem.indexOf(u8, r.output, "before") != null);
@@ -623,7 +656,7 @@ test "codemode: async tool calls" {
         \\const a = await tools.echo({ msg: "A" });
         \\const b = await tools.echo({ msg: "B" });
         \\return a + b;
-        , 0);
+        , 0, "{}");
 
     defer s.freeResult(&r);
     try testing.expect(r.ok);
@@ -633,7 +666,7 @@ test "codemode: async tool calls" {
 test "codemode: timeout interrupts a busy loop" {
     var s = try makeSandbox(testing.allocator);
     defer s.deinit();
-    const r = try s.run("while (true) {} // infinite", 100);
+    const r = try s.run("while (true) {} // infinite", 100, "{}");
     defer s.freeResult(&r);
     try testing.expect(!r.ok);
     try testing.expect(r.timed_out);

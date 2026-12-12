@@ -409,6 +409,35 @@ pub const Session = struct {
         } });
     }
 
+    /// Load the codemode store along the current branch (pi readCodemodeStore).
+    /// `user` is the Session; returns an owned JSON object string (caller
+    /// frees) or null when there is no session store.
+    fn codemodeStoreLoad(user: ?*anyopaque, alloc: std.mem.Allocator) ?[]const u8 {
+        const self: *Session = @ptrCast(@alignCast(user.?));
+        const st = self.store orelse return null;
+        return st.readCodemodeStore(alloc);
+    }
+
+    /// Persist a codemode script's store writes as a `codemode-store` entry.
+    /// `user` is the Session; no-op when there is no session store.
+    fn codemodeStoreSave(user: ?*anyopaque, alloc: std.mem.Allocator, set_json: []const u8, deleted: []const []const u8) void {
+        _ = alloc;
+        const self: *Session = @ptrCast(@alignCast(user.?));
+        const st = self.store orelse return;
+        st.recordCodemodeStore(set_json, deleted);
+    }
+
+    /// Wire the codemode store load/save closures into exec_ctx. The closures
+    /// read self.store at call time, so they stay correct across store swaps.
+    /// Idempotent; call once after the Session is at its final address (any
+    /// time — a session without a store simply gets an empty codemode store).
+    pub fn wireCodemodeStore(self: *Session) void {
+        self.exec_ctx.store_load = codemodeStoreLoad;
+        self.exec_ctx.store_load_ctx = self;
+        self.exec_ctx.store_save = codemodeStoreSave;
+        self.exec_ctx.store_save_ctx = self;
+    }
+
     /// Replace the system prompt (pi: `/reload` section patch). Updates both the
     /// context and the stable system_blocks pointer (which borrows the context
     /// buffer). Takes ownership of `new_prompt`.
@@ -1130,6 +1159,7 @@ pub const Session = struct {
         for (self.context.messages.items) |*m| m.deinit();
         self.context.messages.clearRetainingCapacity();
         self.store = st;
+        self.wireCodemodeStore();
         const branch = st.branchMessages(self.alloc) catch return;
         defer branch.deinit(self.alloc);
         for (branch.messages) |m| try self.context.append(m);
