@@ -7,6 +7,7 @@
 //!   rules     <rules>…</rules>
 //!   addendum  <addendum>…</addendum>          (only if append_system_prompt set)
 //!   project_context <project_context>…</project_context>  (only if context files found)
+//!   model     <model>…</model>                (pi 1.9.1: names the model the prompt is sent to)
 //!   cwd       <cwd>…</cwd>
 //!
 //! Context files (AGENTS.override.md / AGENTS.md / CLAUDE.md) are discovered in
@@ -40,7 +41,38 @@ pub const Options = struct {
     /// Pre-formatted `<available_skills>` block (skills.formatForPrompt), or
     /// null when there are no visible skills. Rendered as a `<skills>` section.
     skills_block: ?[]const u8 = null,
+    /// pi 1.9.1: the model the prompt is sent to. Rendered as the `<model>`
+    /// section ("Some models (Qwen4) reason far less on agent turns when the
+    /// prompt does not name them"). null omits the section.
+    model: ?ModelRef = null,
 };
+
+/// The model identity for the `<model>` section (pi renderModel).
+pub const ModelRef = struct {
+    name: []const u8,
+    id: []const u8,
+    provider: []const u8,
+};
+
+/// pi renderModel: `You are powered by the model <name> (id: <id>, provider: <p>).`
+/// — or `(provider: <p>)` when name == id. Caller frees.
+pub fn renderModel(alloc: std.mem.Allocator, m: ModelRef) ![]u8 {
+    var out = std.array_list.Managed(u8).init(alloc);
+    errdefer out.deinit();
+    try out.appendSlice("You are powered by the model ");
+    try out.appendSlice(m.name);
+    if (std.mem.eql(u8, m.name, m.id)) {
+        try out.appendSlice(" (provider: ");
+        try out.appendSlice(m.provider);
+    } else {
+        try out.appendSlice(" (id: ");
+        try out.appendSlice(m.id);
+        try out.appendSlice(", provider: ");
+        try out.appendSlice(m.provider);
+    }
+    try out.appendSlice(").");
+    return out.toOwnedSlice() catch error.OutOfMemory;
+}
 
 const CONTEXT_CANDIDATES = [_][]const u8{ "AGENTS.override.md", "AGENTS.md", "CLAUDE.md" };
 
@@ -55,10 +87,12 @@ pub fn buildSystemPrompt(alloc: std.mem.Allocator, opts: Options) ![]u8 {
     var tools_str: ?[]u8 = null;
     var rules_str: ?[]u8 = null;
     var pc_str: ?[]u8 = null;
+    var model_str: ?[]u8 = null;
     defer {
         if (tools_str) |s| alloc.free(s);
         if (rules_str) |s| alloc.free(s);
         if (pc_str) |s| alloc.free(s);
+        if (model_str) |s| alloc.free(s);
     }
 
     var preamble: []const u8 = PREAMBLE;
@@ -83,6 +117,11 @@ pub fn buildSystemPrompt(alloc: std.mem.Allocator, opts: Options) ![]u8 {
     if (opts.context_files.len > 0) {
         pc_str = try buildProjectContext(alloc, opts.context_files);
         try sections.append(.{ .name = "project_context", .content = pc_str.? });
+    }
+
+    if (opts.model) |m| {
+        model_str = try renderModel(alloc, m);
+        try sections.append(.{ .name = "model", .content = model_str.? });
     }
 
     try sections.append(.{ .name = "cwd", .content = opts.cwd });
@@ -121,6 +160,7 @@ pub fn buildFromSnippets(
     append_system_prompt: ?[]const u8,
     system_prompt_override: ?[]const u8,
     skills_block: ?[]const u8,
+    model: ?ModelRef,
 ) ![]u8 {
     const ctx_files = try loadProjectContextFiles(alloc, io, cwd, agent_dir);
     defer {
@@ -137,6 +177,7 @@ pub fn buildFromSnippets(
         .custom_prompt = system_prompt_override,
         .context_files = ctx_files,
         .skills_block = skills_block,
+        .model = model,
     });
 }
 
@@ -148,6 +189,7 @@ pub fn buildFromSnippetsNoContext(
     append_system_prompt: ?[]const u8,
     system_prompt_override: ?[]const u8,
     skills_block: ?[]const u8,
+    model: ?ModelRef,
 ) ![]u8 {
     return try buildSystemPrompt(alloc, .{
         .cwd = cwd,
@@ -156,6 +198,7 @@ pub fn buildFromSnippetsNoContext(
         .custom_prompt = system_prompt_override,
         .context_files = &.{},
         .skills_block = skills_block,
+        .model = model,
     });
 }
 
@@ -318,12 +361,32 @@ fn loadContextFileFromDir(alloc: std.mem.Allocator, io: std.Io, dir: []const u8,
 
 test "buildFromSnippetsNoContext skips context files (pi --no-context-files)" {
     const alloc = std.testing.allocator;
-    const sp = try buildFromSnippetsNoContext(alloc, &.{}, "/tmp/proj", null, null, null);
+    const sp = try buildFromSnippetsNoContext(alloc, &.{}, "/tmp/proj", null, null, null, null);
     defer alloc.free(sp);
     try std.testing.expect(std.mem.indexOf(u8, sp, "You are a coding assistant") != null);
     try std.testing.expect(std.mem.indexOf(u8, sp, "<cwd>\n/tmp/proj\n</cwd>") != null);
     // No project context section without context files.
     try std.testing.expect(std.mem.indexOf(u8, sp, "<project_context>") == null);
+}
+
+test "buildSystemPrompt model section (pi 1.9.1 renderModel)" {
+    const alloc = std.testing.allocator;
+    // name != id → "(id: …, provider: …)"
+    var opts = Options{
+        .cwd = "/tmp/proj",
+        .tools = &.{},
+        .model = .{ .name = "GLM 5.3", .id = "glm-5.3", .provider = "zai" },
+    };
+    var sp = try buildSystemPrompt(alloc, opts);
+    try std.testing.expect(std.mem.indexOf(u8, sp, "<model>\nYou are powered by the model GLM 5.3 (id: glm-5.3, provider: zai).\n</model>") != null);
+    alloc.free(sp);
+    // name == id → "(provider: …)" only
+    opts.model = .{ .name = "glm-5.3", .id = "glm-5.3", .provider = "zai" };
+    sp = try buildSystemPrompt(alloc, opts);
+    defer alloc.free(sp);
+    try std.testing.expect(std.mem.indexOf(u8, sp, "You are powered by the model glm-5.3 (provider: zai).") != null);
+    // The section sits between project_context (absent here) and cwd.
+    try std.testing.expect(std.mem.indexOf(u8, sp, "</model>\n\n<cwd>") != null);
 }
 
 test "buildSystemPrompt basic" {

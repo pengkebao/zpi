@@ -2050,10 +2050,11 @@ pub fn main(init: std.process.Init) !void {
         if (!t.active) continue;
         try tool_snippets.append(.{ .name = t.name, .snippet = t.description });
     }
+    const model_ref = sp.ModelRef{ .name = model.name, .id = model.id, .provider = model.provider };
     const system_prompt = try if (no_context_files)
-        sp.buildFromSnippetsNoContext(alloc, tool_snippets.items, cwd_abs, append_system_prompt, system_prompt_override, skills_block)
+        sp.buildFromSnippetsNoContext(alloc, tool_snippets.items, cwd_abs, append_system_prompt, system_prompt_override, skills_block, model_ref)
     else
-        sp.buildFromSnippets(alloc, io, tool_snippets.items, cwd_abs, cfg.base_dir, append_system_prompt, system_prompt_override, skills_block);
+        sp.buildFromSnippets(alloc, io, tool_snippets.items, cwd_abs, cfg.base_dir, append_system_prompt, system_prompt_override, skills_block, model_ref);
 
     // Create session
     const model_ptr = &model;

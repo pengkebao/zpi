@@ -40,6 +40,7 @@ const sl = @import("session_lock.zig");
 const compact = @import("compaction.zig");
 const platform = @import("../platform.zig");
 const skills = @import("skills.zig");
+const sp = @import("system_prompt.zig");
 const ui_theme = @import("../ui/theme.zig");
 
 /// Commands that only READ session/context state. They bypass the job
@@ -90,6 +91,11 @@ pub const Rpc = struct {
     /// (see configureSkills). Borrowed.
     home_dir: ?[]const u8 = null,
     project_trusted: bool = true,
+    /// System-prompt flags for the `<model>` section rebuild on model swap
+    /// (pi 1.9.1). null = none (the TUI carries them itself; the RPC modes
+    /// don't take --append-system-prompt in practice).
+    append_system_prompt: ?[]const u8 = null,
+    system_prompt_override: ?[]const u8 = null,
 
     out_mutex: std.Io.Mutex = std.Io.Mutex.init,
     jobs: std.ArrayListUnmanaged(Job) = .empty,
@@ -2000,6 +2006,9 @@ pub const Rpc = struct {
             return;
         };
         if (self.session.store) |st| st.recordModelChange(prov, mid);
+        // pi 1.9.1: the <model> section must name the NEW model from the
+        // next turn on (rebuild the prompt, patch the system message).
+        self.patchModelSection();
         // Respond with the FULL "provider/id" ref: several providers can
         // expose the same model id (zai-coding-cn/glm-5.4 AND GLM/glm-5.4) —
         // a bare id made the web <select> highlight the FIRST match, i.e.
@@ -2024,6 +2033,31 @@ pub const Rpc = struct {
             return;
         }
         self.ok(id, op) catch {};
+    }
+
+    /// pi 1.9.1: re-render the `<model>` section after a model switch
+    /// (diffSystemPromptSections + applySystemPromptPatch). Rebuilds the
+    /// prompt from the current tool/skill state and patches the context's
+    /// system message in place. Best-effort: a failure leaves the old
+    /// prompt, which only names the previous model.
+    fn patchModelSection(self: *Rpc) void {
+        const m = self.session.modelSnapshot().model;
+        const cwd = self.sessionCwd();
+        var skills_result = skills.discover(self.alloc, self.io, self.cfg.base_dir, cwd, self.home_dir, self.project_trusted) catch return;
+        defer skills_result.deinit(self.alloc);
+        const block = skills.formatForPrompt(self.alloc, skills_result.skills) catch return;
+        defer {
+            if (block) |b| self.alloc.free(b);
+        }
+        var tool_snippets = std.array_list.Managed(sp.ToolSnippet).init(self.alloc);
+        defer tool_snippets.deinit();
+        for (self.session.registry.tools.items) |t| {
+            if (!t.active) continue;
+            tool_snippets.append(.{ .name = t.name, .snippet = t.description }) catch return;
+        }
+        const new_prompt = sp.buildFromSnippets(self.alloc, self.io, tool_snippets.items, cwd, self.cfg.base_dir, self.append_system_prompt, self.system_prompt_override, block, .{ .name = m.name, .id = m.id, .provider = m.provider }) catch return;
+        defer self.alloc.free(new_prompt);
+        self.session.setSystemPrompt(new_prompt) catch {};
     }
 
     fn cmdAvailableModels(self: *Rpc, job: *const Job) !void {
@@ -2328,6 +2362,9 @@ pub const Rpc = struct {
                             p.deinit();
                             return e;
                         };
+                        // The restored session runs on THIS model — the
+                        // <model> section must name it, not the boot model.
+                        self.patchModelSection();
                     } else |_| {}
                 }
             }

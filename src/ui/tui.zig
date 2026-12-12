@@ -3538,6 +3538,9 @@ pub const TUI = struct {
         // recordModelChange): the restore path reads the last model_change
         // on the leaf path.
         if (self.session.store) |st| st.recordModelChange(m.provider, m.id);
+        // pi 1.9.1: the <model> section must name the NEW model from the
+        // next turn on.
+        self.patchModelSection();
         // pi showStatus: "Switched to <name>[ (thinking: <level>)]" in dim
         // gray. Reasoning models follow the model's default thinking level.
         if (m.reasoning and self.session.thinking_level != .off) {
@@ -9784,7 +9787,8 @@ pub const TUI = struct {
             if (!t.active) continue;
             try tool_snippets.append(.{ .name = t.name, .snippet = t.description });
         }
-        const new_prompt = try sp.buildFromSnippets(self.alloc, self.io, tool_snippets.items, self.cwd_abs, cfg.base_dir, self.append_system_prompt, self.system_prompt_override, block);
+        const cur_model = self.session.modelSnapshot().model;
+        const new_prompt = try sp.buildFromSnippets(self.alloc, self.io, tool_snippets.items, self.cwd_abs, cfg.base_dir, self.append_system_prompt, self.system_prompt_override, block, .{ .name = cur_model.name, .id = cur_model.id, .provider = cur_model.provider });
         try self.session.setSystemPrompt(new_prompt);
         self.alloc.free(new_prompt);
         var visible: usize = 0;
@@ -9795,6 +9799,31 @@ pub const TUI = struct {
         // Templates and skills may have changed on disk: refresh the dynamic
         // `/` menu entries (pi rebuilds the autocomplete provider).
         self.refreshSlashExtras();
+    }
+
+    /// pi 1.9.1: re-render the `<model>` section after a model switch
+    /// (diffSystemPromptSections + applySystemPromptPatch). Rebuilds the
+    /// prompt from the current tool/skill state and patches the context's
+    /// system message in place. Best-effort: a failure leaves the old
+    /// prompt, which only names the previous model.
+    fn patchModelSection(self: *TUI) void {
+        const cfg = self.cfg orelse return;
+        const m = self.session.modelSnapshot().model;
+        var skills_result = skills.discover(self.alloc, self.io, cfg.base_dir, self.cwd_abs, self.home_dir, self.project_trusted) catch return;
+        defer skills_result.deinit(self.alloc);
+        const block = skills.formatForPrompt(self.alloc, skills_result.skills) catch return;
+        defer {
+            if (block) |b| self.alloc.free(b);
+        }
+        var tool_snippets = std.array_list.Managed(sp.ToolSnippet).init(self.alloc);
+        defer tool_snippets.deinit();
+        for (self.session.registry.tools.items) |t| {
+            if (!t.active) continue;
+            tool_snippets.append(.{ .name = t.name, .snippet = t.description }) catch return;
+        }
+        const new_prompt = sp.buildFromSnippets(self.alloc, self.io, tool_snippets.items, self.cwd_abs, cfg.base_dir, self.append_system_prompt, self.system_prompt_override, block, .{ .name = m.name, .id = m.id, .provider = m.provider }) catch return;
+        defer self.alloc.free(new_prompt);
+        self.session.setSystemPrompt(new_prompt) catch {};
     }
 
     /// /mcp — list configured MCP servers with their state (pi /mcp).
