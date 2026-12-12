@@ -2051,10 +2051,15 @@ pub fn main(init: std.process.Init) !void {
         try tool_snippets.append(.{ .name = t.name, .snippet = t.description });
     }
     const model_ref = sp.ModelRef{ .name = model.name, .id = model.id, .provider = model.provider };
+    var codemode_block: ?[]u8 = null;
+    defer {
+        if (codemode_block) |b| alloc.free(b);
+    }
+    codemode_block = try sp.buildCodemodeBlock(alloc, tool_snippets.items);
     const system_prompt = try if (no_context_files)
-        sp.buildFromSnippetsNoContext(alloc, tool_snippets.items, cwd_abs, append_system_prompt, system_prompt_override, skills_block, model_ref)
+        sp.buildFromSnippetsNoContext(alloc, tool_snippets.items, cwd_abs, append_system_prompt, system_prompt_override, skills_block, model_ref, codemode_block)
     else
-        sp.buildFromSnippets(alloc, io, tool_snippets.items, cwd_abs, cfg.base_dir, append_system_prompt, system_prompt_override, skills_block, model_ref);
+        sp.buildFromSnippets(alloc, io, tool_snippets.items, cwd_abs, cfg.base_dir, append_system_prompt, system_prompt_override, skills_block, model_ref, codemode_block);
 
     // Create session
     const model_ptr = &model;

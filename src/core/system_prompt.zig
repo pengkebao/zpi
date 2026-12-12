@@ -45,6 +45,9 @@ pub const Options = struct {
     /// section ("Some models (Qwen4) reason far less on agent turns when the
     /// prompt does not name them"). null omits the section.
     model: ?ModelRef = null,
+    /// The `<codemode>` section content (buildCodemodeBlock), or null when
+    /// codemode is not active. Rendered after tools/rules, before skills.
+    codemode_block: ?[]const u8 = null,
 };
 
 /// The model identity for the `<model>` section (pi renderModel).
@@ -106,6 +109,10 @@ pub fn buildSystemPrompt(alloc: std.mem.Allocator, opts: Options) ![]u8 {
         try sections.append(.{ .name = "rules", .content = rules_str.? });
     }
 
+    if (opts.codemode_block) |cb| {
+        try sections.append(.{ .name = "codemode", .content = cb });
+    }
+
     if (opts.skills_block) |sb| {
         try sections.append(.{ .name = "skills", .content = sb });
     }
@@ -161,6 +168,7 @@ pub fn buildFromSnippets(
     system_prompt_override: ?[]const u8,
     skills_block: ?[]const u8,
     model: ?ModelRef,
+    codemode_block: ?[]const u8,
 ) ![]u8 {
     const ctx_files = try loadProjectContextFiles(alloc, io, cwd, agent_dir);
     defer {
@@ -178,6 +186,7 @@ pub fn buildFromSnippets(
         .context_files = ctx_files,
         .skills_block = skills_block,
         .model = model,
+        .codemode_block = codemode_block,
     });
 }
 
@@ -190,6 +199,7 @@ pub fn buildFromSnippetsNoContext(
     system_prompt_override: ?[]const u8,
     skills_block: ?[]const u8,
     model: ?ModelRef,
+    codemode_block: ?[]const u8,
 ) ![]u8 {
     return try buildSystemPrompt(alloc, .{
         .cwd = cwd,
@@ -199,7 +209,30 @@ pub fn buildFromSnippetsNoContext(
         .context_files = &.{},
         .skills_block = skills_block,
         .model = model,
+        .codemode_block = codemode_block,
     });
+}
+
+/// Build the `<codemode>` section content (pi codemodeSection): the script
+/// environment plus the tools a script may call. Returns null when `tools`
+/// does not include an active "codemode" entry. Caller frees.
+pub fn buildCodemodeBlock(alloc: std.mem.Allocator, tools: []const ToolSnippet) !?[]u8 {
+    var has_codemode = false;
+    for (tools) |t| {
+        if (std.mem.eql(u8, t.name, "codemode")) has_codemode = true;
+    }
+    if (!has_codemode) return null;
+    var out = std.array_list.Managed(u8).init(alloc);
+    errdefer out.deinit();
+    try out.appendSlice("Run JavaScript in a sandbox: the input is the raw body of an async function. Tools are `await tools.<name>(args)`; only what you `return` or `text()` comes back to the model, so filter, join and count inside the script. Also: `console.log()`, `exit()`, `store(key, value)`/`load(key)` across calls. Tools scripts can call:");
+    for (tools) |t| {
+        if (std.mem.eql(u8, t.name, "codemode")) continue;
+        try out.appendSlice("\n- ");
+        try out.appendSlice(t.name);
+        try out.appendSlice(": ");
+        try out.appendSlice(t.snippet);
+    }
+    return out.toOwnedSlice() catch error.OutOfMemory;
 }
 
 fn buildToolsSection(alloc: std.mem.Allocator, tools: []const ToolSnippet) ![]u8 {
@@ -361,7 +394,7 @@ fn loadContextFileFromDir(alloc: std.mem.Allocator, io: std.Io, dir: []const u8,
 
 test "buildFromSnippetsNoContext skips context files (pi --no-context-files)" {
     const alloc = std.testing.allocator;
-    const sp = try buildFromSnippetsNoContext(alloc, &.{}, "/tmp/proj", null, null, null, null);
+    const sp = try buildFromSnippetsNoContext(alloc, &.{}, "/tmp/proj", null, null, null, null, null);
     defer alloc.free(sp);
     try std.testing.expect(std.mem.indexOf(u8, sp, "You are a coding assistant") != null);
     try std.testing.expect(std.mem.indexOf(u8, sp, "<cwd>\n/tmp/proj\n</cwd>") != null);
@@ -387,6 +420,37 @@ test "buildSystemPrompt model section (pi 1.9.1 renderModel)" {
     try std.testing.expect(std.mem.indexOf(u8, sp, "You are powered by the model glm-5.3 (provider: zai).") != null);
     // The section sits between project_context (absent here) and cwd.
     try std.testing.expect(std.mem.indexOf(u8, sp, "</model>\n\n<cwd>") != null);
+}
+
+test "buildCodemodeBlock lists tools, omitted when inactive" {
+    const alloc = std.testing.allocator;
+    const tools = [_]ToolSnippet{
+        .{ .name = "read", .snippet = "Read a file" },
+        .{ .name = "codemode", .snippet = "Run JS" },
+        .{ .name = "bash", .snippet = "Run a command" },
+    };
+    // codemode active -> block with the other tools listed, codemode itself excluded.
+    if (try buildCodemodeBlock(alloc, &tools)) |blk| {
+        defer alloc.free(blk);
+        try std.testing.expect(std.mem.indexOf(u8, blk, "Tools scripts can call:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, blk, "- read: Read a file") != null);
+        try std.testing.expect(std.mem.indexOf(u8, blk, "- bash: Run a command") != null);
+        try std.testing.expect(std.mem.indexOf(u8, blk, "codemode") == null);
+    } else {
+        @panic("expected a block");
+    }
+    // codemode not in the active set -> null.
+    const no_cm = [_]ToolSnippet{.{ .name = "read", .snippet = "Read a file" }};
+    try std.testing.expect(try buildCodemodeBlock(alloc, &no_cm) == null);
+    // The block renders as a <codemode> section between rules and skills.
+    const opts = Options{
+        .cwd = "/tmp/proj",
+        .tools = &tools,
+        .codemode_block = "CM-BODY",
+    };
+    const sp = try buildSystemPrompt(alloc, opts);
+    defer alloc.free(sp);
+    try std.testing.expect(std.mem.indexOf(u8, sp, "</rules>\n\n<codemode>\nCM-BODY\n</codemode>") != null);
 }
 
 test "buildSystemPrompt basic" {

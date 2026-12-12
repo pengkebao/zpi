@@ -9789,7 +9789,9 @@ pub const TUI = struct {
             try tool_snippets.append(.{ .name = t.name, .snippet = t.description });
         }
         const cur_model = self.session.modelSnapshot().model;
-        const new_prompt = try sp.buildFromSnippets(self.alloc, self.io, tool_snippets.items, self.cwd_abs, cfg.base_dir, self.append_system_prompt, self.system_prompt_override, block, .{ .name = cur_model.name, .id = cur_model.id, .provider = cur_model.provider });
+        const cm_block = try sp.buildCodemodeBlock(self.alloc, tool_snippets.items);
+        defer if (cm_block) |b| self.alloc.free(b);
+        const new_prompt = try sp.buildFromSnippets(self.alloc, self.io, tool_snippets.items, self.cwd_abs, cfg.base_dir, self.append_system_prompt, self.system_prompt_override, block, .{ .name = cur_model.name, .id = cur_model.id, .provider = cur_model.provider }, cm_block);
         try self.session.setSystemPrompt(new_prompt);
         self.alloc.free(new_prompt);
         var visible: usize = 0;
@@ -9822,7 +9824,9 @@ pub const TUI = struct {
             if (!t.active) continue;
             tool_snippets.append(.{ .name = t.name, .snippet = t.description }) catch return;
         }
-        const new_prompt = sp.buildFromSnippets(self.alloc, self.io, tool_snippets.items, self.cwd_abs, cfg.base_dir, self.append_system_prompt, self.system_prompt_override, block, .{ .name = m.name, .id = m.id, .provider = m.provider }) catch return;
+        const cm_block2 = sp.buildCodemodeBlock(self.alloc, tool_snippets.items) catch null;
+        const new_prompt = sp.buildFromSnippets(self.alloc, self.io, tool_snippets.items, self.cwd_abs, cfg.base_dir, self.append_system_prompt, self.system_prompt_override, block, .{ .name = m.name, .id = m.id, .provider = m.provider }, cm_block2) catch return;
+        if (cm_block2) |b| self.alloc.free(b);
         defer self.alloc.free(new_prompt);
         self.session.setSystemPrompt(new_prompt) catch {};
     }
