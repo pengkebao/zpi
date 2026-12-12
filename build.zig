@@ -94,6 +94,24 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
     });
     root.addOptions("build_info", opts);
+    // Q1 (Scheme A, PLAN.md): the ONLY vendored C — QuickJS (MIT) for
+    // codemode/extensions. Single runtime, no Node/Python at runtime.
+    root.addCSourceFiles(.{
+        .files = &.{
+            "src/js/vendor/quickjs/quickjs.c",
+            "src/js/vendor/quickjs/cutils.c",
+            "src/js/vendor/quickjs/libregexp.c",
+            "src/js/vendor/quickjs/libunicode.c",
+            "src/js/vendor/quickjs/dtoa.c",
+            "src/js/vendor/quickjs/zpi_shim.c",
+        },
+        .flags = &.{ "-D_GNU_SOURCE", "-DCONFIG_VERSION=\"2026-06-04\"" },
+    });
+    root.addIncludePath(b.path("src/js/vendor/quickjs"));
+    if (!is_windows and target.result.os.tag != .macos) {
+        // glibc/musl keep libm separate; QuickJS uses sqrt/pow/etc.
+        root.linkSystemLibrary("m", .{});
+    }
     if (is_windows) {
         // Console API import library (kernel32). Zig auto-adds libs for
         // `extern "kernel32"`, but the screen-buffer / VT-processing functions
@@ -108,6 +126,38 @@ pub fn build(b: *std.Build) void {
     });
 
     b.installArtifact(exe);
+
+    // QuickJS wrapper tests (Q1). `zig test src/js/quickjs.zig` alone cannot
+    // link the vendored C, so the tests run through a module that carries the
+    // same C sources + include path as the app.
+    const js_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/js/quickjs.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .link_libc = !is_windows,
+    });
+    js_test_mod.addCSourceFiles(.{
+        .files = &.{
+            "src/js/vendor/quickjs/quickjs.c",
+            "src/js/vendor/quickjs/cutils.c",
+            "src/js/vendor/quickjs/libregexp.c",
+            "src/js/vendor/quickjs/libunicode.c",
+            "src/js/vendor/quickjs/dtoa.c",
+            "src/js/vendor/quickjs/zpi_shim.c",
+        },
+        .flags = &.{ "-D_GNU_SOURCE", "-DCONFIG_VERSION=\"2026-06-04\"" },
+    });
+    js_test_mod.addIncludePath(b.path("src/js/vendor/quickjs"));
+    if (!is_windows and target.result.os.tag != .macos) {
+        js_test_mod.linkSystemLibrary("m", .{});
+    }
+    const js_tests = b.addTest(.{
+        .name = "js",
+        .root_module = js_test_mod,
+    });
+    const run_js_tests = b.addRunArtifact(js_tests);
+    const test_js_step = b.step("test:js", "Run the QuickJS wrapper tests");
+    test_js_step.dependOn(&run_js_tests.step);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
