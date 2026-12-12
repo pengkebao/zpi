@@ -1,0 +1,232 @@
+//! The `codemode` tool (Q2, Scheme A): lets the model run a short JavaScript
+//! script that can call other tools via `tools.<name>(args)`.
+//!
+//! Each call spins up a fresh QuickJS sandbox (cm.Sandbox), exposes every active
+//! tool in the session registry as a synchronous host function, runs the script,
+//! and returns what the script `return`s / `text()`s. Nested tool results never
+//! enter the LLM context directly — only the script's output.
+//!
+//! Per-run state (the set of callable tools) is allocated for the duration of
+//! the call, so two concurrent codemode calls see disjoint state. The sandbox's
+//! tool-executor (dispatchTool) resolves the target tool by name in that state.
+
+const std = @import("std");
+const tools = @import("registry.zig");
+const cm = @import("../js/codemode.zig");
+const testing = std.testing;
+
+const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+const MAX_TIMEOUT_MS: u64 = 600_000;
+
+pub const params = "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"JavaScript script body. You may call other tools as tools.<name>(args) and get their result back. Use return or text() to produce output.\"},\"timeout\":{\"type\":\"number\",\"description\":\"Wall-clock timeout in milliseconds (default 60000, max 600000)\"}},\"required\":[\"code\"]}";
+
+pub const description = "Execute a JavaScript script that can call other tools. Inside the script, tools.<name>(args) invokes a tool and returns its result. Available globals: tools (object of tool functions), text(value) (append to output), exit() (stop), store(k,v)/load(k) (per-session scratch), console.log. Return a value or call text() to produce output. Use for multi-tool orchestration, data transformation, and batch operations.";
+
+/// Per-run state: the tools a script may call and the context each runs in.
+/// Allocated per codemode call and freed at the end; each cm.Tool's `user`
+/// points here.
+const RunState = struct {
+    reg: *tools.Registry,
+    ctx: *tools.ExecutionContext,
+    /// Index into reg.tools.items for each exposed tool (parallel to `names`).
+    idxs: []const usize,
+    /// Exposed tool names (parallel to `idxs`).
+    names: []const []const u8,
+};
+
+/// Register the codemode tool. It is declared to the model and callable by the
+/// model; scripts can reach every other active tool (including codemode itself,
+/// for recursion).
+pub fn registerCodemode(registry: *tools.Registry) !void {
+    try registry.register(.{
+        .name = "codemode",
+        .description = description,
+        .parameters_json = params,
+        .execute = executeCodemode,
+    });
+}
+
+fn executeCodemode(_: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionContext) tools.ToolResult {
+    const alloc = ctx.alloc;
+    const reg = ctx.registry orelse
+        return .{ .content = alloc.dupe(u8, "error: codemode has no tool registry") catch "", .is_error = true };
+
+    const parsed = tools.parseArgs(args_json, alloc) orelse
+        return .{ .content = alloc.dupe(u8, "error: invalid JSON") catch "", .is_error = true };
+    defer parsed.deinit();
+    const obj = parsed.value;
+    const code = tools.getStr(obj, "code") orelse
+        return .{ .content = alloc.dupe(u8, "error: missing code") catch "", .is_error = true };
+    var timeout_ms: u64 = DEFAULT_TIMEOUT_MS;
+    if (tools.getFloat(obj, "timeout")) |t| {
+        if (t > 0) timeout_ms = @min(@as(usize, @intFromFloat(t)), MAX_TIMEOUT_MS);
+    }
+
+    // Build per-run state: every active tool (including codemode).
+    var idxs = std.ArrayListUnmanaged(usize).empty;
+    var names = std.ArrayListUnmanaged([]const u8).empty;
+    {
+        var reg_n: usize = 0;
+        for (reg.tools.items) |t| {
+            if (t.active) {
+                idxs.append(alloc, reg_n) catch return .{ .content = alloc.dupe(u8, "error: oom") catch "", .is_error = true };
+                const nm = alloc.dupe(u8, t.name) catch return .{ .content = alloc.dupe(u8, "error: oom") catch "", .is_error = true };
+                names.append(alloc, nm) catch return .{ .content = alloc.dupe(u8, "error: oom") catch "", .is_error = true };
+            }
+            reg_n += 1;
+        }
+    }
+    defer {
+        for (names.items) |n| alloc.free(n);
+        names.deinit(alloc);
+        idxs.deinit(alloc);
+    }
+
+    const state = alloc.create(RunState) catch
+        return .{ .content = alloc.dupe(u8, "error: oom") catch "", .is_error = true };
+    errdefer alloc.destroy(state);
+    state.* = RunState{ .reg = reg, .ctx = ctx, .idxs = idxs.items, .names = names.items };
+
+    // Build the sandbox: one cm.Tool per exposed tool, `user` -> state.
+    var sandbox = cm.Sandbox.init(alloc) catch
+        return .{ .content = alloc.dupe(u8, "error: sandbox init failed") catch "", .is_error = true };
+    var ok = true;
+    for (state.names) |nm| {
+        const t = cm.Tool{
+            .name = nm,
+            .description = "",
+            .user = @as(?*anyopaque, @ptrFromInt(@intFromPtr(state))),
+            .execute = dispatchTool,
+        };
+        sandbox.addTool(t) catch {
+            ok = false;
+            break;
+        };
+    }
+    if (ok) {
+        sandbox.setup() catch {
+            ok = false;
+        };
+    }
+    if (!ok) {
+        sandbox.deinit();
+        alloc.destroy(state);
+        return .{ .content = alloc.dupe(u8, "error: sandbox setup failed") catch "", .is_error = true };
+    }
+
+    const result = sandbox.run(code, timeout_ms) catch |err| {
+        sandbox.deinit();
+        alloc.destroy(state);
+        return .{ .content = alloc.dupe(u8, @errorName(err)) catch "", .is_error = true };
+    };
+    defer sandbox.freeResult(&result);
+    defer sandbox.deinit();
+    defer alloc.destroy(state);
+
+    // Compose the output: text()/console lines, then the returned value.
+    var out = std.array_list.Managed(u8).init(alloc);
+    defer out.deinit();
+    if (result.output.len > 0) out.appendSlice(result.output) catch {};
+    if (result.ret) |ret| {
+        if (result.output.len > 0) out.append('\n') catch {};
+        out.appendSlice(ret) catch {};
+    }
+    if (out.items.len == 0) out.appendSlice("(no output)") catch {};
+
+    if (result.ok) {
+        return .{ .content = out.toOwnedSlice() catch "", .is_error = false };
+    }
+    // Failure: surface the error (and any partial output).
+    const err_msg: []const u8 = result.err orelse "script failed";
+    var final = std.array_list.Managed(u8).init(alloc);
+    defer final.deinit();
+    if (result.timed_out) {
+        const t = std.fmt.allocPrint(alloc, "error: timed out after {d}ms", .{timeout_ms}) catch "error: timed out";
+        defer alloc.free(t);
+        final.appendSlice(t) catch {};
+    } else {
+        final.appendSlice("error: ") catch {};
+    }
+    final.appendSlice(err_msg) catch {};
+    return .{ .content = final.toOwnedSlice() catch "", .is_error = true };
+}
+
+/// Shared dispatcher: `user` is the per-run *RunState (set as the cm.Tool's
+/// user pointer). Resolves the tool by name in the state and invokes it,
+/// returning its text content (with an "error: " prefix on failure).
+fn dispatchTool(user: ?*anyopaque, name: []const u8, args_json: []const u8, alloc: std.mem.Allocator) cm.ToolExecError![]u8 {
+    const state = @as(*RunState, @ptrFromInt(@intFromPtr(user.?)));
+    var i: usize = 0;
+    while (i < state.names.len) : (i += 1) {
+        if (std.mem.eql(u8, state.names[i], name)) break;
+    }
+    if (i >= state.names.len) return cm.ToolExecError.UnknownTool;
+    const idx = state.idxs[i];
+    if (idx >= state.reg.tools.items.len) return cm.ToolExecError.UnknownTool;
+    const tool = &state.reg.tools.items[idx];
+
+    const res = tool.execute(tool, args_json, state.ctx);
+    defer {
+        alloc.free(res.content);
+        if (res.image_data) |d| alloc.free(d);
+        if (res.image_mime) |m| alloc.free(m);
+    }
+    const prefix: []const u8 = if (res.is_error) "error: " else "";
+    const out = alloc.alloc(u8, prefix.len + res.content.len) catch return cm.ToolExecError.OOM;
+    std.mem.copyForwards(u8, out[0..prefix.len], prefix);
+    std.mem.copyForwards(u8, out[prefix.len..], res.content);
+    return out;
+}
+
+// ── tests ───────────────────────────────────────────────────────────
+
+/// A trivial registry tool for the integration test.
+fn echoExec(_: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionContext) tools.ToolResult {
+    const a = ctx.alloc;
+    const p = tools.parseArgs(args_json, a) orelse return .{ .content = a.dupe(u8, "bad json") catch "", .is_error = true };
+    defer p.deinit();
+    const msg = tools.getStr(p.value, "msg") orelse return .{ .content = a.dupe(u8, "no msg") catch "", .is_error = true };
+    return .{ .content = a.dupe(u8, msg) catch "", .is_error = false };
+}
+
+test "codemode tool: script calls a registry tool" {
+    const alloc = testing.allocator;
+    var registry = tools.Registry.init(alloc);
+    defer registry.deinit();
+    try registry.register(.{ .name = "echo", .description = "echo", .parameters_json = "{}", .execute = echoExec });
+    try registerCodemode(&registry);
+
+    var ctx = tools.ExecutionContext{ .alloc = alloc, .io = testing.io, .cwd = "/tmp", .registry = &registry };
+    const t = registry.find("codemode").?;
+    const res = t.execute(t, "{\"code\":\"const r = await tools.echo({ msg: \\\"hi\\\" }); return r;\",\"timeout\":5000}", &ctx);
+    defer alloc.free(@constCast(res.content));
+    try testing.expect(!res.is_error);
+    try testing.expect(std.mem.indexOf(u8, res.content, "hi") != null);
+}
+
+test "codemode tool: text() and return compose output" {
+    const alloc = testing.allocator;
+    var registry = tools.Registry.init(alloc);
+    defer registry.deinit();
+    try registerCodemode(&registry);
+    var ctx = tools.ExecutionContext{ .alloc = alloc, .io = testing.io, .cwd = "/tmp", .registry = &registry };
+    const t = registry.find("codemode").?;
+    const res = t.execute(t, "{\"code\":\"text(\\\"hello\\\"); return 42;\"}", &ctx);
+    defer alloc.free(@constCast(res.content));
+    try testing.expect(!res.is_error);
+    try testing.expect(std.mem.indexOf(u8, res.content, "hello") != null);
+    try testing.expect(std.mem.indexOf(u8, res.content, "42") != null);
+}
+
+test "codemode tool: missing code is an error" {
+    const alloc = testing.allocator;
+    var registry = tools.Registry.init(alloc);
+    defer registry.deinit();
+    try registerCodemode(&registry);
+    var ctx = tools.ExecutionContext{ .alloc = alloc, .io = testing.io, .cwd = "/tmp", .registry = &registry };
+    const t = registry.find("codemode").?;
+    const res = t.execute(t, "{}", &ctx);
+    defer alloc.free(@constCast(res.content));
+    try testing.expect(res.is_error);
+    try testing.expect(std.mem.indexOf(u8, res.content, "missing code") != null);
+}

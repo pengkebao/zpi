@@ -104,6 +104,7 @@ pub fn build(b: *std.Build) void {
             "src/js/vendor/quickjs/libunicode.c",
             "src/js/vendor/quickjs/dtoa.c",
             "src/js/vendor/quickjs/zpi_shim.c",
+            "src/js/vendor/quickjs/zpi_codemode.c",
         },
         .flags = &.{ "-D_GNU_SOURCE", "-DCONFIG_VERSION=\"2026-06-04\"" },
     });
@@ -158,6 +159,70 @@ pub fn build(b: *std.Build) void {
     const run_js_tests = b.addRunArtifact(js_tests);
     const test_js_step = b.step("test:js", "Run the QuickJS wrapper tests");
     test_js_step.dependOn(&run_js_tests.step);
+
+    // Codemode (Q2) runner tests: root is src/js/codemode.zig, linked against
+    // the same vendored C (plus zpi_codemode.c).
+    const cm_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/js/codemode.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .link_libc = !is_windows,
+    });
+    cm_test_mod.addCSourceFiles(.{
+        .files = &.{
+            "src/js/vendor/quickjs/quickjs.c",
+            "src/js/vendor/quickjs/cutils.c",
+            "src/js/vendor/quickjs/libregexp.c",
+            "src/js/vendor/quickjs/libunicode.c",
+            "src/js/vendor/quickjs/dtoa.c",
+            "src/js/vendor/quickjs/zpi_shim.c",
+            "src/js/vendor/quickjs/zpi_codemode.c",
+        },
+        .flags = &.{ "-D_GNU_SOURCE", "-DCONFIG_VERSION=\"2026-06-04\"" },
+    });
+    cm_test_mod.addIncludePath(b.path("src/js/vendor/quickjs"));
+    if (!is_windows and target.result.os.tag != .macos) {
+        cm_test_mod.linkSystemLibrary("m", .{});
+    }
+    const cm_tests = b.addTest(.{
+        .name = "codemode",
+        .root_module = cm_test_mod,
+    });
+    const run_cm_tests = b.addRunArtifact(cm_tests);
+    const test_cm_step = b.step("test:codemode", "Run the codemode runner tests");
+    test_cm_step.dependOn(&run_cm_tests.step);
+
+    // Codemode tool tests (src/tools/codemode.zig): root is the tool; it imports
+    // ../js/codemode.zig so it links the same vendored C.
+    const cmt_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/test_codemode_tool.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .link_libc = !is_windows,
+    });
+    cmt_test_mod.addCSourceFiles(.{
+        .files = &.{
+            "src/js/vendor/quickjs/quickjs.c",
+            "src/js/vendor/quickjs/cutils.c",
+            "src/js/vendor/quickjs/libregexp.c",
+            "src/js/vendor/quickjs/libunicode.c",
+            "src/js/vendor/quickjs/dtoa.c",
+            "src/js/vendor/quickjs/zpi_shim.c",
+            "src/js/vendor/quickjs/zpi_codemode.c",
+        },
+        .flags = &.{ "-D_GNU_SOURCE", "-DCONFIG_VERSION=\"2026-06-04\"" },
+    });
+    cmt_test_mod.addIncludePath(b.path("src/js/vendor/quickjs"));
+    if (!is_windows and target.result.os.tag != .macos) {
+        cmt_test_mod.linkSystemLibrary("m", .{});
+    }
+    const cmt_tests = b.addTest(.{
+        .name = "codemode_tool",
+        .root_module = cmt_test_mod,
+    });
+    const run_cmt_tests = b.addRunArtifact(cmt_tests);
+    const test_cmt_step = b.step("test:codemode-tool", "Run the codemode tool tests");
+    test_cmt_step.dependOn(&run_cmt_tests.step);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());

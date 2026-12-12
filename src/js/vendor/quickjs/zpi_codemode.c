@@ -1,0 +1,249 @@
+/*
+ * Codemode C trampolines for the QuickJS wrapper (src/js/codemode.zig).
+ *
+ * rpi-zig runs QuickJS natively (not as WASM in a worker thread, like pi), so
+ * a script's `tools.<name>(args)` is a *synchronous* host call: the C function
+ * below turns the JS args into a JSON string and calls back into Zig, which
+ * dispatches to the tool. No worker, no message bridge, no promise pumping for
+ * the tool call itself. Part of the Q2 codemode (Scheme A; MIT, same as
+ * quickjs).
+ *
+ * The Zig runner (codemode.zig `setup`/`run`) wires up:
+ *   - one C function per tool on a global `tools` object (magic = tool index)
+ *   - `text(v)`, `console.log(...)`, `image(v)`, `exit()`, `store(k,v)`, `load(k)`
+ *
+ * Output and the store live in process-global char buffers. Only one codemode
+ * script runs at a time in this build, so the runner resets them before each
+ * run and reads them back after.
+ */
+#include "quickjs.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+
+/* Tool names the runner registered; tool `i`'s C function carries magic `i`. */
+const char *zpi_cm_tool_names[512];
+int zpi_cm_tool_count = 0;
+
+/* The Zig executor: (name, args_json, user) -> malloc'd JSON result string,
+ * or NULL on error (see zpi_cm_tool_error / zpi_cm_tool_err). Set by the
+ * runner before a run. */
+char *(*zpi_cm_executor)(const char *name, const char *args_json, void *user) = 0;
+int zpi_cm_tool_error = 0;
+char zpi_cm_tool_err[512];
+void zpi_cm_tool_set_error(const char *msg) {
+    zpi_cm_tool_error = 1;
+    size_t n = msg ? strlen(msg) : 0;
+    if (n > 511) n = 511;
+    memcpy(zpi_cm_tool_err, msg ? msg : "", n);
+    zpi_cm_tool_err[n] = 0;
+}
+void zpi_cm_tool_clear_error(void) {
+    zpi_cm_tool_error = 0;
+    zpi_cm_tool_err[0] = 0;
+}
+
+/* ---- output buffer -------------------------------------------------------- */
+static char *zpi_cm_out_ptr = 0;
+static size_t zpi_cm_out_cap = 0;
+static size_t zpi_cm_out_len_ = 0;
+
+void zpi_cm_out_reset(char *buf, size_t cap) {
+    zpi_cm_out_ptr = buf;
+    zpi_cm_out_cap = cap;
+    zpi_cm_out_len_ = 0;
+    if (cap) buf[0] = 0;
+}
+size_t zpi_cm_out_length(void) { return zpi_cm_out_len_; }
+void zpi_cm_out_append(const char *s, size_t n) {
+    if (!zpi_cm_out_ptr || !n) return;
+    if (zpi_cm_out_len_ + n + 1 > zpi_cm_out_cap)
+        n = (zpi_cm_out_len_ + 1 < zpi_cm_out_cap) ? zpi_cm_out_cap - zpi_cm_out_len_ - 1 : 0;
+    if (n <= 0) return;
+    memcpy(zpi_cm_out_ptr + zpi_cm_out_len_, s, n);
+    zpi_cm_out_len_ += n;
+    zpi_cm_out_ptr[zpi_cm_out_len_] = 0;
+}
+
+/* ---- store buffer --------------------------------------------------------- */
+static char *zpi_cm_store_buf = 0;
+static size_t zpi_cm_store_cap = 0;
+void zpi_cm_store_reset(char *buf, size_t cap, const char *init) {
+    zpi_cm_store_buf = buf;
+    zpi_cm_store_cap = cap;
+    if (!buf) return;
+    if (init && init[0]) {
+        size_t n = strlen(init);
+        if (n + 1 > cap) n = cap - 1;
+        memcpy(buf, init, n);
+        buf[n] = 0;
+    } else {
+        buf[0] = 0;
+    }
+}
+const char *zpi_cm_store_get(void) { return zpi_cm_store_buf ? zpi_cm_store_buf : ""; }
+
+/* ---- abort ---------------------------------------------------------------- */
+#include <time.h>
+static uint64_t zpi_cm_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000ull);
+}
+uint64_t zpi_cm_clock_ms(void) { return zpi_cm_now_ms(); }
+
+static int cm_abort = 0;
+void zpi_cm_set_abort(int b) { cm_abort = b; }
+/* Wall-clock deadline (ms, zpi_cm_clock_ms space); 0 = no deadline. */
+static unsigned long long zpi_cm_deadline = 0;
+void zpi_cm_deadline_ms(unsigned long long d) { zpi_cm_deadline = d; }
+/* QuickJS interrupt handler: int (JSRuntime *rt, void *opaque). Fires when
+ * aborted or when the wall-clock deadline has passed. */
+int zpi_cm_interrupt(JSRuntime *rt, void *opaque) {
+    (void)rt; (void)opaque;
+    if (cm_abort) return 1;
+    if (zpi_cm_deadline && zpi_cm_clock_ms() >= zpi_cm_deadline) return 1;
+    return 0;
+}
+
+/* Throw a JS Error carrying `msg` as its message. Returns JS_EXCEPTION. */
+JSValue zpi_cm_throw(JSContext *ctx, const char *msg) {
+    JSValue err = JS_NewError(ctx);
+    JSValue m = JS_NewString(ctx, msg ? msg : "error");
+    JS_SetPropertyStr(ctx, err, "message", m); /* steals m */
+    return JS_Throw(ctx, err);                 /* takes ownership of err */
+}
+
+/* ---- host functions ------------------------------------------------------- */
+
+/* `tools.<name>(args)`: args is the single JS value (the tool's argument
+ * object). Runs the tool synchronously and parses the JSON result back.
+ * `magic` is the tool index. The executor's user pointer is the sandbox,
+ * taken from the context opaque (so parallel codemode runs dispatch to the
+ * right sandbox). */
+JSValue zpi_cm_tool_fn(JSContext *ctx, JSValueConst this_val, int argc,
+                       JSValueConst *argv, int magic, JSValue *func_data) {
+    (void)this_val; (void)func_data;
+    if (magic < 0 || magic >= zpi_cm_tool_count)
+        return zpi_cm_throw(ctx, "codemode: bad tool id");
+    const char *name = zpi_cm_tool_names[magic];
+    if (!name) return zpi_cm_throw(ctx, "codemode: unknown tool");
+    void *user = JS_GetContextOpaque(ctx); /* the Sandbox */
+    /* Serialize the args object to JSON (so objects don't become "[object Object]"). */
+    char *args_dup = 0;
+    const char *args = "null";
+    if (argc >= 1 && !JS_IsUndefined(argv[0])) {
+        JSValue j = JS_JSONStringify(ctx, argv[0], 0, 0);
+        if (!JS_IsException(j)) {
+            const char *js = JS_ToCString(ctx, j);
+            if (js) {
+                args_dup = (char *)malloc(strlen(js) + 1);
+                if (args_dup) { strcpy(args_dup, js); args = args_dup; }
+                JS_FreeCString(ctx, js);
+            }
+            JS_FreeValue(ctx, j);
+        }
+    }
+    zpi_cm_tool_clear_error();
+    char *result = 0;
+    if (zpi_cm_executor) result = zpi_cm_executor(name, args, user);
+    free(args_dup);
+    if (!result)
+        return zpi_cm_throw(ctx, zpi_cm_tool_error ? zpi_cm_tool_err : "tool failed");
+    JSValue v = JS_ParseJSON(ctx, result, strlen(result), "<tool>");
+    free(result);
+    if (JS_IsException(v)) return JS_EXCEPTION;
+    return v;
+}
+
+/* `text(value)`: append a text item. */
+JSValue zpi_cm_text_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc >= 1) {
+        const char *s = JS_ToCString(ctx, argv[0]);
+        if (s) { zpi_cm_out_append(s, strlen(s)); JS_FreeCString(ctx, s); }
+    }
+    return JS_UNDEFINED;
+}
+
+/* `console.log(...)` / friends: args space-separated, newline-terminated. */
+JSValue zpi_cm_console_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    for (int i = 0; i < argc; i++) {
+        if (i) zpi_cm_out_append(" ", 1);
+        const char *s = JS_ToCString(ctx, argv[i]);
+        if (s) { zpi_cm_out_append(s, strlen(s)); JS_FreeCString(ctx, s); }
+    }
+    zpi_cm_out_append("\n", 1);
+    return JS_UNDEFINED;
+}
+
+/* `image(value)`: placeholder (real image blocks are Q2-later). */
+JSValue zpi_cm_image_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)ctx; (void)this_val; (void)argc; (void)argv;
+    zpi_cm_out_append("[image]\n", 9);
+    return JS_UNDEFINED;
+}
+
+/* `exit()`: stop the script successfully. Throws a sentinel the runner
+ * recognizes (it is not a real error). */
+JSValue zpi_cm_exit_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    return zpi_cm_throw(ctx, "__zpi_cm_exit__");
+}
+
+/* `store(key, value)`: set a JSON value, or delete the key when value is
+ * undefined. */
+JSValue zpi_cm_store_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) { JS_ThrowTypeError(ctx, "store() key must be a string"); return JS_EXCEPTION; }
+    JSValue obj = JS_ParseJSON(ctx, zpi_cm_store_get(), strlen(zpi_cm_store_get()), "<store>");
+    if (JS_IsException(obj)) return JS_EXCEPTION;
+    const char *key = JS_ToCString(ctx, argv[0]);
+    if (!key) { JS_FreeValue(ctx, obj); return JS_EXCEPTION; }
+    if (argc >= 2 && !JS_IsUndefined(argv[1])) {
+        JS_SetPropertyStr(ctx, obj, key, JS_DupValue(ctx, argv[1]));
+    } else {
+        JSAtom a = JS_NewAtom(ctx, key);
+        JSValue del = JS_DeleteProperty(ctx, obj, a, 0);
+        JS_FreeValue(ctx, del);
+        JS_FreeAtom(ctx, a);
+    }
+    JSValue j = JS_JSONStringify(ctx, obj, 0, 0);
+    if (!JS_IsException(j)) {
+        const char *out = JS_ToCString(ctx, j);
+        if (out && zpi_cm_store_buf && strlen(out) + 1 <= zpi_cm_store_cap)
+            strcpy(zpi_cm_store_buf, out);
+        if (out) JS_FreeCString(ctx, out);
+        JS_FreeValue(ctx, j);
+    }
+    JS_FreeCString(ctx, key);
+    JS_FreeValue(ctx, obj);
+    return JS_UNDEFINED;
+}
+
+/* `load(key)`: read a JSON value from the store. */
+JSValue zpi_cm_load_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return JS_UNDEFINED;
+    JSValue obj = JS_ParseJSON(ctx, zpi_cm_store_get(), strlen(zpi_cm_store_get()), "<store>");
+    if (JS_IsException(obj)) return JS_EXCEPTION;
+    const char *key = JS_ToCString(ctx, argv[0]);
+    JSValue v = JS_GetPropertyStr(ctx, obj, key ? key : "");
+    if (key) JS_FreeCString(ctx, key);
+    JS_FreeValue(ctx, obj);
+    return v;
+}
+
+/* ---- linkable C-function creators ---------------------------------------- */
+/* JS_NewCFunction / JS_NewCFunctionMagic are static inline in quickjs.h, so
+ * they are not linkable symbols for the Zig wrapper. Re-expose them here. */
+JSValue zpi_cm_new_cfunction(JSContext *ctx, JSCFunction *func, const char *name, int length) {
+    return JS_NewCFunction2(ctx, func, name, length, JS_CFUNC_generic, 0);
+}
+JSValue zpi_cm_new_cfunction_magic(JSContext *ctx, JSCFunctionMagic *func, const char *name,
+                                   int length, int magic) {
+    JSCFunctionType ft = { .generic_magic = func };
+    return JS_NewCFunction2(ctx, ft.generic, name, length, JS_CFUNC_generic_magic, magic);
+}

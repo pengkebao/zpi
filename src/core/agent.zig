@@ -366,7 +366,7 @@ pub const Session = struct {
             .registry = registry,
             .provider = provider,
             .context = try msg.Context.init(alloc, system_prompt),
-            .exec_ctx = .{ .alloc = alloc, .io = io, .cwd = cwd, .abort_check = abortCheckCtx },
+            .exec_ctx = .{ .alloc = alloc, .io = io, .cwd = cwd, .abort_check = abortCheckCtx, .registry = registry },
             .cwd_owned = false,
             .thinking_level = model.thinking_level,
         };

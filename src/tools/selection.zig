@@ -13,7 +13,7 @@
 const std = @import("std");
 const match = @import("match.zig");
 
-pub const DEFAULT_TOOL_NAMES = [_][]const u8{ "read", "bash", "edit", "write" };
+pub const DEFAULT_TOOL_NAMES = [_][]const u8{ "read", "bash", "edit", "write", "codemode" };
 
 pub const Error = error{OutOfMemory};
 
@@ -168,22 +168,23 @@ test "applyToolModifiers add and remove" {
     const entries = [_][]const u8{ "+grep", "-write" };
     const out = applyToolModifiers(gpa, base, &entries) catch return;
     defer gpa.free(out);
-    try std.testing.expectEqual(@as(usize, 4), out.len);
+    try std.testing.expectEqual(@as(usize, 5), out.len);
     try std.testing.expect(nameIndex(out, "read") != null);
     try std.testing.expect(nameIndex(out, "bash") != null);
     try std.testing.expect(nameIndex(out, "edit") != null);
     try std.testing.expect(nameIndex(out, "write") == null);
     try std.testing.expect(nameIndex(out, "grep") != null);
+    try std.testing.expect(nameIndex(out, "codemode") != null);
     // +read (already present) does not duplicate.
     const dup = [_][]const u8{ "+read" };
     const out2 = applyToolModifiers(gpa, base, &dup) catch return;
     defer gpa.free(out2);
-    try std.testing.expectEqual(@as(usize, 4), out2.len);
+    try std.testing.expectEqual(@as(usize, 5), out2.len);
     // -unknown is a no-op.
     const unk = [_][]const u8{ "-nope" };
     const out3 = applyToolModifiers(gpa, base, &unk) catch return;
     defer gpa.free(out3);
-    try std.testing.expectEqual(@as(usize, 4), out3.len);
+    try std.testing.expectEqual(@as(usize, 5), out3.len);
 }
 
 test "resolveDefaultTools" {
@@ -232,7 +233,8 @@ test "select exclude exact" {
     defer gpa.free(out);
     try std.testing.expect(nameIndex(out, "bash") == null);
     try std.testing.expect(nameIndex(out, "read") != null);
-    try std.testing.expectEqual(@as(usize, 3), out.len);
+    try std.testing.expect(nameIndex(out, "codemode") != null);
+    try std.testing.expectEqual(@as(usize, 4), out.len);
 }
 
 test "select exclude wildcard" {

@@ -15,6 +15,7 @@ const shell = @import("shell.zig");
 const truncate = @import("truncate.zig");
 const match = @import("match.zig");
 const edit_diff = @import("edit_diff.zig");
+const codemode_tool = @import("codemode.zig");
 
 pub const ToolResult = struct {
     content: []const u8,
@@ -86,6 +87,9 @@ pub const ExecutionContext = struct {
     /// only wants the final result.
     on_output: ?*const fn (data: []const u8, ctx: *anyopaque) void = null,
     on_output_ctx: *anyopaque = undefined,
+    /// The session's tool registry. Lets the `codemode` tool enumerate and
+    /// invoke the other tools. Null for callers that don't need it.
+    registry: ?*Registry = null,
 };
 
 pub const Registry = struct {
@@ -224,7 +228,7 @@ fn ok(alloc: std.mem.Allocator, msg: []const u8) ToolResult {
 
 // ── JSON helpers ────────────────────────────────────────────────────
 
-fn getStr(obj: std.json.Value, key: []const u8) ?[]const u8 {
+pub fn getStr(obj: std.json.Value, key: []const u8) ?[]const u8 {
     const o = switch (obj) {
         .object => |o| o,
         else => return null,
@@ -248,7 +252,7 @@ fn getNum(obj: std.json.Value, key: []const u8) usize {
     };
 }
 
-fn getFloat(obj: std.json.Value, key: []const u8) ?f64 {
+pub fn getFloat(obj: std.json.Value, key: []const u8) ?f64 {
     const o = switch (obj) {
         .object => |o| o,
         else => return null,
@@ -310,7 +314,7 @@ fn freeLines(alloc: std.mem.Allocator, lines: []const []const u8) void {
     alloc.free(lines);
 }
 
-fn parseArgs(args_json: []const u8, alloc: std.mem.Allocator) ?std.json.Parsed(std.json.Value) {
+pub fn parseArgs(args_json: []const u8, alloc: std.mem.Allocator) ?std.json.Parsed(std.json.Value) {
     // Callers must hold the Parsed handle and deinit() it before returning;
     // tool results must never reference strings inside the parsed value.
     return std.json.parseFromSlice(std.json.Value, alloc, args_json, .{}) catch null;
@@ -1265,4 +1269,5 @@ pub fn registerAll(registry: *Registry) !void {
     try registerGrep(registry);
     try registerFind(registry);
     try registerLs(registry);
+    try codemode_tool.registerCodemode(registry);
 }
