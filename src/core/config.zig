@@ -1055,9 +1055,9 @@ fn appendJsonString(out: *std.array_list.Managed(u8), s: []const u8) !void {
 
 
 // ── Built-in provider catalog (generated from pi-ai's model catalog) ──
-// tools/gen_catalog.py regenerates src/ai/catalog.json from pi 1.5.0:
+// tools/gen_catalog.py regenerates src/ai/catalog.json from pi 1.9.1:
 // chat models on the four wire protocols zpi implements, from providers
-// that authenticate with a plain API-key env var (~23 providers, ~700
+// that authenticate with a plain API-key env var (~34 providers, ~1300
 // models: openai-completions / anthropic-messages / openai-responses /
 // google-generative-ai).
 
@@ -1455,9 +1455,9 @@ pub fn load(io: std.Io, alloc: std.mem.Allocator, environ: std.process.Environ) 
     }
 
     // 5. Built-in catalog providers (auth.json / env credentials), not
-    // overridden in models.json. The full generated catalog (~23 providers,
-    // ~700 models across the four wire protocols) is embedded. Reuses the
-    // single parse from step 3 — parsing the ~165 KB catalog three times on
+    // overridden in models.json. The full generated catalog (~34 providers,
+    // ~1300 models across the four wire protocols) is embedded. Reuses the
+    // single parse from step 3 — parsing the ~300 KB catalog three times on
     // every startup was measurable (std.json is slow; ~3x the cost).
     if (cat_for_env.providers()) |cat_providers| {
             for (cat_providers.items) |item| {

@@ -94,7 +94,7 @@ Windows：`zpi.exe` 在 conhost（需 VT 模式，程序自动开启）和 Windo
 
 ### 第一次使用（没装过 pi）
 
-不需要任何初始化。zpi 启动时会自动创建 `~/.pi/agent/`，内置 23 个 provider / 693 个模型的目录，**只显示已配置凭据的 provider**（和 pi 一样）。
+不需要任何初始化。zpi 启动时会自动创建 `~/.pi/agent/`，内置 34 个 provider / 1295 个模型的目录（pi-ai 1.9.1 生成），**只显示已配置凭据的 provider**（和 pi 一样）。
 
 - **已有 API key 环境变量**（`OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `DEEPSEEK_API_KEY` / `GEMINI_API_KEY` …）：直接可用，模型自动出现
 - **什么都没有**：TUI 照常启动，footer 显示 `unknown`；输入 `/login` 选 provider → 粘贴 key → 自动写入 `auth.json` 并切到该 provider 的默认模型，立刻可以对话
