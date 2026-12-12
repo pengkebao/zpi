@@ -4881,6 +4881,7 @@ pub const TUI = struct {
                             const editing: bool = switch (k) {
                                 .backspace, .space => true,
                                 .char => |ch| !ch.ctrl and !ch.alt,
+                                .text => true, // Kitty CSI-u / modifyOtherKeys letters
                                 else => false,
                             };
                             if (editing) {
@@ -12447,6 +12448,15 @@ pub const TUI = struct {
                             continue;
                         }
                     },
+                    .text => |t| {
+                        // Kitty CSI-u / modifyOtherKeys shifted or multibyte
+                        // letters (pi: Input's decodePrintableKey).
+                        self.editor.insertBytes(t.bytes[0..t.len]) catch {};
+                        self.modelSelectorRefilter();
+                        self.refreshScopedDescs();
+                        self.redraw();
+                        continue;
+                    },
                     .backspace => {
                         const t = self.editor.getText() catch "";
                         if (t.len > 0) {
@@ -12506,6 +12516,15 @@ pub const TUI = struct {
                             self.redraw();
                             continue;
                         }
+                    },
+                    .text => |t| {
+                        // Kitty CSI-u / modifyOtherKeys shifted or multibyte
+                        // letters (pi: Input's decodePrintableKey).
+                        self.editor.insertBytes(t.bytes[0..t.len]) catch {};
+                        self.ms_sel = 0;
+                        self.modelSelectorRefilter();
+                        self.redraw();
+                        continue;
                     },
                     .backspace => {
                         const t = self.editor.getText() catch "";
@@ -12581,6 +12600,15 @@ pub const TUI = struct {
                             continue;
                         }
                     },
+                    .text => |t| {
+                        // Kitty CSI-u / modifyOtherKeys shifted or multibyte
+                        // letters (pi: Input's decodePrintableKey).
+                        self.editor.insertBytes(t.bytes[0..t.len]) catch {};
+                        self.ts_sel = 0;
+                        self.thinkingSelectorRefilter();
+                        self.redraw();
+                        continue;
+                    },
                     .backspace => {
                         const t = self.editor.getText() catch "";
                         if (t.len > 0) {
@@ -12632,6 +12660,14 @@ pub const TUI = struct {
                             continue;
                         }
                     },
+                    .text => |t| {
+                        // Kitty CSI-u / modifyOtherKeys shifted or multibyte
+                        // letters (pi: Input's decodePrintableKey).
+                        self.editor.insertBytes(t.bytes[0..t.len]) catch {};
+                        self.themesRefilter();
+                        self.redraw();
+                        continue;
+                    },
                     .backspace => {
                         const t = self.editor.getText() catch "";
                         if (t.len > 0) {
@@ -12677,6 +12713,15 @@ pub const TUI = struct {
                             continue;
                         }
                     },
+                    .text => |t| {
+                        // Kitty CSI-u / modifyOtherKeys shifted or multibyte
+                        // letters (pi: Input's decodePrintableKey).
+                        self.editor.insertBytes(t.bytes[0..t.len]) catch {};
+                        self.login_sel = 0;
+                        self.loginRefilter();
+                        self.redraw();
+                        continue;
+                    },
                     .backspace => {
                         const t = self.editor.getText() catch "";
                         if (t.len > 0) {
@@ -12711,6 +12756,13 @@ pub const TUI = struct {
                             self.redraw();
                             continue;
                         }
+                    },
+                    .text => |t| {
+                        // Kitty CSI-u / modifyOtherKeys shifted or multibyte
+                        // letters (pi: Input's decodePrintableKey).
+                        self.editor.insertBytes(t.bytes[0..t.len]) catch {};
+                        self.redraw();
+                        continue;
                     },
                     .backspace => {
                         const t = self.editor.getText() catch "";
@@ -12799,6 +12851,15 @@ pub const TUI = struct {
                             continue;
                         }
                     },
+                    .text => |t| {
+                        // Kitty CSI-u / modifyOtherKeys shifted or multibyte
+                        // letters (pi: Input's decodePrintableKey).
+                        self.editor.insertBytes(t.bytes[0..t.len]) catch {};
+                        self.settingsRefilter();
+                        self.settings_sel = 0;
+                        self.redraw();
+                        continue;
+                    },
                     else => {},
                 }
                 continue; // swallow everything else while the selector is open
@@ -12858,6 +12919,19 @@ pub const TUI = struct {
                     if (c >= 0x20 and self.sel_filter_len < self.sel_filter.len) {
                         self.sel_filter[self.sel_filter_len] = c;
                         self.sel_filter_len += 1;
+                    } else {
+                        continue;
+                    }
+                    self.refilterSessions();
+                    self.redraw();
+                    continue;
+                } else if (key == .text and self.menu_mode == .sessions) {
+                    // Kitty CSI-u / modifyOtherKeys shifted or multibyte
+                    // letters (pi: Input's decodePrintableKey).
+                    const t = key.text;
+                    if (self.sel_filter_len + t.len <= self.sel_filter.len) {
+                        @memcpy(self.sel_filter[self.sel_filter_len .. self.sel_filter_len + t.len], t.bytes[0..t.len]);
+                        self.sel_filter_len += t.len;
                     } else {
                         continue;
                     }

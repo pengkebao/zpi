@@ -522,6 +522,9 @@ fn parseCsi(params: []const u8, ss3: bool) ?Key {
             const mods = std.fmt.parseInt(usize, it.next() orelse "1", 10) catch 1;
             const key = std.fmt.parseInt(usize, it.next() orelse "0", 10) catch 0;
             if (key == 13) return if (mods & 2 != 0) .shift_enter else .enter;
+            // Backspace (127): unmodified and shifted alike — pi maps the
+            // keycode to backspace regardless of modifiers.
+            if (key == 127) return .backspace;
             // Ctrl+letter: the only way a legacy terminal can tell ctrl+f
             // from ctrl+shift+f. `mods` is 1 + (shift=1 | alt=2 | ctrl=4).
             const modifier = mods -| 1;
@@ -1151,6 +1154,26 @@ test "parseKey ctrl+shift letters and ctrl arrows" {
     try expectKey(parseKey("\x1b[1;2H"), .home);
     // Kitty release events of these keys are dropped.
     try std.testing.expect(parseKey("\x1b[1;5:3A") == null);
+}
+
+test "parseKey Kitty shifted/functional keys and modifyOtherKeys backspace" {
+    // Kitty Shift+Delete (PUA 57426) and Shift+Backspace (127) are the
+    // plain keys — pi maps the keycode regardless of modifiers.
+    try expectKey(parseKey("\x1b[57426;2u"), .delete);
+    try expectKey(parseKey("\x1b[127;2u"), .backspace);
+    try expectKey(parseKey("\x1b[57426u"), .delete); // unmodified Delete (PUA)
+    try expectKey(parseKey("\x1b[127u"), .backspace); // unmodified Backspace
+    // xterm modifyOtherKeys: Backspace with and without Shift.
+    try expectKey(parseKey("\x1b[27;1;127~"), .backspace);
+    try expectKey(parseKey("\x1b[27;2;127~"), .backspace);
+    // Shifted letters arrive as the produced (shifted) codepoint text — the
+    // dialog search filters must accept them (pi: decodePrintableKey).
+    const A = parseKey("\x1b[97:65;2u") orelse return error.Failed;
+    if (A != .text) return error.Failed;
+    try std.testing.expectEqualStrings("A", A.text.bytes[0..A.text.len]);
+    const a = parseKey("\x1b[97u") orelse return error.Failed;
+    if (a != .text) return error.Failed;
+    try std.testing.expectEqualStrings("a", a.text.bytes[0..a.text.len]);
 }
 
 test "parseKey focus events" {
