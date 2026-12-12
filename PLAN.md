@@ -12,7 +12,7 @@
 
 | | |
 |---|---|
-| 对标 | pi 1.7.0（`/settings` 33 项、键位、设置键名全部对齐；1.5.0 基线见下方矩阵） |
+| 对标 | pi 1.7.0 基线 + 1.8/1.9 核心波次（MCP 2026-07-28✅、tool_search/deferred exposure✅、catalog 1.9.1、`<model>` 段、Kitty/modifyOtherKeys 键盘协议） |
 | 平台 | macOS ✅（日常主开发机）· Linux ✅（aarch64 Alpine 容器实测：`-p` / bash 工具 / 会话持久化 / `-c` / pty TUI 流式回复）· Windows ✅（真实环境 8 轮修复，conhost + Windows Terminal，32/64 位交叉编译） |
 | 交叉编译矩阵 | 9 目标全绿：macOS arm64/x64 · Linux arm64/x64（glibc 静态 / musl 静态）· Windows x64/arm64/x86 |
 | Linux 二进制 | glibc 目标 ~25MB（静态链入 glibc + debug_info，可 strip）/ musl 目标 ~25MB 纯静态零依赖；容器实测 glibc 静态版在 Alpine（musl 系统）上直接可跑——不依赖系统 libc |
@@ -20,6 +20,25 @@
 | 构建 | `zig build`（ReleaseFast 默认）· `zig build -Dtarget=x86_64-windows-gnu`；双平台构建是提交门禁 |
 | 最近里程碑 | `/settings` 全接线 + 持久化（`88c2ca1`）· argv double-free 修复（`ada3dfb`）· Windows 输入/鼠标/渲染 8 轮（`ae7a6d6`…`c070b53`）· 32 位 x86 Windows 交叉编译（`c070b53`） |
 | 未完成 | `/share` 后端 · Mermaid 渲染 · cache warming · E6 powershell 工具 · Windows CI 矩阵 · MCP 握手超时（启动慢疑似根因，待 Windows 侧复测数据） |
+
+### 1.8/1.9 对齐波次（2026-12-11 拍板）
+
+> 对照本地 pi 1.9.1（`~/.pi/agent/install/releases/1.9.1`）逐项审计后的结论：zpi 已含 1.8 的
+> MCP stateless 协议与 1.9 的 codemode 上下文优化（tool_search/summary 声明）；剩余差距集中在
+> 模型生态与 TUI 细节。决策：**方案 A —— vendor QuickJS**（pi-codemode 用 `quickjs-wasi` WASM 版，
+> zpi 直接编译 QuickJS C 源码进单二进制，零运行时依赖不变，二进制 +1~2MB），支撑 codemode 沙箱 +
+> 扩展系统（`registerTool`/命令/UI 回调），废弃 Phase I 原「砍掉 codemode」决策。
+
+| 波次 | 项 | 状态 |
+|---|---|---|
+| C1 | catalog 1.9.1 重新生成：`tools/gen_catalog.py` 指向 pi-ai 1.9.1 data，23→48 provider（新 provider 自动按四协议过滤 + env 认证映射；openai-codex 等仅 WS 协议的过滤后为空即跳过）；`label`/`rank` 字段进解析（仅自定义 provider 用，内置无） | ✅ 23→34 provider / 693→1295 模型（+github-copilot/opencode(+go)/vercel-ai-gateway/4×qwen-token-plan/3×xiaomi-token-plan；排除 azure 无 baseUrl、cloudflare 占位符、typesafe/radius/openai-codex/google-vertex/bedrock 非四协议或非 env 认证） |
+| C2 | system prompt `<model>` 段：`You are powered by the model <name> (id: <id>, provider: <p>).`（name==id 时 `provider: <p>`），随模型切换更新（pi 1.9.1 修 Qwen4 跳推理） | ✅ `system_prompt.zig` ModelRef+renderModel（单测 2 断言）；main/TUI /reload/TUI switchModel/RPC applyModelSwap/applyRecordedModel 全路径 patchModelSection |
+| C4 | TUI 键盘协议：Kitty CSI-u（CSI 1;mods;code u）+ xterm modifyOtherKeys（CSI 27;1;code;mod ~）→ dialog/搜索框 Shift+字母、Shift+Backspace/Delete 不再丢键（pi 1.8 #12727/#12728） | ✅ 协议解析层已在 keys.zig（Kitty 协商 flags=7/modifyOtherKeys 回退 + CSI-u/modifyOtherKeys 解析，21 测试）。本次补消费侧：7 个菜单/搜索框（model/thinking/theme/login 选择器 + login 密钥 + settings）的按键 switch 增加 `.text` 分支（Kitty 下 Shift/多字节字母以 `.text` 送达，原先落入 `else => {}` 被吞）；sessions type-to-filter 增 `.text`；watcher 线程 modal 编辑判定认 `.text`；modifyOtherKeys 127→backspace（原先 null 丢键）。单测 +1（Kitty Shift+Del/BS、modifyOtherKeys BS、Shift 字母→text），E2E PTY 验证（/model 输入 Shift A C→`> AC`；/settings 输入 Shift M→`> M` 33→17 条） |
+| C3 | `/llama` + llama.cpp 集成（规划，后做）：`/llama` 命令（模型列表/下载/加载，router HTTP API）、`/model` 列 HF cache + `--models-dir` 未加载模型、label（preset/hf cache/draft for <preset>）+ rank 排序、`/login llama.cpp`、未加载模型 context 取 `GET /models` 的 `context_length`（1.8/1.9 累计） | 规划 |
+| C5 | 小修（规划，后做）：`/export` header 统计口径对齐（tool results/cache warming/compaction/branch summary 计入 token+cost，1.9.1 #12762）；keybindings.json 非法时警告 + 回退默认键位（1.9.0 #12735） | 规划 |
+| Q1 | **QuickJS vendor**：`src/js/` 编译 QuickJS（bellard/quickjs，MIT）进单二进制；`zpi_js.zig` 薄封装（JS_NewContext / eval / 宿主函数注入 / 超时+内存上限沙箱 / 值 marshalling）。门禁：双目标构建（macOS + Windows mingw） | 规划 |
+| Q2 | **codemode 对齐**（依赖 Q1）：`codemode` 工具（沙箱执行用户/模型 JS，注入 `tools` 命名空间 + `api()` 查找 + `models.classify()`/`generateImages()` 待定）；system prompt `codemode` 段（可调用工具清单，1.9 短描述版）；`codemode.mode`/`inlineBudget` 设置；脚本内大小写/标点不敏感的工具名解析 | 规划 |
+| Q3 | **扩展系统**（依赖 Q1，对齐 pi docs/extensions.md）：`<agent>/extensions/*.js` + 项目 `.pi/extensions/`（trust 门控）；`pi.registerTool()`/命令注册/事件钩子（pre_tool_call 可 block）/`ctx.ui.select|confirm|input|editor` 回调（TUI 侧渲染，RPC 过界）；`pi.appendUsage()`；`--no-extensions`/`-e` 过滤；`/reload` 热重载。现有 hooks.json/commandTools 保留为声明式快路径 | 规划 |
 
 ## 架构映射
 
@@ -122,7 +141,7 @@ zpi 扩展系统             →  src/core/events.zig        (事件总线 + hoo
 ### 6. 模型与 Provider
 
 > 2026-12 刷新：**四协议全实现 + 全量内置目录**。`src/ai/{openai,anthropic,google,responses,provider,sse}.zig`；
-> 目录 = `tools/gen_catalog.py` 从 pi-ai 1.5.0 生成的 `src/ai/catalog.json`（@embedFile，23 家 provider / ~700 模型，
+> 目录 = `tools/gen_catalog.py` 从 pi-ai 1.9.1 生成的 `src/ai/catalog.json`（@embedFile，34 家 provider / 1295 模型，
 > 只收四协议 chat 模型 + 纯 API-key env 认证的 provider）。
 
 | 功能 | pi | rpi-zig | 说明 |
@@ -546,7 +565,7 @@ Show hardware cursor（zpi 本就用终端光标，该项无意义）。
 
 1. **每步可编译** — 每个 commit `zig build` 通过，`--list-models`/`-p` 可验证
 2. **所有权契约** — 堆分配字符串所有权随返回值/容器转移；`free("")` 安全兜底 OOM；禁止返回栈指针（已两次踩坑：system prompt 栈临时、read 栈缓冲）
-3. **零依赖、全平台** — 纯 Zig std，不 vendor C，不链接第三方库；平台差异用 `builtin.os.tag` + OS 原生 API（Win32 Console、POSIX termios）解决；**任何平台路径/shell/终端代码不允许假设 POSIX**
+3. **零运行时依赖、全平台** — 不链接第三方库、不依赖 Node/Python 等运行时；平台差异用 `builtin.os.tag` + OS 原生 API（Win32 Console、POSIX termios）解决；**任何平台路径/shell/终端代码不允许假设 POSIX**。唯一例外（2026-12-11 拍板，方案 A）：vendor QuickJS C 源码（bellard/quickjs，MIT）支撑 codemode 沙箱与扩展系统（Q1–Q3），仍保持单二进制
 4. **行为对齐 pi** — 格式（session v3、settings/models.json/mcp.json schema）优先兼容，能用原版 pi 直接读写的格式绝不自创
 5. **参考原版源码** — pi 源码在 `~/.pi/agent/install/releases/*/node_modules/@earendil-works/pi-coding-agent/dist/`（js + sourcemap 内嵌 ts 源码），行为细节以它为准
 6. **先核心后外围** — A→B→C 是骨架；G/TUI 最大，安排在数据层稳定之后
