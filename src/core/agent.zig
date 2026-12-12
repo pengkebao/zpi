@@ -366,7 +366,7 @@ pub const Session = struct {
             .registry = registry,
             .provider = provider,
             .context = try msg.Context.init(alloc, system_prompt),
-            .exec_ctx = .{ .alloc = alloc, .io = io, .cwd = cwd, .abort_check = abortCheckCtx, .registry = registry },
+            .exec_ctx = .{ .alloc = alloc, .io = io, .cwd = cwd, .abort_check = abortCheckCtx, .registry = registry, .pre_gate = nestedPreGate, .post_call = nestedPostCall },
             .cwd_owned = false,
             .thinking_level = model.thinking_level,
         };
@@ -375,6 +375,38 @@ pub const Session = struct {
         // address is known — see installAbortFlag).
         s.system_blocks = .{.{ .text = s.context.system_prompt }};
         return s;
+    }
+
+    /// Pre-call gate for NESTED tool calls (the codemode sandbox): routes
+    /// through the same `pre_tool_call` hook flow as direct calls, so a
+    /// blocking hook (or the GUI approval gate) applies to script tool calls
+    /// too. `user` is unused (the bus is process-global); the reason is
+    /// allocated with the caller's alloc, owned by the caller.
+    fn nestedPreGate(user: ?*anyopaque, name: []const u8, args_json: []const u8, alloc: std.mem.Allocator) ?[]const u8 {
+        _ = user;
+        const bus = events.getGlobal() orelse return null;
+        if (bus.emitBlocking(.{ .pre_tool_call = .{ .name = name, .args_json = args_json } })) |reason| {
+            const blocked = std.fmt.allocPrint(alloc, "blocked by hook: {s}", .{reason}) catch {
+                bus.alloc.free(reason);
+                return "blocked by hook";
+            };
+            bus.alloc.free(reason);
+            return blocked;
+        }
+        return null;
+    }
+
+    /// Observe-only post-call hook for nested tool calls.
+    fn nestedPostCall(user: ?*anyopaque, name: []const u8, args_json: []const u8, result: []const u8, is_error: bool, duration_ms: u64) void {
+        _ = user;
+        const bus = events.getGlobal() orelse return;
+        bus.emit(.{ .post_tool_call = .{
+            .name = name,
+            .args_json = args_json,
+            .result = result,
+            .is_error = is_error,
+            .duration_ms = duration_ms,
+        } });
     }
 
     /// Replace the system prompt (pi: `/reload` section patch). Updates both the

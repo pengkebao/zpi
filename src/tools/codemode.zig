@@ -97,6 +97,8 @@ fn executeCodemode(_: *const tools.Tool, args_json: []const u8, ctx: *tools.Exec
             .description = "",
             .user = @as(?*anyopaque, @ptrFromInt(@intFromPtr(state))),
             .execute = dispatchTool,
+            .pre_gate = nestedPreGate,
+            .post_call = nestedPostCall,
         };
         sandbox.addTool(t) catch {
             ok = false;
@@ -178,6 +180,22 @@ fn dispatchTool(user: ?*anyopaque, name: []const u8, args_json: []const u8, allo
     return out;
 }
 
+/// Pre-call gate for nested calls: forwards to the ExecutionContext's
+/// `pre_gate` (the session's `pre_tool_call` hook flow) with the context's
+/// own closure pointer. No-op when the context has no gate.
+fn nestedPreGate(user: ?*anyopaque, name: []const u8, args_json: []const u8, alloc: std.mem.Allocator) ?[]const u8 {
+    const state = @as(*RunState, @ptrFromInt(@intFromPtr(user.?)));
+    const gate = state.ctx.pre_gate orelse return null;
+    return gate(state.ctx.pre_gate_ctx, name, args_json, alloc);
+}
+
+/// Observe-only post-call hook for nested calls (`post_tool_call`).
+fn nestedPostCall(user: ?*anyopaque, name: []const u8, args_json: []const u8, result: []const u8, is_error: bool, duration_ms: u64) void {
+    const state = @as(*RunState, @ptrFromInt(@intFromPtr(user.?)));
+    const post = state.ctx.post_call orelse return;
+    post(state.ctx.post_call_ctx, name, args_json, result, is_error, duration_ms);
+}
+
 // ── tests ───────────────────────────────────────────────────────────
 
 /// A trivial registry tool for the integration test.
@@ -216,6 +234,67 @@ test "codemode tool: text() and return compose output" {
     try testing.expect(!res.is_error);
     try testing.expect(std.mem.indexOf(u8, res.content, "hello") != null);
     try testing.expect(std.mem.indexOf(u8, res.content, "42") != null);
+}
+
+const hookState = struct {
+    pre_calls: usize = 0,
+    post_calls: usize = 0,
+    last_post_ok: bool = false,
+    block_on: ?[]const u8 = "bash",
+};
+
+fn testPostCall(user: ?*anyopaque, name: []const u8, args_json: []const u8, result: []const u8, is_error: bool, duration_ms: u64) void {
+    _ = name;
+    _ = args_json;
+    _ = result;
+    _ = duration_ms;
+    const st = @as(*hookState, @ptrFromInt(@intFromPtr(user.?)));
+    st.post_calls += 1;
+    st.last_post_ok = !is_error;
+}
+
+fn testPreGate(user: ?*anyopaque, name: []const u8, args_json: []const u8, alloc: std.mem.Allocator) ?[]const u8 {
+    _ = args_json;
+    const st = @as(*hookState, @ptrFromInt(@intFromPtr(user.?)));
+    st.pre_calls += 1;
+    if (st.block_on) |b| {
+        if (std.mem.eql(u8, b, name)) return std.fmt.allocPrint(alloc, "nested: {s} blocked by hook", .{name}) catch "blocked";
+    }
+    return null;
+}
+
+test "codemode tool: nested pre_gate blocks a tool" {
+    const alloc = testing.allocator;
+    var registry = tools.Registry.init(alloc);
+    defer registry.deinit();
+    try registry.register(.{ .name = "echo", .description = "echo", .parameters_json = "{}", .execute = echoExec });
+    try registerCodemode(&registry);
+    var st = hookState{ .block_on = "echo" };
+    var ctx = tools.ExecutionContext{ .alloc = alloc, .io = testing.io, .cwd = "/tmp", .registry = &registry, .pre_gate = testPreGate, .pre_gate_ctx = &st };
+    const t = registry.find("codemode").?;
+    const arg_json = "{\"code\":\"try { await tools.echo({ msg: \\\"hi\\\" }); } catch (e) { return String(e); }\"}";
+    const res = t.execute(t, arg_json, &ctx);
+    defer alloc.free(@constCast(res.content));
+    try testing.expect(st.pre_calls == 1);
+    try testing.expect(!res.is_error);
+    try testing.expect(std.mem.indexOf(u8, res.content, "blocked by hook") != null or std.mem.indexOf(u8, res.content, "blocked") != null);
+}
+
+test "codemode tool: nested post_call observes success" {
+    const alloc = testing.allocator;
+    var registry = tools.Registry.init(alloc);
+    defer registry.deinit();
+    try registry.register(.{ .name = "echo", .description = "echo", .parameters_json = "{}", .execute = echoExec });
+    try registerCodemode(&registry);
+    var st = hookState{ .block_on = null };
+    var ctx = tools.ExecutionContext{ .alloc = alloc, .io = testing.io, .cwd = "/tmp", .registry = &registry, .post_call = testPostCall, .post_call_ctx = &st };
+    const t = registry.find("codemode").?;
+    const arg_json2 = "{\"code\":\"const r = await tools.echo({ msg: \\\"ok\\\" }); return r;\"}";
+    const res = t.execute(t, arg_json2, &ctx);
+    defer alloc.free(@constCast(res.content));
+    try testing.expect(!res.is_error);
+    try testing.expect(st.post_calls == 1);
+    try testing.expect(st.last_post_ok);
 }
 
 test "codemode tool: missing code is an error" {

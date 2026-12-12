@@ -90,6 +90,15 @@ pub const ExecutionContext = struct {
     /// The session's tool registry. Lets the `codemode` tool enumerate and
     /// invoke the other tools. Null for callers that don't need it.
     registry: ?*Registry = null,
+    /// Pre-call gate for NESTED tool calls (the codemode sandbox): mirrors
+    /// the session's `pre_tool_call` hook flow. Return a reason (allocated
+    /// with `alloc`) to block the call, null to allow. Null when the caller
+    /// has no hook pipeline.
+    pre_gate: ?*const fn (user: ?*anyopaque, name: []const u8, args_json: []const u8, alloc: std.mem.Allocator) ?[]const u8 = null,
+    pre_gate_ctx: ?*anyopaque = null,
+    /// Observe-only post-call hook for nested tool calls (`post_tool_call`).
+    post_call: ?*const fn (user: ?*anyopaque, name: []const u8, args_json: []const u8, result: []const u8, is_error: bool, duration_ms: u64) void = null,
+    post_call_ctx: ?*anyopaque = null,
 };
 
 pub const Registry = struct {

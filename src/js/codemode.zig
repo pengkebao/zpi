@@ -106,6 +106,14 @@ pub const Tool = struct {
     /// Runs the tool synchronously; returns the tool's text content (owned by
     /// `alloc`). On failure, returns an error (the runner rejects the call).
     execute: *const fn (user: ?*anyopaque, name: []const u8, args_json: []const u8, alloc: std.mem.Allocator) ToolExecError![]u8,
+    /// Optional pre-call gate (tool pipeline hooks, mirroring the agent's
+    /// `pre_tool_call`). Return a reason to reject the call before it runs;
+    /// the sandbox rejects with that text. `user` is this Tool's `user`
+    /// pointer.
+    pre_gate: ?*const fn (user: ?*anyopaque, name: []const u8, args_json: []const u8, alloc: std.mem.Allocator) ?[]const u8 = null,
+    /// Optional observe-only post-call callback (mirrors `post_tool_call`).
+    /// `result` is the tool output or the error name; `is_error` matches.
+    post_call: ?*const fn (user: ?*anyopaque, name: []const u8, args_json: []const u8, result: []const u8, is_error: bool, duration_ms: u64) void = null,
 };
 
 
@@ -185,6 +193,8 @@ pub const Sandbox = struct {
             .description = desc,
             .user = tool.user,
             .execute = tool.execute,
+            .pre_gate = tool.pre_gate,
+            .post_call = tool.post_call,
         });
     }
 
@@ -291,10 +301,23 @@ pub const Sandbox = struct {
             return null;
         }
         const t = s.tools.items[idx];
+        // Pre-call gate: a returned reason (allocated with `alloc`) rejects
+        // the call before it runs.
+        if (t.pre_gate) |gate| {
+            if (gate(t.user, t.name, a, alloc)) |reason| {
+                _ = s.setErr(alloc, reason);
+                alloc.free(@constCast(reason));
+                return null;
+            }
+        }
+        const started = zpi_cm_clock_ms();
         const res = t.execute(t.user, t.name, a, alloc) catch |err| {
-            _ = s.setErr(alloc, @errorName(err));
+            const err_name = @errorName(err);
+            if (t.post_call) |post| post(t.user, t.name, a, err_name, true, zpi_cm_clock_ms() - started);
+            _ = s.setErr(alloc, err_name);
             return null;
         };
+        if (t.post_call) |post| post(t.user, t.name, a, res, false, zpi_cm_clock_ms() - started);
         const json = jsonEncodeString(std.heap.c_allocator, res) catch {
             alloc.free(res);
             _ = s.setErr(alloc, "encode error");
